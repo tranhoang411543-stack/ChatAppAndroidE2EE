@@ -1,0 +1,25 @@
+# Local-only secrets and runtime state
+.env
+backend/.env
+backend/storage/
+backend/node_modules/
+backend/dist/
+backend/*.tsbuildinfo
+backend/.npm-cache/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/.idea/
+android/*.iml
+
+# Android generated/device state
+android/app/release/
+android/captures/
+*.apk
+*.aab
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+*.log

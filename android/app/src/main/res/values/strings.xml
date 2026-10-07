@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ChatAppAndroid</string>
+    <string name="camera_permission_rationale">Ứng dụng chỉ dùng máy ảnh khi bạn chọn chụp ảnh để gửi. Ảnh được mã hoá trước khi tải lên.</string>
+</resources>

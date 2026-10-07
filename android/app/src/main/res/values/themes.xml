@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.ChatApp" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:colorAccent">@color/primary</item>
+        <item name="android:windowBackground">@color/canvas</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:statusBarColor">@color/canvas</item>
+        <item name="android:navigationBarColor">@color/canvas</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+
+    <style name="Widget.ChatApp.DatePickerSpinner" parent="android:style/Widget.Material.Light.DatePicker">
+        <item name="android:datePickerMode">spinner</item>
+        <item name="android:calendarViewShown">false</item>
+        <item name="android:spinnersShown">true</item>
+    </style>
+
+    <style name="Theme.ChatApp.DatePickerSpinner" parent="android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:colorAccent">@color/primary</item>
+        <item name="android:datePickerStyle">@style/Widget.ChatApp.DatePickerSpinner</item>
+    </style>
+
+    <style name="AvatarBottomSheetAnimation">
+        <item name="android:windowEnterAnimation">@anim/avatar_sheet_enter</item>
+        <item name="android:windowExitAnimation">@anim/avatar_sheet_exit</item>
+    </style>
+</resources>

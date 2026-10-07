@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Only the local debug variant accepts the emulator's HTTP backend. -->
+    <application
+        android:networkSecurityConfig="@xml/network_security_debug"
+        android:usesCleartextTraffic="true" />
+</manifest>
