@@ -27,6 +27,7 @@ public final class ConversationEntity {
     @NonNull public String conversationId = "";
     @NonNull public String type = "";
     public String title;
+    public String groupAvatarId;
     public String ownerUserId;
     public long membershipVersion;
     @NonNull public String status = "";
@@ -51,6 +52,7 @@ public final class ConversationEntity {
         entity.conversationId = conversation.id.toString();
         entity.type = conversation.type == null ? "" : conversation.type;
         entity.title = conversation.title;
+        entity.groupAvatarId = conversation.groupAvatarId;
         entity.ownerUserId = conversation.ownerUserId == null ? null : conversation.ownerUserId.toString();
         entity.membershipVersion = conversation.membershipVersion;
         entity.status = conversation.status == null ? "" : conversation.status;
@@ -81,7 +83,8 @@ public final class ConversationEntity {
                 decodeIds(memberUserIdsJson),
                 decodeNames(memberDisplayNamesJson),
                 latestSequence,
-                latestMessage);
+                latestMessage,
+                groupAvatarId);
     }
 
     private static String encodeIds(List<UUID> ids) {

@@ -69,6 +69,26 @@ public final class ChatLocalStore {
         });
     }
 
+    /** Upserts one server conversation without pruning unrelated rows from a possibly stale snapshot. */
+    public void upsertConversationSnapshot(String accountId, Models.Conversation conversation, String snapshotAt) {
+        String scopedAccount = required(accountId, "accountId");
+        ConversationEntity incoming = ConversationEntity.fromConversation(scopedAccount, conversation, snapshotAt);
+        MessageEntity latestMessage = conversation.latestMessage == null ? null
+                : MessageEntity.fromWireMessage(scopedAccount, incoming.conversationId, conversation.latestMessage);
+        database.runInTransaction(() -> {
+            MessageEntity latestToStore = latestMessage;
+            ConversationEntity current = database.conversationDao()
+                    .get(scopedAccount, incoming.conversationId);
+            if (current != null && current.latestSequence > incoming.latestSequence) {
+                incoming.latestSequence = current.latestSequence;
+                incoming.latestActivityAt = current.latestActivityAt;
+                latestToStore = null;
+            }
+            database.conversationDao().upsertAll(List.of(incoming));
+            if (latestToStore != null) database.messageDao().upsertAll(List.of(latestToStore));
+        });
+    }
+
     /** Replaces the account's friend/request snapshot as one transaction. */
     public void replaceFriendSnapshot(String accountId, List<Models.Friend> snapshot, String snapshotAt) {
         String scopedAccount = required(accountId, "accountId");
@@ -173,6 +193,11 @@ public final class ChatLocalStore {
             database.friendshipDao().deleteAllForAccount(scopedAccount);
             database.profileSnapshotDao().deleteForAccount(scopedAccount);
         });
+    }
+
+    public void clearOutbox(String accountId) {
+        String scopedAccount = required(accountId, "accountId");
+        database.messageOutboxDao().deleteAllForAccount(scopedAccount);
     }
 
     /** Atomically replaces the queued packet with the canonical server-acknowledged encrypted row. */

@@ -1,6 +1,6 @@
 "use strict";
 
-// Additive, repeatable local UI fixtures for the User411 account.
+// Additive, repeatable local UI fixtures for the supported demo accounts.
 // The script refuses every database target except localhost:5434/chatapp.
 // Demo account password hashes and device private keys are never printed or persisted.
 
@@ -15,16 +15,18 @@ const { Pool } = require("pg");
 const BACKEND_ROOT = path.resolve(__dirname, "..");
 const SEED_TAG = "chatapp-ui411-large-ui-fixture-v1";
 const TARGET_EMAIL = "tranhoang411543@gmail.com";
-const ACCOUNT_COUNT = 35;
-const DIRECT_FRIEND_COUNT = 20;
-const INCOMING_REQUEST_COUNT = 10;
-const MESSAGES_PER_CONVERSATION = 8;
+const SUPPORTED_TARGET_EMAILS = new Set([
+  TARGET_EMAIL,
+  "wallnutz1313@gmail.com",
+]);
+const ACCOUNT_COUNT = 20;
+const DIRECT_FRIEND_COUNT = 14;
+const INCOMING_REQUEST_COUNT = 3;
+const MESSAGES_PER_CONVERSATION = 60;
 const GROUPS = [
   { title: "UI 411 · Kế hoạch cuối tuần", peerIndexes: [0, 1, 2, 3, 4, 5] },
   { title: "UI 411 · Nhóm bạn thân", peerIndexes: [3, 4, 5, 6, 7, 8] },
   { title: "UI 411 · Chia sẻ ảnh", peerIndexes: [6, 7, 8, 9, 10, 11] },
-  { title: "UI 411 · Game 3D", peerIndexes: [9, 10, 11, 12, 13, 14] },
-  { title: "UI 411 · Công việc", peerIndexes: [12, 13, 14, 15, 16, 17] },
 ];
 const DEMO_NAMES = [
   "Nguyễn Minh Anh", "Trần Gia Huy", "Lê Phương Linh", "Phạm Tuấn Kiệt", "Hoàng Bảo Ngọc",
@@ -41,7 +43,7 @@ const DEVICE_LABELS = [
 ];
 const CITIES = ["Hà Nội", "Đà Nẵng", "TP. Hồ Chí Minh", "Cần Thơ", "Hải Phòng"];
 const FRIENDLY_TEXTS = [
-  "Chào User411, hôm nay bạn thế nào?",
+  "Chào {target}, hôm nay bạn thế nào?",
   "Mình vừa xem ảnh bạn gửi, đẹp quá!",
   "Cuối tuần này mọi người có rảnh không?",
   "Mình đã gửi thông tin vào nhóm nhé.",
@@ -375,25 +377,45 @@ async function ensureFriendship(client, target, peer, status, requestedBy, creat
   counters.friendships += 1;
 }
 
-async function createConversation(client, target, peerUsers, kind, title, tag, devicesByUser, createdAt, counters) {
-  const id = stableUuid(`${SEED_TAG}:conversation:${tag}`);
-  const existingById = await client.query("SELECT id FROM conversations WHERE id = $1", [id]);
-  if (existingById.rowCount) return null;
-
+async function createConversation(client, target, peerUsers, kind, title, devicesByUser, createdAt, counters) {
   const memberUsers = [target, ...peerUsers];
   const userIds = memberUsers.map((member) => member.id);
   const allDevices = userIds.flatMap((userId) => devicesByUser.get(userId) || []);
+  const targetDeviceIds = new Set((devicesByUser.get(target.id) || []).map((device) => String(device.id).toLowerCase()));
   if (allDevices.length === 0 || userIds.some((userId) => !(devicesByUser.get(userId) || []).length)) {
     throw new Error(`An active device is missing for ${title || peerUsers[0].display_name}.`);
   }
-  const mostRecentAt = new Date(Date.now() - counters.conversations * 60 * 1000);
+  let directPair = null;
   if (kind === "DIRECT") {
-    const [low, high] = [target.id, peerUsers[0].id].sort();
+    directPair = [target.id, peerUsers[0].id].sort();
     const existingPair = await client.query(
       "SELECT id FROM conversations WHERE conversation_type = 'DIRECT' AND direct_user_low_id = $1 AND direct_user_high_id = $2",
-      [low, high],
+      directPair,
     );
-    if (existingPair.rowCount) throw new Error(`A direct conversation already exists for ${peerUsers[0].handle}; fixture creation stopped.`);
+    if (existingPair.rowCount) {
+      const existingId = String(existingPair.rows[0].id).toLowerCase();
+      const existingMessages = await client.query(
+        "SELECT id FROM encrypted_messages WHERE conversation_id = $1 ORDER BY sequence_number",
+        [existingId],
+      );
+      const expectedMessageIds = Array.from({ length: MESSAGES_PER_CONVERSATION }, (_, index) =>
+        stableUuid(`${SEED_TAG}:message:${existingId}:${index}`));
+      if (existingMessages.rowCount === MESSAGES_PER_CONVERSATION && existingMessages.rows.every(
+        (message, index) => String(message.id).toLowerCase() === expectedMessageIds[index],
+      )) return null;
+      throw new Error(`A direct conversation already exists for ${peerUsers[0].handle}; fixture creation stopped.`);
+    }
+    // Keep an existing direct chat untouched. If the local DB was reset but a device kept its
+    // encrypted key cache, a fresh conversation ID prevents a newly generated root key from
+    // colliding with that device's old (conversation ID, membership version) cache entry.
+  }
+  const id = crypto.randomUUID();
+  const existingById = await client.query("SELECT id FROM conversations WHERE id = $1", [id]);
+  if (existingById.rowCount) throw new Error("A generated conversation ID already exists.");
+
+  const mostRecentAt = new Date(Date.now() - counters.conversations * 60 * 1000);
+  if (kind === "DIRECT") {
+    const [low, high] = directPair;
     await client.query(
       "INSERT INTO conversations (id, conversation_type, owner_user_id, direct_user_low_id, direct_user_high_id, " +
       "membership_version, next_sequence, created_at, updated_at) VALUES ($1, 'DIRECT', $2, $3, $4, 1, 1, $5, $5)",
@@ -404,7 +426,19 @@ async function createConversation(client, target, peerUsers, kind, title, tag, d
       "SELECT id FROM conversations WHERE conversation_type = 'GROUP' AND owner_user_id = $1 AND title = $2",
       [target.id, title],
     );
-    if (existingTitle.rowCount) throw new Error(`A group named ${title} already exists outside this seed; it was not changed.`);
+    if (existingTitle.rowCount) {
+      const existingId = String(existingTitle.rows[0].id).toLowerCase();
+      const existingMessages = await client.query(
+        "SELECT id FROM encrypted_messages WHERE conversation_id = $1 ORDER BY sequence_number",
+        [existingId],
+      );
+      const expectedMessageIds = Array.from({ length: MESSAGES_PER_CONVERSATION }, (_, index) =>
+        stableUuid(`${SEED_TAG}:message:${existingId}:${index}`));
+      if (existingMessages.rowCount === MESSAGES_PER_CONVERSATION && existingMessages.rows.every(
+        (message, index) => String(message.id).toLowerCase() === expectedMessageIds[index],
+      )) return null;
+      throw new Error(`A group named ${title} already exists outside this seed; fixture creation stopped.`);
+    }
     await client.query(
       "INSERT INTO conversations (id, conversation_type, title, owner_user_id, membership_version, next_sequence, created_at, updated_at) " +
       "VALUES ($1, 'GROUP', $2, $3, 1, 1, $4, $4)",
@@ -438,10 +472,14 @@ async function createConversation(client, target, peerUsers, kind, title, tag, d
       [id, envelope.recipient_device_id, senderDeviceId, envelope.ephemeral_public_key, envelope.hkdf_salt,
         envelope.nonce, envelope.encrypted_content_key, createdAt],
     );
-    await client.query(
-      "INSERT INTO conversation_key_acks (conversation_id, membership_version, device_id, acknowledged_at) VALUES ($1, 1, $2, $3)",
-      [id, envelope.recipient_device_id, createdAt],
-    );
+    // Only the real Pixel client can confirm that it unwrapped and persisted its key.
+    // Synthetic demo peers have no running client, so their ACKs are seeded here.
+    if (!targetDeviceIds.has(envelope.recipient_device_id)) {
+      await client.query(
+        "INSERT INTO conversation_key_acks (conversation_id, membership_version, device_id, acknowledged_at) VALUES ($1, 1, $2, $3)",
+        [id, envelope.recipient_device_id, createdAt],
+      );
+    }
   }
 
   const conversation = {
@@ -519,7 +557,7 @@ async function storeAttachment(client, storageRoot, conversation, attachment, cr
 async function addConversationMessages(client, storageRoot, conversation, target, counters, createdFiles) {
   const peerUsers = conversation.members.filter((member) => member.id !== target.id);
   const attachmentIndexes = conversation.kind === "DIRECT"
-    ? new Map([[4, conversation.conversationOrdinal % 2 === 0]])
+    ? new Map([[17, true], [42, false]])
     : new Map([[2, true], [5, false]]);
   for (let index = 0; index < MESSAGES_PER_CONVERSATION; index += 1) {
     let sender;
@@ -566,13 +604,15 @@ async function addConversationMessages(client, storageRoot, conversation, target
       }, createdAt, counters, createdFiles);
       attachmentIds.push(attachmentId);
     } else if (conversation.kind === "GROUP") {
-      plaintext = sender.id === target.id
-        ? OWN_TEXTS[index]
-        : GROUP_TEXTS[index];
+      const text = sender.id === target.id
+        ? OWN_TEXTS[index % OWN_TEXTS.length]
+        : GROUP_TEXTS[index % GROUP_TEXTS.length];
+      plaintext = `${String(index + 1).padStart(2, "0")}. ${text}`;
     } else {
-      plaintext = sender.id === target.id
-        ? OWN_TEXTS[index]
-        : FRIENDLY_TEXTS[index];
+      const text = sender.id === target.id
+        ? OWN_TEXTS[index % OWN_TEXTS.length]
+        : FRIENDLY_TEXTS[index % FRIENDLY_TEXTS.length].replaceAll("{target}", target.display_name);
+      plaintext = `${String(index + 1).padStart(2, "0")}. ${text}`;
     }
     const encrypted = createMessage(
       conversation.rootKey,
@@ -610,6 +650,10 @@ async function addConversationMessages(client, storageRoot, conversation, target
 }
 
 async function main() {
+  const targetEmail = (process.argv[2] || TARGET_EMAIL).trim().toLowerCase();
+  if (!SUPPORTED_TARGET_EMAILS.has(targetEmail)) {
+    throw new Error("Local seed guard: target email must be tranhoang411543@gmail.com or wallnutz1313@gmail.com.");
+  }
   const envPath = path.join(BACKEND_ROOT, ".env");
   const env = dotenv.parse(await fs.readFile(envPath, "utf8"));
   const connectionString = localDatabaseConfig(env);
@@ -643,10 +687,10 @@ async function main() {
 
     const targetResult = await client.query(
       "SELECT id, email, handle, display_name, account_status FROM user_accounts WHERE lower(email) = lower($1) FOR UPDATE",
-      [TARGET_EMAIL],
+      [targetEmail],
     );
     if (targetResult.rowCount !== 1 || targetResult.rows[0].account_status !== "ACTIVE") {
-      throw new Error("User411 must exist exactly once and be active in the local database.");
+      throw new Error("The selected account must exist exactly once and be active in the local database.");
     }
     const target = targetResult.rows[0];
     const targetDevicesResult = await client.query(
@@ -654,7 +698,7 @@ async function main() {
       "FROM devices WHERE user_id = $1 AND device_status = 'ACTIVE' ORDER BY id",
       [target.id],
     );
-    if (!targetDevicesResult.rowCount) throw new Error("User411 needs an active device before UI fixtures can be seeded.");
+    if (!targetDevicesResult.rowCount) throw new Error("The selected account needs an active device before UI fixtures can be seeded.");
 
     const passwordHash = await argon2.hash(crypto.randomBytes(32).toString("base64url"), { type: argon2.argon2id });
     const peers = [];
@@ -689,22 +733,23 @@ async function main() {
     const conversations = [];
     for (let index = 0; index < DIRECT_FRIEND_COUNT; index += 1) {
       const peer = peers[index];
-      const createdAt = new Date(now - 8 * 24 * 60 * 60 * 1000 - index * 60 * 1000);
+      const createdAt = new Date(now - (MESSAGES_PER_CONVERSATION + 10) * 24 * 60 * 60 * 1000 - index * 60 * 1000);
       const conversation = await createConversation(
-        client, target, [peer], "DIRECT", null, `direct:${peer.id}`, devicesByUser, createdAt, counters,
+        client, target, [peer], "DIRECT", null, devicesByUser, createdAt, counters,
       );
       if (conversation) conversations.push(conversation);
     }
-    for (let index = 0; index < GROUPS.length; index += 1) {
-      const group = GROUPS[index];
-      const groupPeers = group.peerIndexes.map((peerIndex) => peers[peerIndex]);
-      const createdAt = new Date(now - 8 * 24 * 60 * 60 * 1000 - (DIRECT_FRIEND_COUNT + index) * 60 * 1000);
+    for (const group of GROUPS) {
+      const members = group.peerIndexes.map((index) => peers[index]);
+      const title = target.email.toLowerCase() === TARGET_EMAIL
+        ? group.title
+        : group.title.replace("UI 411", `UI ${target.handle}`);
+      const createdAt = new Date(now - (MESSAGES_PER_CONVERSATION + 8) * 24 * 60 * 60 * 1000);
       const conversation = await createConversation(
-        client, target, groupPeers, "GROUP", group.title, `group:${group.title}`, devicesByUser, createdAt, counters,
+        client, target, members, "GROUP", title, devicesByUser, createdAt, counters,
       );
       if (conversation) conversations.push(conversation);
     }
-
     for (const conversation of conversations) {
       await addConversationMessages(client, storageRoot, conversation, target, counters, createdFiles);
     }
@@ -727,7 +772,7 @@ async function main() {
     console.log(JSON.stringify({
       status: "seeded",
       database: "chatapp",
-      target: "User411",
+      target: target.email,
       added: {
         accounts: counters.accounts,
         devices: counters.devices,

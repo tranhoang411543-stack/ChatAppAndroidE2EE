@@ -56,6 +56,18 @@ export class RealtimeService implements OnModuleDestroy {
     this.publish(affectedUserIds, { type: "friendship.changed" });
   }
 
+  publishGroupMembersChanged(conversationId: string, userIds: string[]): void {
+    this.publish(userIds, { type: "conversation.members.changed", conversationId });
+  }
+
+  publishProfileAvatarChanged(userId: string, affectedUserIds: string[], hasAvatar: boolean): void {
+    this.publish(affectedUserIds, {
+      type: "profile.avatar.changed",
+      userId,
+      hasAvatar: String(hasAvatar),
+    });
+  }
+
   async onModuleDestroy(): Promise<void> {
     for (const sessions of this.sessionsByUser.values()) {
       for (const session of sessions) session.close(1001, "server stopping");

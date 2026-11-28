@@ -18,6 +18,10 @@ function validateStartupConfiguration(): void {
   if ((!pepper || pepper.trim().length === 0) && profile !== "local") {
     throw new Error("CHATAPP_VERIFICATION_CODE_PEPPER is required outside the local profile.");
   }
+  const totpEncryptionKey = process.env.CHATAPP_TOTP_ENCRYPTION_KEY;
+  if ((!totpEncryptionKey || !/^[A-Za-z0-9_-]{43}$/.test(totpEncryptionKey)) && profile !== "local") {
+    throw new Error("CHATAPP_TOTP_ENCRYPTION_KEY must be a 32-byte base64url value outside the local profile.");
+  }
   if (process.env.NODE_ENV === "production") {
     if (profile === "local") throw new Error("CHATAPP_PROFILE must not be local in production.");
     for (const name of ["CHATAPP_SMTP_USERNAME", "CHATAPP_SMTP_PASSWORD", "CHATAPP_DB_PASSWORD"]) {

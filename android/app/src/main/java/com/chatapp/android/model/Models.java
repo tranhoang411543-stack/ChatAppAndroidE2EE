@@ -1,5 +1,7 @@
 package com.chatapp.android.model;
 
+import com.chatapp.android.GroupAvatarCatalog;
+
 import com.chatapp.android.crypto.MessageCrypto;
 import java.time.Instant;
 import java.util.Map;
@@ -25,6 +27,8 @@ public final class Models {
         public final String gender;
         public final boolean hasAvatar;
         public final Instant avatarUpdatedAt;
+        public final boolean friendRequestSent;
+        public final String friendshipStatus;
 
         public Profile(
                 UUID id,
@@ -40,6 +44,46 @@ public final class Models {
                 String gender,
                 boolean hasAvatar,
                 Instant avatarUpdatedAt) {
+            this(id, handle, displayName, email, emailVerified, phoneE164, phoneVerified,
+                    pendingPhoneE164, bio, birthDate, gender, hasAvatar, avatarUpdatedAt, false);
+        }
+
+        public Profile(
+                UUID id,
+                String handle,
+                String displayName,
+                String email,
+                boolean emailVerified,
+                String phoneE164,
+                boolean phoneVerified,
+                String pendingPhoneE164,
+                String bio,
+                String birthDate,
+                String gender,
+                boolean hasAvatar,
+                Instant avatarUpdatedAt,
+                boolean friendRequestSent) {
+            this(id, handle, displayName, email, emailVerified, phoneE164, phoneVerified,
+                    pendingPhoneE164, bio, birthDate, gender, hasAvatar, avatarUpdatedAt,
+                    friendRequestSent, "UNKNOWN");
+        }
+
+        public Profile(
+                UUID id,
+                String handle,
+                String displayName,
+                String email,
+                boolean emailVerified,
+                String phoneE164,
+                boolean phoneVerified,
+                String pendingPhoneE164,
+                String bio,
+                String birthDate,
+                String gender,
+                boolean hasAvatar,
+                Instant avatarUpdatedAt,
+                boolean friendRequestSent,
+                String friendshipStatus) {
             this.id = id;
             this.handle = handle;
             this.displayName = displayName;
@@ -53,6 +97,8 @@ public final class Models {
             this.gender = gender;
             this.hasAvatar = hasAvatar;
             this.avatarUpdatedAt = avatarUpdatedAt;
+            this.friendRequestSent = friendRequestSent;
+            this.friendshipStatus = friendshipStatus == null ? "UNKNOWN" : friendshipStatus;
         }
     }
 
@@ -140,6 +186,7 @@ public final class Models {
         public final UUID id;
         public final String type;
         public final String title;
+        public final String groupAvatarId;
         public final UUID ownerUserId;
         public final long membershipVersion;
         public final String status;
@@ -164,7 +211,7 @@ public final class Models {
                 WireMessage latestMessage) {
             this(id, type, title, ownerUserId, membershipVersion, status, keyReady, keySetupRequired,
                     memberUserIds, memberDisplayNames,
-                    latestMessage == null ? 0 : latestMessage.sequenceNumber, latestMessage);
+                    latestMessage == null ? 0 : latestMessage.sequenceNumber, latestMessage, null);
         }
 
         public Conversation(
@@ -180,9 +227,28 @@ public final class Models {
                 Map<UUID, String> memberDisplayNames,
                 long latestSequence,
                 WireMessage latestMessage) {
+            this(id, type, title, ownerUserId, membershipVersion, status, keyReady, keySetupRequired,
+                    memberUserIds, memberDisplayNames, latestSequence, latestMessage, null);
+        }
+
+        public Conversation(
+                UUID id,
+                String type,
+                String title,
+                UUID ownerUserId,
+                long membershipVersion,
+                String status,
+                boolean keyReady,
+                boolean keySetupRequired,
+                List<UUID> memberUserIds,
+                Map<UUID, String> memberDisplayNames,
+                long latestSequence,
+                WireMessage latestMessage,
+                String groupAvatarId) {
             this.id = id;
             this.type = type;
             this.title = title;
+            this.groupAvatarId = "GROUP".equals(type) ? GroupAvatarCatalog.normalizeId(groupAvatarId) : null;
             this.ownerUserId = ownerUserId;
             this.membershipVersion = membershipVersion;
             this.status = status;
@@ -205,14 +271,23 @@ public final class Models {
         public final UUID epochId;
         public final UUID senderDeviceId;
         public final MessageCrypto.KeyEnvelope envelope;
+        public final int envelopeScheme;
+        public final RemoteDevice senderDevice;
 
         public ConversationKeyEnvelope(UUID conversationId, long membershipVersion, UUID epochId,
                 UUID senderDeviceId, MessageCrypto.KeyEnvelope envelope) {
+            this(conversationId, membershipVersion, epochId, senderDeviceId, envelope, 1, null);
+        }
+
+        public ConversationKeyEnvelope(UUID conversationId, long membershipVersion, UUID epochId,
+                UUID senderDeviceId, MessageCrypto.KeyEnvelope envelope, int envelopeScheme, RemoteDevice senderDevice) {
             this.conversationId = conversationId;
             this.membershipVersion = membershipVersion;
             this.epochId = epochId;
             this.senderDeviceId = senderDeviceId;
             this.envelope = envelope;
+            this.envelopeScheme = envelopeScheme;
+            this.senderDevice = senderDevice;
         }
     }
 
@@ -279,25 +354,109 @@ public final class Models {
 
     public static final class PendingDeviceSync {
         public final UUID deviceId;
+        public final UUID requestId;
+        public final int keyVersion;
         public final String label;
         public final String fingerprint;
         public final String agreementPublicKey;
         public final String signingPublicKey;
         public final String publicKeySignature;
+        public final String locationCity;
+        public final String locationCountry;
+        public final Instant lastActiveAt;
+        public final Instant requestedAt;
 
-        public PendingDeviceSync(UUID deviceId, String label, String fingerprint,
-                String agreementPublicKey, String signingPublicKey, String publicKeySignature) {
+        public PendingDeviceSync(UUID deviceId, UUID requestId, int keyVersion, String label, String fingerprint,
+                String agreementPublicKey, String signingPublicKey, String publicKeySignature,
+                String locationCity, String locationCountry, Instant lastActiveAt, Instant requestedAt) {
             this.deviceId = deviceId;
+            this.requestId = requestId;
+            this.keyVersion = keyVersion;
             this.label = label;
             this.fingerprint = fingerprint;
             this.agreementPublicKey = agreementPublicKey;
             this.signingPublicKey = signingPublicKey;
             this.publicKeySignature = publicKeySignature;
+            this.locationCity = locationCity;
+            this.locationCountry = locationCountry;
+            this.lastActiveAt = lastActiveAt;
+            this.requestedAt = requestedAt;
         }
 
         public MessageCrypto.RecipientDevice toRecipientDevice() {
             return new MessageCrypto.RecipientDevice(deviceId,
                     com.chatapp.android.crypto.Base64Url.decode(agreementPublicKey));
+        }
+    }
+
+    public static final class DeviceSwitchStatus {
+        public final String status;
+        public final UUID userId;
+        public final UUID deviceId;
+        public final UUID requestId;
+        public final RemoteDevice sourceDevice;
+        public final String accountPublicKey;
+        public final int accountKeyVersion;
+        public final boolean accountKeyConfirmed;
+        public final boolean sourceApproved;
+
+        public DeviceSwitchStatus(String status, UUID userId, UUID deviceId, UUID requestId,
+                RemoteDevice sourceDevice, String accountPublicKey, int accountKeyVersion,
+                boolean accountKeyConfirmed, boolean sourceApproved) {
+            this.status = status;
+            this.userId = userId;
+            this.deviceId = deviceId;
+            this.requestId = requestId;
+            this.sourceDevice = sourceDevice;
+            this.accountPublicKey = accountPublicKey;
+            this.accountKeyVersion = accountKeyVersion;
+            this.accountKeyConfirmed = accountKeyConfirmed;
+            this.sourceApproved = sourceApproved;
+        }
+    }
+
+    public static final class ConversationHistoryExpectation {
+        public final UUID conversationId;
+        public final int messageCount;
+        public final long lastSequence;
+
+        public ConversationHistoryExpectation(UUID conversationId, int messageCount, long lastSequence) {
+            this.conversationId = conversationId;
+            this.messageCount = messageCount;
+            this.lastSequence = lastSequence;
+        }
+    }
+
+    public static final class DownloadedConversationHistory {
+        public final UUID conversationId;
+        public final int downloadedMessageCount;
+        public final long lastSequence;
+        public final boolean historyComplete;
+
+        public DownloadedConversationHistory(UUID conversationId, int downloadedMessageCount,
+                long lastSequence, boolean historyComplete) {
+            this.conversationId = conversationId;
+            this.downloadedMessageCount = downloadedMessageCount;
+            this.lastSequence = lastSequence;
+            this.historyComplete = historyComplete;
+        }
+    }
+
+    public static final class DeviceSwitchManifest {
+        public final int totalConversationKeys;
+        public final int totalLegacyMessageKeys;
+        public final int totalLegacyAttachmentKeys;
+        public final int totalMessages;
+        public final List<ConversationHistoryExpectation> conversations;
+
+        public DeviceSwitchManifest(int totalConversationKeys, int totalLegacyMessageKeys,
+                int totalLegacyAttachmentKeys, int totalMessages,
+                List<ConversationHistoryExpectation> conversations) {
+            this.totalConversationKeys = totalConversationKeys;
+            this.totalLegacyMessageKeys = totalLegacyMessageKeys;
+            this.totalLegacyAttachmentKeys = totalLegacyAttachmentKeys;
+            this.totalMessages = totalMessages;
+            this.conversations = List.copyOf(conversations);
         }
     }
 
@@ -309,6 +468,12 @@ public final class Models {
         public final String agreementPublicKey;
         public final String signingPublicKey;
         public final String publicKeySignature;
+        public final String accountPublicKey;
+        public final int accountKeyVersion;
+        public final String accountKeySignature;
+        public final String accountKeySigningPublicKey;
+        public final UUID accountKeySignerDeviceId;
+        public final RemoteDevice accountKeySignerDevice;
 
         public RemoteDevice(
                 UUID deviceId,
@@ -318,6 +483,24 @@ public final class Models {
                 String agreementPublicKey,
                 String signingPublicKey,
                 String publicKeySignature) {
+            this(deviceId, userId, keyVersion, fingerprint, agreementPublicKey, signingPublicKey,
+                    publicKeySignature, null, 0, null, null, null, null);
+        }
+
+        public RemoteDevice(
+                UUID deviceId,
+                UUID userId,
+                int keyVersion,
+                String fingerprint,
+                String agreementPublicKey,
+                String signingPublicKey,
+                String publicKeySignature,
+                String accountPublicKey,
+                int accountKeyVersion,
+                String accountKeySignature,
+                String accountKeySigningPublicKey,
+                UUID accountKeySignerDeviceId,
+                RemoteDevice accountKeySignerDevice) {
             this.deviceId = deviceId;
             this.userId = userId;
             this.keyVersion = keyVersion;
@@ -325,6 +508,12 @@ public final class Models {
             this.agreementPublicKey = agreementPublicKey;
             this.signingPublicKey = signingPublicKey;
             this.publicKeySignature = publicKeySignature;
+            this.accountPublicKey = accountPublicKey;
+            this.accountKeyVersion = accountKeyVersion;
+            this.accountKeySignature = accountKeySignature;
+            this.accountKeySigningPublicKey = accountKeySigningPublicKey;
+            this.accountKeySignerDeviceId = accountKeySignerDeviceId;
+            this.accountKeySignerDevice = accountKeySignerDevice;
         }
 
         public MessageCrypto.RecipientDevice toRecipientDevice() {
@@ -375,6 +564,40 @@ public final class Models {
             this.createdAt = createdAt;
             this.ownEnvelope = ownEnvelope;
             this.attachmentIds = List.copyOf(attachmentIds);
+        }
+    }
+
+    /** Metadata for a push that FCM accepted but this device has not acknowledged as processed. */
+    public static final class PushDelivery {
+        public final UUID messageId;
+        public final UUID conversationId;
+        public final long sequenceNumber;
+        public final String conversationType;
+        public final String title;
+        public final String groupAvatarId;
+        public final UUID senderUserId;
+        public final String senderName;
+        public final String packetKind;
+
+        public PushDelivery(
+                UUID messageId,
+                UUID conversationId,
+                long sequenceNumber,
+                String conversationType,
+                String title,
+                String groupAvatarId,
+                UUID senderUserId,
+                String senderName,
+                String packetKind) {
+            this.messageId = messageId;
+            this.conversationId = conversationId;
+            this.sequenceNumber = sequenceNumber;
+            this.conversationType = conversationType;
+            this.title = title;
+            this.groupAvatarId = groupAvatarId;
+            this.senderUserId = senderUserId;
+            this.senderName = senderName;
+            this.packetKind = packetKind;
         }
     }
 

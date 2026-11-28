@@ -18,7 +18,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase;
                 ConversationSyncStateEntity.class,
                 MessageOutboxEntity.class
         },
-        version = 3,
+        version = 4,
         exportSchema = false)
 public abstract class ChatLocalDatabase extends RoomDatabase {
     private static volatile ChatLocalDatabase instance;
@@ -47,6 +47,13 @@ public abstract class ChatLocalDatabase extends RoomDatabase {
         }
     };
 
+    private static final Migration MIGRATION_3_4 = new Migration(3, 4) {
+        @Override
+        public void migrate(SupportSQLiteDatabase database) {
+            database.execSQL("ALTER TABLE `conversations` ADD COLUMN `groupAvatarId` TEXT");
+        }
+    };
+
     public static ChatLocalDatabase getInstance(Context context) {
         ChatLocalDatabase current = instance;
         if (current != null) return current;
@@ -57,7 +64,7 @@ public abstract class ChatLocalDatabase extends RoomDatabase {
                                 context.getApplicationContext(),
                                 ChatLocalDatabase.class,
                                 "chat_local.db")
-                        .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                         .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
                         .build();
                 instance = current;

@@ -1,7 +1,7 @@
 <selector xmlns:android="http://schemas.android.com/apk/res/android">
     <item android:state_pressed="true">
         <shape>
-            <solid android:color="@color/primary_soft" />
+            <solid android:color="@android:color/transparent" />
             <corners android:radius="4dp" />
         </shape>
     </item>

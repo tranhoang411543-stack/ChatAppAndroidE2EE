@@ -21,7 +21,6 @@ import com.chatapp.android.realtime.RealtimeSocket;
 
 import java.util.ArrayList;
 import java.util.HashSet;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -37,14 +36,15 @@ import java.util.concurrent.Executors;
 public final class ChatRepository implements AutoCloseable {
     public static final int HISTORY_PAGE_SIZE = 20;
     private static final int SEARCH_CONTEXT_SIZE = 10;
-    private static final long OUTBOX_RETRY_BASE_DELAY_MS = 30_000L;
-    private static final long OUTBOX_RETRY_MAX_DELAY_MS = 30 * 60_000L;
-    private static final int OUTBOX_MAX_AUTOMATIC_ATTEMPTS = 8;
 
     public interface Callback<T> {
         void onSuccess(T value);
 
         void onFailure(Exception failure);
+    }
+
+    public interface ProgressCallback {
+        void onProgress(int completed, int total);
     }
 
     /** A bounded encrypted history result. Plaintext is intentionally not represented here. */
@@ -71,7 +71,9 @@ public final class ChatRepository implements AutoCloseable {
     private final ExecutorService databaseExecutor = Executors.newSingleThreadExecutor();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final SyncCoordinator syncCoordinator;
-    private final Map<String, OutboxDrain> outboxDrains = new HashMap<>();
+    // These sets are only accessed by databaseExecutor.
+    private final Set<String> preparedOutboxAccounts = new HashSet<>();
+    private final Set<String> inFlightOutboxMessages = new HashSet<>();
 
     public ChatRepository(Context context, ApiClient api) {
         this(context, api, new ChatLocalStore(context));
@@ -156,10 +158,10 @@ public final class ChatRepository implements AutoCloseable {
         databaseExecutor.execute(() -> {
             try {
                 if (!syncCoordinator.isGenerationCurrent(account, generation)) return;
+                prepareOutboxAccount(account);
                 MessageOutboxEntity existing = localStore.database().messageOutboxDao()
                         .get(account, row.clientMessageId);
                 if (existing == null) localStore.database().messageOutboxDao().insert(row);
-                OutboxJobScheduler.schedule(appContext, account);
                 if (syncCoordinator.isGenerationCurrent(account, generation)) postSuccess(callback, null);
             } catch (Exception exception) {
                 postFailure(callback, exception);
@@ -173,8 +175,8 @@ public final class ChatRepository implements AutoCloseable {
         String messageId = requiredId(clientMessageId, "clientMessageId");
         databaseExecutor.execute(() -> {
             try {
+                prepareOutboxAccount(account);
                 localStore.database().messageOutboxDao().resetForManualRetry(account, messageId);
-                OutboxJobScheduler.schedule(appContext, account);
                 postSuccess(callback, null);
             } catch (Exception exception) {
                 postFailure(callback, exception);
@@ -195,145 +197,100 @@ public final class ChatRepository implements AutoCloseable {
         });
     }
 
-    /** Sends queued packets in creation order. A process restart can safely retry SENDING rows. */
-    public void flushOutbox(String accountId, Callback<Void> callback) {
+    /** Stops jobs from older versions and preserves their unsent packets as failed. */
+    public void disableOutboxRecovery(String accountId) {
         String account = required(accountId, "accountId");
-        synchronized (outboxDrains) {
-            OutboxDrain drain = outboxDrains.computeIfAbsent(account, ignored -> new OutboxDrain());
-            if (callback != null) drain.callbacks.add(callback);
-            drain.requested = true;
-            if (drain.running) return;
-            drain.running = true;
-            drain.requested = false;
-            drain.failure = null;
-        }
-        databaseExecutor.execute(() -> drainNextOutboxMessage(account));
+        OutboxJobScheduler.cancel(appContext, account);
+        databaseExecutor.execute(() -> {
+            try {
+                prepareOutboxAccount(account);
+            } catch (Exception ignored) {
+                // Sending checks again and reports any database error to the caller.
+            }
+        });
     }
 
-    /** Schedules the persisted Android job as a process-death/reboot recovery path. */
-    public void scheduleOutboxRecovery(String accountId) {
-        OutboxJobScheduler.schedule(appContext, required(accountId, "accountId"));
+    public void cancelOutboxRecovery(String accountId) {
+        OutboxJobScheduler.cancel(appContext, required(accountId, "accountId"));
     }
 
-    private void drainNextOutboxMessage(String accountId) {
-        com.chatapp.android.model.Session activeSession = api.currentSessionOrNull();
-        if (activeSession == null || !accountId.equals(activeSession.userId().toString())) {
-            recordOutboxDrainFailure(accountId, new ApiClient.ApiFailure(
-                    0, "ACCOUNT_SESSION_CHANGED", "Tài khoản đã thay đổi."));
-            finishOutboxDrain(accountId);
-            return;
-        }
-        final MessageOutboxEntity row;
+    private void prepareOutboxAccount(String accountId) {
+        if (preparedOutboxAccounts.contains(accountId)) return;
+        localStore.database().messageOutboxDao().markInterruptedAsFailed(accountId);
+        preparedOutboxAccounts.add(accountId);
+    }
+
+    /** Attempts only the packet explicitly selected by the user; it is never auto-retried. */
+    public void sendOutboxMessage(String accountId, UUID clientMessageId, Callback<Void> callback) {
+        String account = required(accountId, "accountId");
+        String messageId = requiredId(clientMessageId, "clientMessageId");
+        databaseExecutor.execute(() -> {
+            String requestKey = account + ":" + messageId;
+            boolean started = false;
+            try {
+                prepareOutboxAccount(account);
+                MessageOutboxEntity row = localStore.database().messageOutboxDao().get(account, messageId);
+                if (row == null) throw new IllegalStateException("Message is no longer available.");
+                if (inFlightOutboxMessages.contains(requestKey)) {
+                    throw new IllegalStateException("Message is already being sent.");
+                }
+                com.chatapp.android.model.Session active = api.currentSessionOrNull();
+                if (active == null || !account.equals(active.userId().toString())) {
+                    ApiClient.ApiFailure failure = new ApiClient.ApiFailure(
+                            0, "ACCOUNT_SESSION_CHANGED", "Tài khoản đã thay đổi.");
+                    markOutboxSendFailed(account, messageId, failure);
+                    throw failure;
+                }
+                inFlightOutboxMessages.add(requestKey);
+                started = true;
+                localStore.database().messageOutboxDao().markSending(account, messageId, System.currentTimeMillis());
+                api.sendOutboxMessage(account, UUID.fromString(row.conversationId), row.toPacket(),
+                        new ApiClient.Callback<>() {
+                            @Override public void onSuccess(Models.WireMessage message) {
+                                databaseExecutor.execute(() -> {
+                                    try {
+                                        localStore.acknowledgeOutboxMessage(account, row.conversationId, messageId, message);
+                                        postSuccess(callback, null);
+                                    } catch (Exception failure) {
+                                        markOutboxSendFailed(account, messageId, failure);
+                                        postFailure(callback, failure);
+                                    } finally {
+                                        inFlightOutboxMessages.remove(requestKey);
+                                    }
+                                });
+                            }
+
+                            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                                databaseExecutor.execute(() -> {
+                                    try {
+                                        markOutboxSendFailed(account, messageId, failure);
+                                        postFailure(callback, failure);
+                                    } finally {
+                                        inFlightOutboxMessages.remove(requestKey);
+                                    }
+                                });
+                            }
+                        });
+            } catch (Exception failure) {
+                if (started) {
+                    inFlightOutboxMessages.remove(requestKey);
+                    markOutboxSendFailed(account, messageId, failure);
+                }
+                postFailure(callback, failure);
+            }
+        });
+    }
+
+    private void markOutboxSendFailed(String accountId, String messageId, Exception failure) {
+        String code = failure instanceof ApiClient.ApiFailure apiFailure ? apiFailure.code() : "SEND_FAILED";
+        boolean staleKey = "MEMBERSHIP_VERSION_STALE".equals(code)
+                || "CONVERSATION_KEYS_NOT_READY".equals(code);
         try {
-            List<MessageOutboxEntity> pending = localStore.database().messageOutboxDao().getRetryable(accountId);
-            if (pending.isEmpty()) {
-                finishOutboxDrain(accountId);
-                return;
-            }
-            row = pending.get(0);
-            if (row.nextRetryAtEpochMillis > System.currentTimeMillis()) {
-                recordOutboxDrainFailure(accountId, new ApiClient.ApiFailure(
-                        0, "OUTBOX_RETRY_DEFERRED", "Tin nhắn đang chờ đến lượt thử lại."));
-                finishOutboxDrain(accountId);
-                return;
-            }
-            localStore.database().messageOutboxDao().markSending(
-                    accountId, row.clientMessageId, System.currentTimeMillis());
-        } catch (Exception exception) {
-            recordOutboxDrainFailure(accountId, exception);
-            finishOutboxDrain(accountId);
-            return;
+            localStore.database().messageOutboxDao().updateStateAndRetryAt(accountId, messageId,
+                    staleKey ? MessageOutboxEntity.WAITING_FOR_KEY_REFRESH : MessageOutboxEntity.FAILED, code, 0L);
+        } catch (RuntimeException exception) {
+            android.util.Log.w("ChatRepository", "Could not update the unsent message state.");
         }
-        try {
-            api.sendOutboxMessage(accountId, UUID.fromString(row.conversationId), row.toPacket(),
-                    new ApiClient.Callback<>() {
-                        @Override public void onSuccess(Models.WireMessage message) {
-                            databaseExecutor.execute(() -> {
-                                try {
-                                    localStore.acknowledgeOutboxMessage(accountId, row.conversationId,
-                                            row.clientMessageId, message);
-                                    drainNextOutboxMessage(accountId);
-                                } catch (Exception exception) {
-                                    recordOutboxDrainFailure(accountId, exception);
-                                    finishOutboxDrain(accountId);
-                                }
-                            });
-                        }
-
-                        @Override public void onFailure(ApiClient.ApiFailure failure) {
-                            databaseExecutor.execute(() -> {
-                                boolean retryable = "NO_NETWORK".equals(failure.code())
-                                        || "NETWORK_OR_PROTOCOL_ERROR".equals(failure.code())
-                                        || "ACCOUNT_SESSION_CHANGED".equals(failure.code());
-                                boolean staleKey = "MEMBERSHIP_VERSION_STALE".equals(failure.code())
-                                        || "CONVERSATION_KEYS_NOT_READY".equals(failure.code());
-                                MessageOutboxEntity attempted = localStore.database().messageOutboxDao()
-                                        .get(accountId, row.clientMessageId);
-                                boolean retryLimitReached = retryable && attempted != null
-                                        && attempted.attemptCount >= OUTBOX_MAX_AUTOMATIC_ATTEMPTS;
-                                long nextRetryAt = retryable && !retryLimitReached && attempted != null
-                                        ? nextOutboxRetryAt(attempted.attemptCount) : 0L;
-                                localStore.database().messageOutboxDao().updateStateAndRetryAt(accountId,
-                                        row.clientMessageId,
-                                        retryLimitReached ? MessageOutboxEntity.FAILED
-                                                : retryable ? MessageOutboxEntity.PENDING
-                                                : staleKey ? MessageOutboxEntity.WAITING_FOR_KEY_REFRESH
-                                                : MessageOutboxEntity.FAILED,
-                                        retryLimitReached ? "RETRY_LIMIT_REACHED" : failure.code(), nextRetryAt);
-                                recordOutboxDrainFailure(accountId, retryLimitReached
-                                        ? new ApiClient.ApiFailure(0, "OUTBOX_RETRY_LIMIT_REACHED",
-                                                "Tin nhắn tạm dừng sau nhiều lần gửi không thành công.")
-                                        : failure);
-                                if (retryable && !retryLimitReached) finishOutboxDrain(accountId);
-                                else drainNextOutboxMessage(accountId);
-                            });
-                        }
-                    });
-        } catch (Exception exception) {
-            recordOutboxDrainFailure(accountId, exception);
-            finishOutboxDrain(accountId);
-        }
-    }
-
-    private void recordOutboxDrainFailure(String accountId, Exception failure) {
-        synchronized (outboxDrains) {
-            OutboxDrain drain = outboxDrains.computeIfAbsent(accountId, ignored -> new OutboxDrain());
-            if (drain.failure == null) drain.failure = failure;
-        }
-    }
-
-    private static long nextOutboxRetryAt(int attemptCount) {
-        long delay = OUTBOX_RETRY_BASE_DELAY_MS;
-        for (int attempt = 1; attempt < attemptCount && delay < OUTBOX_RETRY_MAX_DELAY_MS; attempt++) {
-            delay = Math.min(OUTBOX_RETRY_MAX_DELAY_MS, delay * 2);
-        }
-        return System.currentTimeMillis() + delay;
-    }
-
-    private void finishOutboxDrain(String accountId) {
-        synchronized (outboxDrains) {
-            OutboxDrain drain = outboxDrains.computeIfAbsent(accountId, ignored -> new OutboxDrain());
-            if (drain.requested) {
-                drain.requested = false;
-                databaseExecutor.execute(() -> drainNextOutboxMessage(accountId));
-                return;
-            }
-            drain.running = false;
-            Exception failure = drain.failure;
-            List<Callback<Void>> callbacks = new ArrayList<>(drain.callbacks);
-            drain.callbacks.clear();
-            for (Callback<Void> callback : callbacks) {
-                if (failure == null) postSuccess(callback, null);
-                else postFailure(callback, failure);
-            }
-        }
-    }
-
-    private static final class OutboxDrain {
-        private boolean running;
-        private boolean requested;
-        private Exception failure;
-        private final List<Callback<Void>> callbacks = new ArrayList<>();
     }
 
     public LiveData<List<Models.Friend>> observeFriends(String accountId) {
@@ -358,6 +315,12 @@ public final class ChatRepository implements AutoCloseable {
     /** Coalesces overlapping foreground/reconnect work and refreshes stale snapshots plus message cursors. */
     public void syncAccount(String accountId, Callback<Void> callback) {
         syncCoordinator.syncAccount(accountId, callback);
+    }
+
+    /** Downloads and persists every encrypted history page as part of a device handoff. */
+    public void restoreDeviceSwitchPreviews(String accountId, Models.DeviceSwitchManifest manifest,
+            ProgressCallback progress, Callback<List<Models.DownloadedConversationHistory>> callback) {
+        syncCoordinator.restoreDeviceSwitchPreviews(accountId, manifest, progress, callback);
     }
 
     /** Cursor-syncs a single conversation without requiring a full account snapshot refresh. */
@@ -520,7 +483,18 @@ public final class ChatRepository implements AutoCloseable {
             syncFriendships(accountId, null);
         } else if ("message.created".equals(event.type) && event.conversationId != null) {
             try {
-                syncConversation(accountId, UUID.fromString(event.conversationId), null);
+                UUID conversationId = UUID.fromString(event.conversationId);
+                // A first message can create a direct conversation while the recipient is offline.
+                // Refresh metadata first so the new chat appears before its encrypted page is saved.
+                syncConversations(accountId, new Callback<>() {
+                    @Override public void onSuccess(Void ignored) {
+                        syncConversation(accountId, conversationId, null);
+                    }
+
+                    @Override public void onFailure(Exception failure) {
+                        syncConversation(accountId, conversationId, null);
+                    }
+                });
             } catch (IllegalArgumentException ignored) {
                 // Ignore malformed invalidation IDs; the server cursor remains authoritative.
             }
@@ -530,6 +504,18 @@ public final class ChatRepository implements AutoCloseable {
     /** Removes all device-local rows for the supplied account, typically during logout/account replacement. */
     public void clearAccount(String accountId, Callback<Void> callback) {
         syncCoordinator.clearAccount(required(accountId, "accountId"), callback);
+    }
+
+    public void clearOutbox(String accountId, Callback<Void> callback) {
+        String account = required(accountId, "accountId");
+        databaseExecutor.execute(() -> {
+            try {
+                localStore.clearOutbox(account);
+                mainHandler.post(() -> callback.onSuccess(null));
+            } catch (Exception exception) {
+                mainHandler.post(() -> callback.onFailure(exception));
+            }
+        });
     }
 
     ChatLocalStore localStore() {

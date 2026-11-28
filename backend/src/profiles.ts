@@ -62,6 +62,7 @@ import {
 } from "./auth.service";
 import { PhoneVerificationConfirmDto, PhoneVerificationRequestDto } from "./auth.dto";
 import { AuthenticatedActor } from "./common";
+import { RealtimeService } from "./realtime";
 
 enum Gender {
   FEMALE = "FEMALE",
@@ -88,6 +89,12 @@ export class ProfileUpdateDto {
   @IsOptional()
   @IsEnum(Gender)
   gender?: Gender | null;
+}
+
+export class PhoneUpdateDto {
+  @IsString()
+  @Matches(/^[0-9]{10}$/)
+  phone!: string;
 }
 
 export class DeviceSyncKeyEnvelopeDto {
@@ -182,12 +189,41 @@ interface Row extends Record<string, unknown> {
   [key: string]: unknown;
 }
 
+interface UserSearchCriteria {
+  escapedQuery: string;
+  emailLookup: string | null;
+  phoneLookup: string | null;
+}
+
 @Injectable()
 export class ProfileService {
   constructor(
     private readonly db: DatabaseService,
     private readonly localSms: LocalDemoSmsInbox,
+    private readonly realtime: RealtimeService,
   ) {}
+
+  private userSearchCriteria(rawQuery: string | undefined): UserSearchCriteria {
+    const query = (rawQuery || "").trim();
+    if (query.length < 2) {
+      throw badRequest("SEARCH_QUERY_TOO_SHORT", "Enter at least two characters to search.");
+    }
+    if (query.length > 254) {
+      throw badRequest("SEARCH_QUERY_TOO_LONG", "The search query is too long.");
+    }
+    // Keep wildcard characters literal so search results and avatar authorization share semantics.
+    const escapedQuery = query.replace(/[!%_]/g, "!$&");
+    const emailLookup = query.includes("@") ? query.toLowerCase() : null;
+    let phoneLookup: string | null = null;
+    if (/^\+?[0-9\s().-]+$/.test(query)) {
+      try {
+        phoneLookup = normalizePhoneE164(query);
+      } catch {
+        // A query that is not a valid E.164 or supported Vietnamese number is not a phone lookup.
+      }
+    }
+    return { escapedQuery, emailLookup, phoneLookup };
+  }
 
   async current(actor: AuthenticatedActor): Promise<Record<string, unknown>> {
     const result = await this.db.query<Row>(
@@ -259,40 +295,134 @@ export class ProfileService {
     return this.current(actor);
   }
 
-  async search(query: string | undefined): Promise<Array<Record<string, unknown>>> {
-    const search = (query || "").trim();
-    if (search.length < 2) {
-      throw badRequest("SEARCH_QUERY_TOO_SHORT", "Enter at least two characters to search.");
-    }
-    if (search.length > 254) {
-      throw badRequest("SEARCH_QUERY_TOO_LONG", "The search query is too long.");
-    }
-    // Keep wildcard characters literal so a user cannot turn a directory lookup into an
-    // unbounded match. Email and verified phone lookups are exact matches only.
-    const escapedSearch = search.replace(/[!%_]/g, "!$&");
-    const emailLookup = search.includes("@") ? search.toLowerCase() : null;
-    let phoneLookup: string | null = null;
-    if (/^\+?[0-9\s().-]+$/.test(search)) {
-      try {
-        phoneLookup = normalizePhoneE164(search);
-      } catch {
-        // A query that is not a valid E.164 or supported Vietnamese number is not a phone lookup.
+  async updatePhone(actor: AuthenticatedActor, request: PhoneUpdateDto): Promise<Record<string, unknown>> {
+    const phoneE164 = request.phone.startsWith("0")
+      ? normalizePhoneE164(request.phone)
+      : normalizePhoneE164(`+84${request.phone}`);
+    await this.db.tx(async (client) => {
+      const userResult = await client.query<Row>(
+        "SELECT phone_e164 FROM user_accounts WHERE id = $1 FOR UPDATE",
+        [actor.userId],
+      );
+      if (!userResult.rows[0]) throw notFound("USER_NOT_FOUND");
+
+      const existing = await client.query(
+        "SELECT 1 FROM user_accounts WHERE phone_e164 = $1 AND id <> $2",
+        [phoneE164, actor.userId],
+      );
+      if (existing.rowCount) {
+        throw conflict("PHONE_ALREADY_REGISTERED", "Số điện thoại này đã được dùng cho một tài khoản khác.");
       }
-    }
-    const result = await this.db.query<Row>(
-      "SELECT id, handle, display_name FROM user_accounts WHERE account_status = 'ACTIVE' " +
-      "AND (display_name ILIKE '%' || $1 || '%' ESCAPE '!' " +
-      "OR handle ILIKE '%' || $1 || '%' ESCAPE '!' " +
-      "OR ($2::text IS NOT NULL AND lower(email) = $2) " +
-      "OR ($3::text IS NOT NULL AND phone_e164 = $3)) " +
-      "ORDER BY handle ASC LIMIT 20",
-      [escapedSearch, emailLookup, phoneLookup],
+
+      await client.query(
+        "UPDATE user_accounts SET phone_e164 = $1, updated_at = now() WHERE id = $2",
+        [phoneE164, actor.userId],
+      );
+      await client.query(
+        "UPDATE phone_verification_codes SET consumed_at = now() WHERE user_id = $1 AND consumed_at IS NULL",
+        [actor.userId],
+      );
+    });
+    return this.current(actor);
+  }
+
+  private userSearchSql(): string {
+    return (
+      "SELECT u.id, u.handle, u.display_name, avatar.updated_at AS avatar_updated_at, " +
+      "friendship.friendship_status, friendship.requested_by_user_id " +
+      "FROM user_accounts u LEFT JOIN profile_avatars avatar ON avatar.user_id = u.id " +
+      "LEFT JOIN friendships friendship ON friendship.user_low_id = LEAST($4::uuid, u.id) " +
+      "AND friendship.user_high_id = GREATEST($4::uuid, u.id) " +
+      "WHERE u.account_status = 'ACTIVE' " +
+      "AND COALESCE(friendship.friendship_status, '') <> 'BLOCKED' " +
+      "AND (u.display_name ILIKE '%' || $1 || '%' ESCAPE '!' " +
+      "OR u.handle ILIKE '%' || $1 || '%' ESCAPE '!' " +
+      "OR ($2::text IS NOT NULL AND lower(u.email) = $2) " +
+      "OR ($3::text IS NOT NULL AND u.phone_e164 = $3)) " +
+      "ORDER BY u.handle ASC LIMIT 20"
     );
-    return result.rows.map((user) => ({
+  }
+
+  private searchRelationship(user: Row, actor: AuthenticatedActor): string {
+    if (user.friendship_status === "ACCEPTED") return "ACCEPTED";
+    if (user.friendship_status === "PENDING") {
+      return String(user.requested_by_user_id) === actor.userId ? "PENDING_OUTGOING" : "PENDING_INCOMING";
+    }
+    return "NONE";
+  }
+
+  private searchResult(user: Row, actor: AuthenticatedActor): Record<string, unknown> {
+    const friendshipStatus = this.searchRelationship(user, actor);
+    return {
       id: user.id,
       handle: user.handle,
       displayName: user.display_name,
-    }));
+      hasAvatar: user.avatar_updated_at !== null,
+      avatarUpdatedAt: user.avatar_updated_at,
+      friendRequestSent: friendshipStatus === "PENDING_OUTGOING",
+      friendshipStatus,
+    };
+  }
+
+  async search(actor: AuthenticatedActor, query: string | undefined): Promise<Array<Record<string, unknown>>> {
+    const criteria = this.userSearchCriteria(query);
+    const result = await this.db.query<Row>(this.userSearchSql(),
+      [criteria.escapedQuery, criteria.emailLookup, criteria.phoneLookup, actor.userId]);
+    return result.rows.map((user) => this.searchResult(user, actor));
+  }
+
+  async searchProfile(actor: AuthenticatedActor, userId: string, query: string | undefined): Promise<Record<string, unknown>> {
+    const criteria = this.userSearchCriteria(query);
+    // The detail is available only for one currently visible, non-blocked search result.
+    const result = await this.db.query<Row>(
+      "WITH searchable AS (" + this.userSearchSql() + ") " +
+      "SELECT searchable.*, u.birth_date::text AS birth_date, u.gender FROM searchable " +
+      "JOIN user_accounts u ON u.id = searchable.id " +
+      "WHERE searchable.id = $5::uuid AND searchable.id <> $4::uuid",
+      [criteria.escapedQuery, criteria.emailLookup, criteria.phoneLookup, actor.userId, userId],
+    );
+    const user = result.rows[0];
+    if (!user) throw notFound("USER_NOT_FOUND");
+    return { ...this.searchResult(user, actor), birthDate: user.birth_date, gender: user.gender };
+  }
+
+  async contactProfile(actor: AuthenticatedActor, userId: string): Promise<Record<string, unknown>> {
+    const result = await this.db.query<Row>(
+      "SELECT u.id, u.handle, u.display_name, u.birth_date::text AS birth_date, u.gender, " +
+      "avatar.updated_at AS avatar_updated_at, friendship.friendship_status, friendship.requested_by_user_id " +
+      "FROM user_accounts u " +
+      "JOIN friendships friendship ON friendship.user_low_id = LEAST($1::uuid, u.id) " +
+      "AND friendship.user_high_id = GREATEST($1::uuid, u.id) " +
+      "AND friendship.friendship_status IN ('ACCEPTED', 'PENDING') " +
+      "LEFT JOIN profile_avatars avatar ON avatar.user_id = u.id " +
+      "WHERE u.id = $2::uuid AND u.id <> $1::uuid AND u.account_status = 'ACTIVE'",
+      [actor.userId, userId],
+    );
+    const user = result.rows[0];
+    if (!user) throw notFound("USER_NOT_FOUND");
+    return { ...this.searchResult(user, actor), birthDate: user.birth_date, gender: user.gender };
+  }
+
+  async groupMemberProfile(actor: AuthenticatedActor, conversationId: string, userId: string): Promise<Record<string, unknown>> {
+    const result = await this.db.query<Row>(
+      "SELECT u.id, u.handle, u.display_name, u.birth_date::text AS birth_date, u.gender, " +
+      "avatar.updated_at AS avatar_updated_at, friendship.friendship_status, friendship.requested_by_user_id " +
+      "FROM conversations c " +
+      "JOIN conversation_members viewer ON viewer.conversation_id = c.id " +
+      "AND viewer.user_id = $1::uuid AND viewer.member_status = 'ACTIVE' " +
+      "JOIN conversation_members peer ON peer.conversation_id = c.id AND peer.user_id = $2::uuid " +
+      "JOIN user_accounts u ON u.id = peer.user_id AND u.account_status = 'ACTIVE' " +
+      "LEFT JOIN profile_avatars avatar ON avatar.user_id = u.id " +
+      "LEFT JOIN friendships friendship ON friendship.user_low_id = LEAST($1::uuid, u.id) " +
+      "AND friendship.user_high_id = GREATEST($1::uuid, u.id) " +
+      "WHERE c.id = $3::uuid AND c.conversation_type = 'GROUP' " +
+      "AND c.conversation_status IN ('ACTIVE', 'CLOSED') " +
+      "AND COALESCE(friendship.friendship_status, '') <> 'BLOCKED'",
+      [actor.userId, userId, conversationId],
+    );
+    const user = result.rows[0];
+    if (!user) throw notFound("USER_NOT_FOUND");
+    return { ...this.searchResult(user, actor), birthDate: user.birth_date, gender: user.gender };
   }
 
   async publicProfile(userId: string): Promise<Record<string, unknown>> {
@@ -377,11 +507,10 @@ export class ProfileService {
         return "invalid";
       }
       if (!verificationCodeMatches(request.code, code.code_hash as Buffer)) {
-        const next = Number(code.failed_attempts) + 1;
         await client.query(
-          "UPDATE phone_verification_codes SET failed_attempts = $1, " +
-          "consumed_at = CASE WHEN $1 >= $2 THEN $3 ELSE consumed_at END WHERE id = $4",
-          [next, maxAttempts, now, code.id],
+          "UPDATE phone_verification_codes SET failed_attempts = failed_attempts + 1, " +
+          "consumed_at = CASE WHEN failed_attempts + 1 >= $1 THEN $2 ELSE consumed_at END WHERE id = $3",
+          [maxAttempts, now, code.id],
         );
         return "invalid";
       }
@@ -453,6 +582,9 @@ export class ProfileService {
         "AND revoked_at IS NULL AND refresh_expires_at > now() RETURNING id",
         [actor.userId, deviceId],
       );
+      if ((result.rowCount || 0) > 0) {
+        await client.query("DELETE FROM device_push_tokens WHERE user_id = $1 AND device_id = $2", [actor.userId, deviceId]);
+      }
       return result.rowCount || 0;
     });
     if (revoked === 0) throw notFound("DEVICE_SESSION_NOT_FOUND");
@@ -460,14 +592,25 @@ export class ProfileService {
 
   async listPendingDeviceSync(actor: AuthenticatedActor): Promise<Array<Record<string, unknown>>> {
     const result = await this.db.query<Row>(
-      "SELECT id, label, fingerprint, agreement_public_key, signing_public_key, public_key_signature " +
-      "FROM devices WHERE user_id = $1 AND device_status = 'PENDING_SYNC' ORDER BY created_at ASC",
-      [actor.userId],
+      "SELECT d.id, d.label, d.key_version, d.fingerprint, d.agreement_public_key, d.signing_public_key, d.public_key_signature, " +
+      "d.location_city, d.location_country, d.last_seen_at, r.id AS switch_request_id, r.created_at AS requested_at " +
+      "FROM devices d JOIN device_switch_requests r ON r.target_device_id = d.id " +
+      "AND r.user_id = d.user_id WHERE d.user_id = $1 AND d.device_status = 'PENDING_SYNC' " +
+      "AND r.source_device_id = $2 AND r.expires_at > now() " +
+      "AND r.status IN ('WAITING_SOURCE_APPROVAL', 'TRANSFERRING_KEYS', 'KEYS_READY') " +
+      "ORDER BY d.created_at ASC",
+      [actor.userId, actor.deviceId],
     );
     return result.rows.map((row) => ({
       deviceId: row.id,
+      requestId: row.switch_request_id,
+      keyVersion: Number(row.key_version),
       label: row.label,
       fingerprint: row.fingerprint,
+      city: row.location_city,
+      country: row.location_country,
+      lastActiveAt: row.last_seen_at,
+      requestedAt: row.requested_at,
       agreementPublicKey: Buffer.from(row.agreement_public_key as Buffer).toString("base64url"),
       signingPublicKey: Buffer.from(row.signing_public_key as Buffer).toString("base64url"),
       publicKeySignature: Buffer.from(row.public_key_signature as Buffer).toString("base64url"),
@@ -480,7 +623,7 @@ export class ProfileService {
       "JOIN conversation_members m ON m.conversation_id = e.conversation_id AND m.user_id = $1 " +
       "JOIN conversation_key_envelopes ke ON ke.conversation_id = e.conversation_id " +
       "AND ke.membership_version = e.membership_version AND ke.recipient_device_id = $2 " +
-      "WHERE m.joined_membership_version <= e.membership_version " +
+      "WHERE m.member_status = 'ACTIVE' AND m.joined_membership_version <= e.membership_version " +
       "AND (m.left_membership_version IS NULL OR m.left_membership_version > e.membership_version) " +
       "ORDER BY e.conversation_id, e.membership_version",
       [actor.userId, actor.deviceId],
@@ -500,7 +643,7 @@ export class ProfileService {
       "JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = $1 " +
       "JOIN message_key_envelopes e ON e.message_id = m.id AND e.recipient_device_id = $2 " +
       "WHERE m.protocol_version = 1 AND ($3::uuid IS NULL OR m.id > $3::uuid) " +
-      "AND cm.joined_membership_version <= m.membership_version " +
+      "AND cm.member_status = 'ACTIVE' AND cm.joined_membership_version <= m.membership_version " +
       "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > m.membership_version) " +
       "ORDER BY m.id ASC LIMIT 100",
       [actor.userId, actor.deviceId, afterId || null],
@@ -525,7 +668,7 @@ export class ProfileService {
       "JOIN attachment_key_envelopes e ON e.attachment_id = a.id AND e.recipient_device_id = $2 " +
       "WHERE a.protocol_version = 1 AND a.attachment_status = 'READY' " +
       "AND ($3::uuid IS NULL OR a.id > $3::uuid) " +
-      "AND cm.joined_membership_version <= a.membership_version " +
+      "AND cm.member_status = 'ACTIVE' AND cm.joined_membership_version <= a.membership_version " +
       "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > a.membership_version) " +
       "ORDER BY a.id ASC LIMIT 100",
       [actor.userId, actor.deviceId, afterId || null],
@@ -539,22 +682,49 @@ export class ProfileService {
     }));
   }
 
+  private async requireQrDeviceSyncAuthorization(client: SqlClient, actor: AuthenticatedActor, deviceId: string): Promise<void> {
+    const authorization = await client.query(
+      "SELECT q.id FROM device_switch_qr_challenges q JOIN device_switch_requests r ON r.id=q.target_request_id " +
+      "WHERE r.user_id=$1 AND r.source_device_id=$2 AND r.target_device_id=$3 " +
+      "AND q.user_id=r.user_id AND q.source_device_id=r.source_device_id AND q.source_session_id=$4 " +
+      "AND q.verified_at IS NOT NULL AND q.cancelled_at IS NULL FOR UPDATE OF q",
+      [actor.userId, actor.deviceId, deviceId, actor.sessionId],
+    );
+    if (!authorization.rowCount) throw notFound("DEVICE_SWITCH_REQUEST_NOT_FOUND");
+  }
+
   async approveDeviceSync(actor: AuthenticatedActor, deviceId: string, request: ApproveDeviceSyncDto): Promise<void> {
     await this.db.tx(async (client) => {
+      await this.requireQrDeviceSyncAuthorization(client, actor, deviceId);
       const deviceResult = await client.query<Row>(
         "SELECT id FROM devices WHERE id = $1 AND user_id = $2 AND device_status = 'PENDING_SYNC' FOR UPDATE",
         [deviceId, actor.userId],
       );
       if (!deviceResult.rowCount) throw notFound("PENDING_DEVICE_NOT_FOUND");
+      const switchResult = await client.query<Row>(
+        "SELECT r.id, r.source_password_verified_at FROM device_switch_requests r " +
+        "WHERE r.user_id = $1 AND r.source_device_id = $2 AND r.target_device_id = $3 " +
+        "AND r.status IN ('WAITING_SOURCE_APPROVAL', 'TRANSFERRING_KEYS', 'KEYS_READY') FOR UPDATE OF r",
+        [actor.userId, actor.deviceId, deviceId],
+      );
+      if (!switchResult.rowCount) throw notFound("DEVICE_SWITCH_REQUEST_NOT_FOUND");
+      const passwordVerifiedAt = switchResult.rows[0].source_password_verified_at;
+      if (passwordVerifiedAt == null || Date.now() - new Date(String(passwordVerifiedAt)).getTime() > 60 * 60_000) {
+        throw conflict("DEVICE_SWITCH_PASSWORD_REAUTH_REQUIRED", "Xác thực lại OTP trước khi chuyển khóa.");
+      }
+      await this.requireSourceDeviceKeyCoverage(client, actor);
+      await client.query(
+        "UPDATE device_switch_requests SET status = 'TRANSFERRING_KEYS', approved_at = coalesce(approved_at, now()) " +
+        "WHERE id = $1",
+        [switchResult.rows[0].id],
+      );
       const expectedResult = await client.query<Row>(
         "SELECT e.conversation_id, e.membership_version, e.epoch_id FROM conversation_key_epochs e " +
         "JOIN conversation_members m ON m.conversation_id = e.conversation_id AND m.user_id = $1 " +
-        "JOIN conversation_key_envelopes source ON source.conversation_id = e.conversation_id " +
-        "AND source.membership_version = e.membership_version AND source.recipient_device_id = $2 " +
-        "WHERE m.joined_membership_version <= e.membership_version " +
+        "WHERE m.member_status = 'ACTIVE' AND m.joined_membership_version <= e.membership_version " +
         "AND (m.left_membership_version IS NULL OR m.left_membership_version > e.membership_version) " +
         "ORDER BY e.conversation_id, e.membership_version",
-        [actor.userId, actor.deviceId],
+        [actor.userId],
       );
       const expected = new Map(expectedResult.rows.map((row) => [
         String(row.conversation_id) + ":" + Number(row.membership_version),
@@ -606,11 +776,18 @@ export class ProfileService {
       throw badRequest("DEVICE_SYNC_DUPLICATE_LEGACY_KEY", "Each legacy key can be transferred only once per batch.");
     }
     await this.db.tx(async (client) => {
+      await this.requireQrDeviceSyncAuthorization(client, actor, deviceId);
       const target = await client.query(
         "SELECT id FROM devices WHERE id = $1 AND user_id = $2 AND device_status = 'PENDING_SYNC' FOR UPDATE",
         [deviceId, actor.userId],
       );
       if (!target.rowCount) throw notFound("PENDING_DEVICE_NOT_FOUND");
+      const switchRequest = await client.query(
+        "SELECT id FROM device_switch_requests WHERE user_id = $1 AND source_device_id = $2 " +
+        "AND target_device_id = $3 AND status = 'TRANSFERRING_KEYS' FOR UPDATE",
+        [actor.userId, actor.deviceId, deviceId],
+      );
+      if (!switchRequest.rowCount) throw notFound("DEVICE_SWITCH_REQUEST_NOT_FOUND");
       for (const item of messageEnvelopes) {
         const messageId = item.messageId.toLowerCase();
         const allowed = await client.query(
@@ -618,7 +795,7 @@ export class ProfileService {
           "JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = $2 " +
           "JOIN message_key_envelopes source ON source.message_id = m.id AND source.recipient_device_id = $3 " +
           "WHERE m.id = $1 AND m.protocol_version = 1 " +
-          "AND cm.joined_membership_version <= m.membership_version " +
+          "AND cm.member_status = 'ACTIVE' AND cm.joined_membership_version <= m.membership_version " +
           "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > m.membership_version)",
           [messageId, actor.userId, actor.deviceId],
         );
@@ -640,7 +817,7 @@ export class ProfileService {
           "JOIN conversation_members cm ON cm.conversation_id = a.conversation_id AND cm.user_id = $2 " +
           "JOIN attachment_key_envelopes source ON source.attachment_id = a.id AND source.recipient_device_id = $3 " +
           "WHERE a.id = $1 AND a.protocol_version = 1 AND a.attachment_status = 'READY' " +
-          "AND cm.joined_membership_version <= a.membership_version " +
+          "AND cm.member_status = 'ACTIVE' AND cm.joined_membership_version <= a.membership_version " +
           "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > a.membership_version)",
           [attachmentId, actor.userId, actor.deviceId],
         );
@@ -661,26 +838,36 @@ export class ProfileService {
   async completeDeviceSync(actor: AuthenticatedActor, deviceId: string): Promise<void> {
     if (deviceId === actor.deviceId) throw badRequest("DEVICE_SYNC_TARGET_IS_CURRENT", "The current device cannot be its own sync target.");
     await this.db.tx(async (client) => {
+      await this.requireQrDeviceSyncAuthorization(client, actor, deviceId);
       const target = await client.query(
         "SELECT id FROM devices WHERE id = $1 AND user_id = $2 AND device_status = 'PENDING_SYNC' FOR UPDATE",
         [deviceId, actor.userId],
       );
       if (!target.rowCount) throw notFound("PENDING_DEVICE_NOT_FOUND");
+      const switchRequest = await client.query(
+        "SELECT id FROM device_switch_requests WHERE user_id = $1 AND source_device_id = $2 " +
+        "AND target_device_id = $3 AND status = 'TRANSFERRING_KEYS' FOR UPDATE",
+        [actor.userId, actor.deviceId, deviceId],
+      );
+      if (!switchRequest.rowCount) throw notFound("DEVICE_SWITCH_REQUEST_NOT_FOUND");
       await this.requireCompleteDeviceSync(client, actor, deviceId);
       await client.query(
-        "UPDATE devices SET device_status = 'ACTIVE', last_seen_at = now() WHERE id = $1 AND user_id = $2",
-        [deviceId, actor.userId],
+        "UPDATE device_switch_requests SET status = 'KEYS_READY', keys_ready_at = now() WHERE id = $1",
+        [switchRequest.rows[0].id],
       );
     });
   }
 
   async rejectDeviceSync(actor: AuthenticatedActor, deviceId: string): Promise<void> {
-    const result = await this.db.query(
-      "UPDATE devices SET device_status = 'REVOKED', revoked_at = now() " +
-      "WHERE id = $1 AND user_id = $2 AND device_status = 'PENDING_SYNC' RETURNING id",
-      [deviceId, actor.userId],
-    );
-    if (!result.rowCount) throw notFound("PENDING_DEVICE_NOT_FOUND");
+    await this.db.tx(async (client) => {
+      const result = await client.query(
+        "UPDATE device_switch_requests SET status = 'REJECTED' " +
+        "WHERE user_id = $1 AND source_device_id = $2 AND target_device_id = $3 " +
+        "AND status IN ('WAITING_SOURCE_APPROVAL', 'TRANSFERRING_KEYS', 'KEYS_READY') RETURNING id",
+        [actor.userId, actor.deviceId, deviceId],
+      );
+      if (!result.rowCount) throw notFound("DEVICE_SWITCH_REQUEST_NOT_FOUND");
+    });
   }
 
   async replaceAvatar(actor: AuthenticatedActor, jpeg: Buffer): Promise<void> {
@@ -694,13 +881,17 @@ export class ProfileService {
       throw badRequest("PROFILE_AVATAR_INVALID", "Ảnh đại diện phải là ảnh JPEG hợp lệ.");
     }
     const digest = sha256(jpeg);
-    await this.db.query(
-      "INSERT INTO profile_avatars (user_id, content_type, image_bytes, byte_size, sha256, updated_at) " +
-      "VALUES ($1, 'image/jpeg', $2, $3, $4, now()) " +
-      "ON CONFLICT (user_id) DO UPDATE SET content_type = 'image/jpeg', image_bytes = EXCLUDED.image_bytes, " +
-      "byte_size = EXCLUDED.byte_size, sha256 = EXCLUDED.sha256, updated_at = now()",
-      [actor.userId, jpeg, jpeg.length, digest],
-    );
+    const recipients = await this.db.tx(async (client) => {
+      await client.query(
+        "INSERT INTO profile_avatars (user_id, content_type, image_bytes, byte_size, sha256, updated_at) " +
+        "VALUES ($1, 'image/jpeg', $2, $3, $4, now()) " +
+        "ON CONFLICT (user_id) DO UPDATE SET content_type = 'image/jpeg', image_bytes = EXCLUDED.image_bytes, " +
+        "byte_size = EXCLUDED.byte_size, sha256 = EXCLUDED.sha256, updated_at = now()",
+        [actor.userId, jpeg, jpeg.length, digest],
+      );
+      return this.avatarNotificationRecipients(client, actor.userId);
+    });
+    this.realtime.publishProfileAvatarChanged(actor.userId, [actor.userId, ...recipients], true);
   }
 
   async currentAvatar(actor: AuthenticatedActor): Promise<Buffer> {
@@ -713,7 +904,92 @@ export class ProfileService {
   }
 
   async removeAvatar(actor: AuthenticatedActor): Promise<void> {
-    await this.db.query("DELETE FROM profile_avatars WHERE user_id = $1", [actor.userId]);
+    const recipients = await this.db.tx(async (client) => {
+      await client.query("DELETE FROM profile_avatars WHERE user_id = $1", [actor.userId]);
+      return this.avatarNotificationRecipients(client, actor.userId);
+    });
+    this.realtime.publishProfileAvatarChanged(actor.userId, [actor.userId, ...recipients], false);
+  }
+
+  async peerAvatar(
+    actor: AuthenticatedActor,
+    userId: string,
+    searchQuery?: string,
+  ): Promise<{ imageBytes: Buffer; etag: string }> {
+    const criteria = searchQuery === undefined ? null : this.userSearchCriteria(searchQuery);
+    const result = await this.db.query<{ image_bytes: Buffer; etag: string }>(
+      "SELECT avatar.image_bytes, encode(avatar.sha256, 'hex') AS etag " +
+      "FROM profile_avatars avatar " +
+      "JOIN user_accounts owner ON owner.id = avatar.user_id AND owner.account_status = 'ACTIVE' " +
+      "WHERE avatar.user_id = $1 AND (" +
+      "  $2::uuid = $1::uuid OR (" +
+      "    NOT EXISTS (SELECT 1 FROM friendships blocked " +
+      "        WHERE blocked.user_low_id = LEAST($1::uuid, $2::uuid) " +
+      "        AND blocked.user_high_id = GREATEST($1::uuid, $2::uuid) " +
+      "        AND blocked.friendship_status = 'BLOCKED') " +
+      "      AND (" +
+      "        EXISTS (SELECT 1 FROM friendships friendship " +
+      "          WHERE friendship.user_low_id = LEAST($1::uuid, $2::uuid) " +
+      "          AND friendship.user_high_id = GREATEST($1::uuid, $2::uuid) " +
+      "          AND friendship.friendship_status IN ('ACCEPTED', 'PENDING')) " +
+      "        OR EXISTS (SELECT 1 FROM conversation_members mine " +
+      "          JOIN conversations conversation ON conversation.id = mine.conversation_id " +
+      "            AND (conversation.conversation_status = 'ACTIVE' OR " +
+      "              (conversation.conversation_type = 'GROUP' AND conversation.conversation_status = 'CLOSED')) " +
+      "          JOIN conversation_members peer ON peer.conversation_id = mine.conversation_id " +
+      "            AND peer.user_id = $1::uuid " +
+      "            AND (peer.member_status = 'ACTIVE' OR conversation.conversation_type = 'GROUP') " +
+      "          WHERE mine.user_id = $2::uuid AND mine.member_status = 'ACTIVE') " +
+      "        OR ($3::text IS NOT NULL AND EXISTS (SELECT 1 FROM (" +
+      "          SELECT candidate.id FROM user_accounts candidate " +
+      "          WHERE candidate.account_status = 'ACTIVE' " +
+      "          AND NOT EXISTS (SELECT 1 FROM friendships blocked_candidate " +
+      "            WHERE blocked_candidate.user_low_id = LEAST(candidate.id, $2::uuid) " +
+      "            AND blocked_candidate.user_high_id = GREATEST(candidate.id, $2::uuid) " +
+      "            AND blocked_candidate.friendship_status = 'BLOCKED') " +
+      "          AND (candidate.display_name ILIKE '%' || $3 || '%' ESCAPE '!' " +
+      "            OR candidate.handle ILIKE '%' || $3 || '%' ESCAPE '!' " +
+      "            OR ($4::text IS NOT NULL AND lower(candidate.email) = $4) " +
+      "            OR ($5::text IS NOT NULL AND candidate.phone_e164 = $5)) " +
+      "          ORDER BY candidate.handle ASC LIMIT 20" +
+      "        ) searchable WHERE searchable.id = $1::uuid)) " +
+      "      ) " +
+      "  ) " +
+      ")",
+      [userId, actor.userId, criteria?.escapedQuery ?? null,
+        criteria?.emailLookup ?? null, criteria?.phoneLookup ?? null],
+    );
+    if (!result.rowCount) throw notFound("PROFILE_AVATAR_NOT_FOUND");
+    return {
+      imageBytes: Buffer.from(result.rows[0].image_bytes),
+      etag: `\"${result.rows[0].etag}\"`,
+    };
+  }
+
+  private async avatarNotificationRecipients(client: SqlClient, userId: string): Promise<string[]> {
+    const result = await client.query<{ user_id: string }>(
+      "SELECT DISTINCT candidate.user_id FROM (" +
+      "  SELECT CASE WHEN friendship.user_low_id = $1 THEN friendship.user_high_id " +
+      "    ELSE friendship.user_low_id END AS user_id " +
+      "  FROM friendships friendship " +
+      "  WHERE (friendship.user_low_id = $1 OR friendship.user_high_id = $1) " +
+      "    AND friendship.friendship_status IN ('ACCEPTED', 'PENDING') " +
+      "  UNION " +
+      "  SELECT peer.user_id FROM conversation_members mine " +
+      "  JOIN conversations conversation ON conversation.id = mine.conversation_id " +
+      "    AND conversation.conversation_status = 'ACTIVE' " +
+      "  JOIN conversation_members peer ON peer.conversation_id = mine.conversation_id " +
+      "    AND peer.member_status = 'ACTIVE' " +
+      "  WHERE mine.user_id = $1 AND mine.member_status = 'ACTIVE' AND peer.user_id <> $1 " +
+      ") candidate " +
+      "JOIN user_accounts account ON account.id = candidate.user_id AND account.account_status = 'ACTIVE' " +
+      "WHERE NOT EXISTS (SELECT 1 FROM friendships blocked " +
+      "  WHERE blocked.user_low_id = LEAST($1, candidate.user_id) " +
+      "  AND blocked.user_high_id = GREATEST($1, candidate.user_id) " +
+      "  AND blocked.friendship_status = 'BLOCKED')",
+      [userId],
+    );
+    return result.rows.map((row) => row.user_id);
   }
 
   private normalizeBio(rawBio: string | null | undefined): string | null {
@@ -729,39 +1005,78 @@ export class ProfileService {
     return normalized;
   }
 
+  private async requireSourceDeviceKeyCoverage(
+    client: SqlClient,
+    actor: AuthenticatedActor,
+  ): Promise<void> {
+    const epochs = await client.query<{ expected: string; available: string }>(
+      "SELECT count(*)::text AS expected, count(source.recipient_device_id)::text AS available " +
+      "FROM conversation_key_epochs e " +
+      "JOIN conversation_members cm ON cm.conversation_id = e.conversation_id AND cm.user_id = $1 " +
+      "LEFT JOIN conversation_key_envelopes source ON source.conversation_id = e.conversation_id " +
+      "AND source.membership_version = e.membership_version AND source.recipient_device_id = $2 " +
+      "WHERE cm.member_status = 'ACTIVE' AND cm.joined_membership_version <= e.membership_version " +
+      "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > e.membership_version)",
+      [actor.userId, actor.deviceId],
+    );
+    const messages = await client.query<{ expected: string; available: string }>(
+      "SELECT count(*)::text AS expected, count(source.message_id)::text AS available " +
+      "FROM encrypted_messages m " +
+      "JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = $1 " +
+      "LEFT JOIN message_key_envelopes source ON source.message_id = m.id AND source.recipient_device_id = $2 " +
+      "WHERE m.protocol_version = 1 AND cm.member_status = 'ACTIVE' " +
+      "AND cm.joined_membership_version <= m.membership_version " +
+      "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > m.membership_version)",
+      [actor.userId, actor.deviceId],
+    );
+    const attachments = await client.query<{ expected: string; available: string }>(
+      "SELECT count(*)::text AS expected, count(source.attachment_id)::text AS available " +
+      "FROM attachments a " +
+      "JOIN conversation_members cm ON cm.conversation_id = a.conversation_id AND cm.user_id = $1 " +
+      "LEFT JOIN attachment_key_envelopes source ON source.attachment_id = a.id AND source.recipient_device_id = $2 " +
+      "WHERE a.protocol_version = 1 AND a.attachment_status = 'READY' AND cm.member_status = 'ACTIVE' " +
+      "AND cm.joined_membership_version <= a.membership_version " +
+      "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > a.membership_version)",
+      [actor.userId, actor.deviceId],
+    );
+    const complete = [epochs.rows[0], messages.rows[0], attachments.rows[0]]
+      .every((row) => row && row.expected === row.available);
+    if (!complete) {
+      throw conflict("DEVICE_SYNC_SOURCE_KEYS_INCOMPLETE",
+        "Thiết bị hiện tại không giữ đủ khóa lịch sử. Hãy dùng thiết bị đang giữ các khóa còn thiếu.");
+    }
+  }
+
   private async requireCompleteDeviceSync(client: SqlClient, actor: AuthenticatedActor, deviceId: string): Promise<void> {
     const epochs = await client.query<{ expected: string; transferred: string }>(
       "SELECT count(*)::text AS expected, count(target.recipient_device_id)::text AS transferred " +
       "FROM conversation_key_epochs e " +
       "JOIN conversation_members cm ON cm.conversation_id = e.conversation_id AND cm.user_id = $1 " +
-      "JOIN conversation_key_envelopes source ON source.conversation_id = e.conversation_id " +
-      "AND source.membership_version = e.membership_version AND source.recipient_device_id = $2 " +
       "LEFT JOIN conversation_key_envelopes target ON target.conversation_id = e.conversation_id " +
-      "AND target.membership_version = e.membership_version AND target.recipient_device_id = $3 " +
-      "WHERE cm.joined_membership_version <= e.membership_version " +
+      "AND target.membership_version = e.membership_version AND target.recipient_device_id = $2 " +
+      "WHERE cm.member_status = 'ACTIVE' AND cm.joined_membership_version <= e.membership_version " +
       "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > e.membership_version)",
-      [actor.userId, actor.deviceId, deviceId],
+      [actor.userId, deviceId],
     );
     const messageKeys = await client.query<{ expected: string; transferred: string }>(
       "SELECT count(*)::text AS expected, count(target.message_id)::text AS transferred " +
       "FROM encrypted_messages m " +
       "JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = $1 " +
-      "JOIN message_key_envelopes source ON source.message_id = m.id AND source.recipient_device_id = $2 " +
-      "LEFT JOIN message_key_envelopes target ON target.message_id = m.id AND target.recipient_device_id = $3 " +
-      "WHERE m.protocol_version = 1 AND cm.joined_membership_version <= m.membership_version " +
+      "LEFT JOIN message_key_envelopes target ON target.message_id = m.id AND target.recipient_device_id = $2 " +
+      "WHERE m.protocol_version = 1 AND cm.member_status = 'ACTIVE' " +
+      "AND cm.joined_membership_version <= m.membership_version " +
       "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > m.membership_version)",
-      [actor.userId, actor.deviceId, deviceId],
+      [actor.userId, deviceId],
     );
     const attachmentKeys = await client.query<{ expected: string; transferred: string }>(
       "SELECT count(*)::text AS expected, count(target.attachment_id)::text AS transferred " +
       "FROM attachments a " +
       "JOIN conversation_members cm ON cm.conversation_id = a.conversation_id AND cm.user_id = $1 " +
-      "JOIN attachment_key_envelopes source ON source.attachment_id = a.id AND source.recipient_device_id = $2 " +
-      "LEFT JOIN attachment_key_envelopes target ON target.attachment_id = a.id AND target.recipient_device_id = $3 " +
-      "WHERE a.protocol_version = 1 AND a.attachment_status = 'READY' " +
+      "LEFT JOIN attachment_key_envelopes target ON target.attachment_id = a.id AND target.recipient_device_id = $2 " +
+      "WHERE a.protocol_version = 1 AND a.attachment_status = 'READY' AND cm.member_status = 'ACTIVE' " +
       "AND cm.joined_membership_version <= a.membership_version " +
       "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > a.membership_version)",
-      [actor.userId, actor.deviceId, deviceId],
+      [actor.userId, deviceId],
     );
     const epochsExpected = Number(epochs.rows[0]?.expected || 0);
     const epochsTransferred = Number(epochs.rows[0]?.transferred || 0);
@@ -841,6 +1156,11 @@ export class ProfileController {
   @Patch("me")
   update(@Req() request: Request, @Body() body: ProfileUpdateDto): Promise<Record<string, unknown>> {
     return this.profiles.update(requestActor(request), body);
+  }
+
+  @Patch("me/phone")
+  updatePhone(@Req() request: Request, @Body() body: PhoneUpdateDto): Promise<Record<string, unknown>> {
+    return this.profiles.updatePhone(requestActor(request), body);
   }
 
   @Post("me/phone-verification/request")
@@ -975,8 +1295,59 @@ export class ProfileController {
   }
 
   @Get("users/search")
-  search(@Query("query") query: string | undefined): Promise<Array<Record<string, unknown>>> {
-    return this.profiles.search(query);
+  search(@Req() request: Request, @Query("query") query: string | undefined): Promise<Array<Record<string, unknown>>> {
+    return this.profiles.search(requestActor(request), query);
+  }
+
+  @Get("users/:userId/avatar")
+  async peerAvatar(
+    @Req() request: Request,
+    @Res() response: Response,
+    @Param("userId", new ParseUUIDPipe({ version: "4" })) userId: string,
+    @Query("query") searchQuery?: string,
+  ): Promise<void> {
+    const avatar = await this.profiles.peerAvatar(
+      requestActor(request), userId.toLowerCase(), searchQuery,
+    );
+    response.set("Cache-Control", "private, no-cache").set("ETag", avatar.etag);
+    const ifNoneMatch = request.header("If-None-Match");
+    const matches = ifNoneMatch?.split(",").some((candidate) => {
+      const trimmed = candidate.trim();
+      return trimmed === "*" || (trimmed.startsWith("W/") ? trimmed.slice(2) : trimmed) === avatar.etag;
+    });
+    if (matches) {
+      response.status(HttpStatus.NOT_MODIFIED).end();
+      return;
+    }
+    response.status(HttpStatus.OK).type("image/jpeg")
+      .set("Content-Length", String(avatar.imageBytes.length))
+      .send(avatar.imageBytes);
+  }
+
+  @Get("users/:userId/search-profile")
+  searchProfile(
+    @Req() request: Request,
+    @Param("userId", new ParseUUIDPipe({ version: "4" })) userId: string,
+    @Query("query") query: string | undefined,
+  ): Promise<Record<string, unknown>> {
+    return this.profiles.searchProfile(requestActor(request), userId.toLowerCase(), query);
+  }
+
+  @Get("users/:userId/contact-profile")
+  contactProfile(
+    @Req() request: Request,
+    @Param("userId", new ParseUUIDPipe({ version: "4" })) userId: string,
+  ): Promise<Record<string, unknown>> {
+    return this.profiles.contactProfile(requestActor(request), userId.toLowerCase());
+  }
+
+  @Get("conversations/:conversationId/members/:userId/profile")
+  groupMemberProfile(
+    @Req() request: Request,
+    @Param("conversationId", new ParseUUIDPipe({ version: "4" })) conversationId: string,
+    @Param("userId", new ParseUUIDPipe({ version: "4" })) userId: string,
+  ): Promise<Record<string, unknown>> {
+    return this.profiles.groupMemberProfile(requestActor(request), conversationId.toLowerCase(), userId.toLowerCase());
   }
 
   @Get("users/:userId")

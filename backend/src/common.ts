@@ -93,7 +93,14 @@ export class ApiExceptionFilter implements ExceptionFilter {
       return;
     }
 
-    this.logger.error("Unhandled API error on " + request.method + " " + request.path);
+    const errorName = exception instanceof Error ? exception.name : "UnknownError";
+    const errorMessage = exception instanceof Error ? exception.message : "Unknown exception";
+    const errorStack = exception instanceof Error ? exception.stack : undefined;
+    this.logger.error(
+      "Unhandled API error on " + request.method + " " + request.path +
+        " (" + errorName + "): " + errorMessage,
+      errorStack,
+    );
     response.status(500).json({
       code: "INTERNAL_ERROR",
       message: "The request could not be completed.",
@@ -178,6 +185,8 @@ export interface AuthenticatedActor {
   sessionId: string;
   userId: string;
   deviceId: string;
+  switchRequestId?: string;
+  switchStatus?: string;
 }
 
 export const uniqueStrings = (values: string[]): Set<string> => new Set(values);

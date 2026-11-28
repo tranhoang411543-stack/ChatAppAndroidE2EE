@@ -45,7 +45,7 @@ public final class MessageOutboxEntity {
     public static MessageOutboxEntity fromPacket(String accountId, UUID conversationId,
             UUID senderDeviceId, UUID senderUserId, MessageCrypto.EncryptedPacket packet, String createdAt) {
         if (packet == null || packet.protocolVersion() < 2 || !"TEXT".equals(packet.packetKind())) {
-            throw new IllegalArgumentException("Only encrypted v2 text messages can enter the outbox.");
+            throw new IllegalArgumentException("Only encrypted protocol v2 or v3 text messages can enter the outbox.");
         }
         String scopedAccount = required(accountId, "accountId");
         if (senderUserId == null || !scopedAccount.equals(senderUserId.toString())) {

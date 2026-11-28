@@ -1,20 +1,28 @@
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from "@nestjs/common";
 import { Pool, PoolClient, QueryResult, QueryResultRow } from "pg";
-import { readdir, readFile } from "node:fs/promises";
-import { resolve, basename } from "node:path";
+import { readdir, readFile, rm } from "node:fs/promises";
+import { resolve, basename, dirname } from "node:path";
 import { conflict, mapPostgresConflict } from "./common";
 
 const DEFAULT_DATABASE_URL = "jdbc:postgresql://localhost:5434/chatapp";
 
 function connectionString(): string {
-  const raw = process.env.CHATAPP_DB_URL || DEFAULT_DATABASE_URL;
+  const configuredUrl = process.env.CHATAPP_DB_URL;
+  const raw = configuredUrl || DEFAULT_DATABASE_URL;
   const normalized = raw.startsWith("jdbc:") ? raw.slice("jdbc:".length) : raw;
   const url = new URL(normalized);
-  if (!url.username && process.env.CHATAPP_DB_USERNAME) {
-    url.username = process.env.CHATAPP_DB_USERNAME;
+  if (!configuredUrl) {
+    if (process.env.POSTGRES_DB) url.pathname = "/" + process.env.POSTGRES_DB;
+    if (process.env.POSTGRES_HOST_PORT) url.port = process.env.POSTGRES_HOST_PORT;
   }
-  if (!url.password && process.env.CHATAPP_DB_PASSWORD) {
-    url.password = process.env.CHATAPP_DB_PASSWORD;
+  const username = process.env.CHATAPP_DB_USERNAME || process.env.POSTGRES_USER;
+  if (!url.username && username) {
+    url.username = username;
+  }
+  const password = process.env.CHATAPP_DB_PASSWORD || process.env.POSTGRES_PASSWORD;
+  if (!url.password && password) url.password = password;
+  if (!url.password) {
+    throw new Error("Database password is missing. Set CHATAPP_DB_PASSWORD or POSTGRES_PASSWORD.");
   }
   return url.toString();
 }
@@ -76,6 +84,7 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       await client.query("SELECT pg_advisory_lock($1, $2)", [77431, 9081]);
       try {
         await this.applyMigrations(client);
+        await this.cleanDemoAttachmentStorageAfterReset(client);
       } finally {
         await client.query("SELECT pg_advisory_unlock($1, $2)", [77431, 9081]);
       }
@@ -142,6 +151,36 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
         throw error;
       }
     }
+  }
+
+  private async cleanDemoAttachmentStorageAfterReset(client: PoolClient): Promise<void> {
+    const resetMigration = await client.query(
+      "SELECT 1 FROM flyway_schema_history WHERE version = '10' AND type = 'SQL' AND success = true LIMIT 1",
+    );
+    if (!resetMigration.rowCount) return;
+
+    await client.query(
+      "CREATE TABLE IF NOT EXISTS backend_maintenance_actions (" +
+      "action_key VARCHAR(120) PRIMARY KEY, completed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)",
+    );
+    const actionKey = "demo_account_reset_attachment_storage_v10";
+    const completed = await client.query(
+      "SELECT 1 FROM backend_maintenance_actions WHERE action_key = $1 LIMIT 1",
+      [actionKey],
+    );
+    if (completed.rowCount) return;
+
+    const storageRoot = resolve(process.env.CHATAPP_STORAGE_ROOT || "storage");
+    const attachmentsRoot = resolve(storageRoot, "attachments");
+    if (dirname(attachmentsRoot) !== storageRoot || basename(attachmentsRoot) !== "attachments") {
+      throw new Error("Refusing to clear attachment storage outside CHATAPP_STORAGE_ROOT.");
+    }
+    await rm(attachmentsRoot, { recursive: true, force: true });
+    await client.query(
+      "INSERT INTO backend_maintenance_actions (action_key) VALUES ($1) ON CONFLICT (action_key) DO NOTHING",
+      [actionKey],
+    );
+    this.logger.warn("Removed encrypted attachment files for the requested demo account reset.");
   }
 
   private flywayChecksum(source: string): number {

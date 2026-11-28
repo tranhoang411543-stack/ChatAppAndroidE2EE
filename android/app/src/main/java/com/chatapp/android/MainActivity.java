@@ -8,6 +8,9 @@ import android.app.Dialog;
 import android.content.Context;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.content.ClipData;
+import android.content.ClipDescription;
+import android.content.ClipboardManager;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -19,14 +22,19 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.IBinder;
+import android.os.PersistableBundle;
 import android.provider.MediaStore;
 import android.text.Editable;
 import android.text.InputFilter;
 import android.text.InputType;
+import android.text.SpannableString;
+import android.text.Spanned;
 import android.text.TextWatcher;
+import android.text.style.ForegroundColorSpan;
 import android.text.method.HideReturnsTransformationMethod;
 import android.text.method.PasswordTransformationMethod;
 import android.util.Log;
@@ -50,31 +58,50 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.NumberPicker;
+import android.widget.ProgressBar;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
+import android.widget.RelativeLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 import androidx.lifecycle.LiveData;
 import androidx.lifecycle.Observer;
 import com.chatapp.android.crypto.DeviceIdentityManager;
+import com.chatapp.android.crypto.AccountIdentityManager;
+import com.chatapp.android.crypto.DeviceSwitchKeyTransfer;
 import com.chatapp.android.crypto.DeviceTrustStore;
 import com.chatapp.android.crypto.ConversationKeyManager;
+import com.chatapp.android.crypto.FriendshipKeyManager;
+import com.chatapp.android.crypto.GroupMemberAdditionManager;
 import com.chatapp.android.crypto.MessageCrypto;
 import com.chatapp.android.data.ChatRepository;
 import com.chatapp.android.data.ConversationHistorySearch;
 import com.chatapp.android.data.local.MessageOutboxEntity;
 import com.chatapp.android.model.Models;
 import com.chatapp.android.model.Session;
+import com.chatapp.android.notifications.PushTokenRegistrar;
 import com.chatapp.android.network.ApiClient;
 import com.chatapp.android.realtime.RealtimeSocket;
 import com.chatapp.android.storage.AttachmentDownloader;
 import com.chatapp.android.storage.AttachmentTransfer;
 import com.chatapp.android.storage.AvatarImageProcessor;
+import com.chatapp.android.storage.PeerAvatarCache;
 import com.chatapp.android.storage.ProfileAvatarCache;
 import com.chatapp.android.storage.SecureSessionStore;
+import com.chatapp.android.storage.PendingRegistrationStore;
 import com.chatapp.android.storage.ConversationKeyStore;
+import com.chatapp.android.storage.FriendshipKeyStore;
+import com.google.zxing.BarcodeFormat;
+import com.google.zxing.EncodeHintType;
+import com.google.zxing.WriterException;
+import com.google.zxing.common.BitMatrix;
+import com.google.zxing.qrcode.QRCodeWriter;
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel;
+import com.google.zxing.integration.android.IntentIntegrator;
+import com.google.zxing.integration.android.IntentResult;
 import java.io.File;
+import java.security.GeneralSecurityException;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
@@ -87,6 +114,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.EnumMap;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -100,15 +128,27 @@ import org.json.JSONObject;
 @SuppressLint("SetTextI18n") // This coursework build intentionally ships Vietnamese-only UI copy.
 public final class MainActivity extends Activity {
     private static final String AUTH_DIAGNOSTIC_TAG = "ChatAppAuth";
-    private static final String GLOBAL_SEARCH_CACHE_TAG = "global_search_cache";
     private static final String GLOBAL_SEARCH_REMOTE_TAG = "global_search_remote";
+    private static final long GLOBAL_SEARCH_DEBOUNCE_MS = 500L;
+    private static final int MAX_GROUP_MEMBERS = 100;
+    private static final int MAX_GROUP_INVITEES = MAX_GROUP_MEMBERS - 1;
+    private static final String GROUP_LIMIT_MESSAGE = "Nhóm chỉ cho phép tối đa " + MAX_GROUP_MEMBERS + " thành viên";
     private static final int PICK_FILE = 201;
     private static final int PICK_IMAGE = 202;
     private static final int TAKE_PHOTO = 203;
     private static final int CAMERA_PERMISSION = 204;
     private static final int PICK_AVATAR = 205;
+    private static final int PUSH_PERMISSION = 206;
+    public static final String EXTRA_NOTIFICATION_CONVERSATION_ID = "notification_conversation_id";
     private static final int IME_CONTENT_GAP_DP = 16;
+    private static final int KEY_SETUP_LOADING_PADDING_DP = 16;
+    private static final long DEVICE_SWITCH_SOURCE_NOTICE_MS = 30_000L;
+    private static final long DEVICE_SWITCH_SOURCE_WAIT_LIMIT_MS = 5 * 60_000L;
+    private static final long DEVICE_SWITCH_BACKGROUND_POLL_MS = 15_000L;
+    private static final int KEY_SETUP_SPINNER_SIZE_DP = 128;
+    private static final int KEY_SETUP_SPINNER_LABEL_GAP_DP = 32;
     private static final long SCREEN_TRANSITION_DURATION_MS = 240L;
+    private static final long PASSWORD_RESET_RESEND_COOLDOWN_MS = 60_000L;
     private static final String CAMERA_URI_STATE = "camera_uri";
     private static final String PENDING_EMAIL_VERIFICATION_STATE = "pending_email_verification";
     private static final DateTimeFormatter PROFILE_DATE_FORMAT =
@@ -139,16 +179,28 @@ public final class MainActivity extends Activity {
     private View homeTabTouchBlocker;
     private int homeTabTransitionGeneration;
     private Tab currentHomeTab;
+    private Tab groupCreationReturnTab;
+    private Runnable pendingGroupMemberSearch;
+    private boolean groupCreationRequestInFlight;
+    private boolean groupAdditionRequestInFlight;
+    private Models.Conversation groupAdditionReturnConversation;
+    private Models.Conversation groupMembersReturnConversation;
     private SecureSessionStore sessionStore;
+    private PendingRegistrationStore pendingRegistrationStore;
     private DeviceIdentityManager identities;
+    private AccountIdentityManager accountIdentities;
     private DeviceTrustStore trustStore;
     private ApiClient api;
     private AttachmentTransfer attachmentTransfer;
     private AttachmentDownloader attachmentDownloader;
     private ConversationKeyStore conversationKeyStore;
+    private FriendshipKeyStore friendshipKeyStore;
     private ConversationKeyManager conversationKeys;
+    private GroupMemberAdditionManager groupMemberAdditionManager;
+    private FriendshipKeyManager friendshipKeys;
     private ChatRepository chatRepository;
     private ProfileAvatarCache profileAvatarCache;
+    private PeerAvatarCache peerAvatarCache;
     private RealtimeSocket realtime;
     private final ExecutorService cryptoIo = Executors.newSingleThreadExecutor();
     private final ExecutorService imagePreviewIo = Executors.newSingleThreadExecutor();
@@ -159,6 +211,16 @@ public final class MainActivity extends Activity {
             return Math.max(1, bitmap.getByteCount() / 1024);
         }
     };
+    private final LruCache<String, Bitmap> peerAvatarBitmaps = new LruCache<String, Bitmap>(
+            Math.max(512, (int) (Runtime.getRuntime().maxMemory() / 1024 / 32))) {
+        @Override
+        protected int sizeOf(String key, Bitmap bitmap) {
+            return Math.max(1, bitmap.getByteCount() / 1024);
+        }
+    };
+    private final Map<String, String> peerAvatarEtags = new LinkedHashMap<>();
+    private final Map<String, Long> peerAvatarLastRefresh = new LinkedHashMap<>();
+    private final Set<String> peerAvatarRequests = new HashSet<>();
     private final Set<UUID> imagePreviewDownloads = new HashSet<>();
     private final Set<UUID> imagePreviewFailures = new HashSet<>();
     private final Set<UUID> imagePreviewOfflineFailures = new HashSet<>();
@@ -184,24 +246,53 @@ public final class MainActivity extends Activity {
             mainHandler.post(MainActivity.this::refreshActiveNetworkState);
         }
     };
-    private final Set<UUID> promptedPendingSyncDevices = new HashSet<>();
     private final Set<UUID> syncingPendingDevices = new HashSet<>();
+    private Models.PendingDeviceSync selectedPendingDeviceSync;
     private final Set<String> refreshedStaleOutboxVersions = new HashSet<>();
-    private boolean pendingSyncCheckInFlight;
-    private final Runnable pendingSyncPoll = new Runnable() {
-        @Override
-        public void run() {
-            if (session == null) return;
-            checkPendingDeviceSyncRequests();
-            mainHandler.postDelayed(this, 15000);
+    private String deviceSwitchToken;
+    private String deviceSwitchAccountId;
+    private Models.DeviceSwitchManifest deviceSwitchManifest;
+    private boolean deviceSwitchStatusInFlight;
+    private boolean deviceSwitchWorkStarted;
+    private int deviceSwitchHistoryRetries;
+    private boolean deviceSwitchRetryRequired;
+    private Button deviceSwitchScanButton;
+    private Bitmap deviceSwitchQrBitmap;
+    private Models.DeviceSwitchStatus deviceSwitchStatus;
+    private boolean deviceSwitchAccountKeyConfirmed;
+    private ApiClient.DeviceSwitchQrChallenge sourceQrChallenge;
+    private DeviceSwitchKeyTransfer.QrOffer sourceQrOffer;
+    private boolean sourceQrStartInFlight;
+    private boolean sourceQrPollInFlight;
+    private boolean sourceQrTransferInFlight;
+    private boolean sourceQrTransferCompleted;
+    private long sourceQrFinalizationStartedAt;
+    private boolean sourceQrFinalizationNoticeShown;
+    private boolean sourceQrWaitingInBackground;
+    private int sourceQrRetryCount;
+    private UUID sourceQrTargetRequestId;
+    private ProfileDestination sourceQrReturnDestination = ProfileDestination.OVERVIEW;
+    private TextView sourceQrProgressLabel;
+    private String scannedDeviceSwitchQr;
+    private boolean deviceSwitchQrFetchInFlight;
+    private final Runnable sourceQrPoll = this::pollSourceDeviceSwitchQr;
+    private final Runnable deviceSwitchQrEnvelopePoll = this::pollDeviceSwitchQrEnvelope;
+    private final Runnable deviceSwitchPoll = new Runnable() {
+        @Override public void run() {
+            if (deviceSwitchToken == null || isFinishing() || isDestroyed()) return;
+            checkDeviceSwitchStatus();
         }
     };
-
     private DeviceIdentityManager.DeviceIdentity identity;
     private Session session;
+    private String pendingNotificationConversationId;
+    private boolean notificationConversationLoadInFlight;
+    private interface AccountKeyRegistrationCallback {
+        void onComplete(Exception failure);
+    }
     private Models.Profile profile;
     private ProfileDestination avatarReturnDestination = ProfileDestination.OVERVIEW;
-    private ProfileDestination phoneVerificationReturnDestination = ProfileDestination.PERSONAL_INFO;
+    private ProfileDestination phoneUpdateReturnDestination = ProfileDestination.PERSONAL_INFO;
     private final java.util.ArrayDeque<ProfileDestination> profileDestinationHistory = new java.util.ArrayDeque<>();
     private Bitmap ownAvatarBitmap;
     private String ownAvatarBitmapAccountId;
@@ -209,14 +300,21 @@ public final class MainActivity extends Activity {
     private boolean ownAvatarBitmapNeedsVersioning;
     private boolean avatarUploadInProgress;
     private Models.Conversation selectedConversation;
+    private UUID pendingDirectConversationId;
+    private Models.Friend pendingDirectFriend;
+    private boolean pendingDirectCreationInProgress;
+    private boolean groupLeaveRequestInFlight;
+    private View conversationAttachButton;
+    private View conversationImageButton;
+    private View conversationSendButton;
     private ProfileDestination profileDestination;
     private LiveData<Models.Profile> profileDestinationSource;
     private Observer<Models.Profile> profileDestinationObserver;
     private AuthScreen authScreen;
     private EditText globalSearchField;
-    private LinearLayout messageColumn;
     private TextView chatStatus;
-    private ScrollView conversationSearchScroll;
+    private ListView conversationSearchResults;
+    private android.widget.BaseAdapter conversationSearchAdapter;
     private ListView conversationTimelineView;
     private ConversationTimelineAdapter conversationTimelineAdapter;
     private final List<TimelineRow> conversationTimelineRows = new ArrayList<>();
@@ -228,18 +326,15 @@ public final class MainActivity extends Activity {
     private TextView conversationTitle;
     private ImageButton conversationSearchButton;
     private boolean conversationSearchActive;
-    private boolean conversationSearchHistoryLoading;
-    private boolean conversationSearchHistoryLoaded;
-    private boolean conversationSearchHistoryPartial;
     private boolean conversationHistoryContextMode;
+    private boolean conversationReadinessErrorNotified;
+    private boolean conversationInitialScrollPending;
     private volatile int conversationViewGeneration;
     private int conversationSearchGeneration;
+    private long recentConversationSyncGeneration;
     private String conversationSearchQuery = "";
     private ConversationHistorySearch conversationHistorySearch;
     private Runnable pendingConversationSearch;
-    private int conversationSearchPageIndex;
-    private long conversationSearchScannedMessages;
-    private int conversationSearchUnreadableMessages;
     private boolean conversationHistoryHasMore = true;
     private long conversationOlderAttemptedBefore;
     private long pendingConversationHighlightSequence;
@@ -278,7 +373,7 @@ public final class MainActivity extends Activity {
     private int chatFilterIndicatorGeneration;
     private static final class HomeConversationRowBinding {
         final LinearLayout row;
-        final TextView marker;
+        final HomeListAvatar marker;
         final TextView title;
         final TextView preview;
         String previewMessageKey;
@@ -287,7 +382,7 @@ public final class MainActivity extends Activity {
         long previewGeneration;
         boolean previewRequestPending;
 
-        HomeConversationRowBinding(LinearLayout row, TextView marker, TextView title, TextView preview) {
+        HomeConversationRowBinding(LinearLayout row, HomeListAvatar marker, TextView title, TextView preview) {
             this.row = row;
             this.marker = marker;
             this.title = title;
@@ -295,6 +390,9 @@ public final class MainActivity extends Activity {
         }
     }
     private final Map<String, HomeConversationRowBinding> homeConversationRows = new LinkedHashMap<>();
+    private final Map<String, HomeConversationRowBinding> globalSearchConversationRows = new LinkedHashMap<>();
+    private final Set<String> globalSearchSentFriendRequests = new HashSet<>();
+    private final Set<String> globalSearchPendingFriendRequests = new HashSet<>();
     private List<Models.Friend> cachedHomeFriends;
     private List<Models.Friend> cachedHomeIncomingFriends;
     private List<Models.Conversation> cachedGlobalSearchConversations;
@@ -313,11 +411,39 @@ public final class MainActivity extends Activity {
     private int lastRenderedPendingCount;
     private Uri pendingCameraUri;
     private String pendingEmailVerification;
+    private UUID pendingRegistrationId;
+    private boolean registrationSetupInFlight;
+    private boolean registrationOtpInFlight;
+    private String loginTotpChallengeToken;
+    private String loginDeviceApprovalNoticeText;
+    private String setupTotpSecret;
+    private String setupTotpProvisioningUri;
+    private String passwordResetEmail;
+    private String passwordResetCode;
+    private ApiClient.PasswordChangeChallenge passwordChangeChallenge;
+    private boolean passwordChangeVerified;
+    private boolean passwordChangeStartInFlight;
+    private boolean passwordChangeSubmitInFlight;
+    private String passwordResetResendEmail;
+    private long passwordResetResendDeadlineEpochMillis;
+    private Runnable passwordResetResendCountdown;
+    private int passwordResetRequestGeneration;
     private boolean realtimeConnected;
+    private long realtimeConnectionGeneration;
+    private int realtimeReconnectAttempt;
+    private boolean realtimeReconnectScheduled;
+    private final Runnable realtimeConnectionStableTask = () -> realtimeReconnectAttempt = 0;
+    private final Runnable realtimeReconnectTask = () -> {
+        realtimeReconnectScheduled = false;
+        if (session == null || !networkAvailable || !activityResumed || isFinishing() || isDestroyed()) return;
+        connectRealtime();
+    };
     private ChatFilter chatFilter = ChatFilter.DIRECT;
     private String globalUserSearchQuery = "";
     private int userSearchRequestGeneration;
     private Runnable pendingUserSearch;
+    private Runnable refreshOpenSearchProfile;
+    private HomeListAvatar searchProfileDialogAvatar;
     private boolean outsideTapCandidate;
     private float outsideTapStartX;
     private float outsideTapStartY;
@@ -346,14 +472,22 @@ public final class MainActivity extends Activity {
         root.setFocusableInTouchMode(true);
         root.requestFocus();
         sessionStore = new SecureSessionStore(this);
+        pendingRegistrationStore = new PendingRegistrationStore(this);
         identities = new DeviceIdentityManager(this);
+        accountIdentities = new AccountIdentityManager(this);
         trustStore = new DeviceTrustStore(this);
         conversationKeyStore = new ConversationKeyStore(this);
+        friendshipKeyStore = new FriendshipKeyStore(this);
         api = new ApiClient(this, sessionStore);
         chatRepository = new ChatRepository(this, api);
         profileAvatarCache = new ProfileAvatarCache(this);
+        peerAvatarCache = new PeerAvatarCache(this);
         conversationKeys = new ConversationKeyManager(api, identities, trustStore, conversationKeyStore);
-        attachmentTransfer = new AttachmentTransfer(this, api, identities, conversationKeys);
+        groupMemberAdditionManager = new GroupMemberAdditionManager(
+                api, conversationKeys, identities, trustStore, cryptoIo);
+        friendshipKeys = new FriendshipKeyManager(
+                api, identities, accountIdentities, trustStore, friendshipKeyStore, conversationKeys);
+        attachmentTransfer = new AttachmentTransfer(this, api, identities, conversationKeys, friendshipKeys);
         attachmentDownloader = new AttachmentDownloader(this, api, identities, conversationKeys);
         realtime = new RealtimeSocket();
         if (savedInstanceState != null && savedInstanceState.getString(CAMERA_URI_STATE) != null) {
@@ -364,27 +498,114 @@ public final class MainActivity extends Activity {
         }
 
         try {
-            identity = identities.getOrCreate();
             session = api.currentSessionOrNull();
-            if (session != null && !session.deviceId().equals(identity.deviceId())) {
-                api.clearSession();
-                session = null;
+            if (session != null) {
+                identity = identities.getOrCreate();
+                if (!session.deviceId().equals(identity.deviceId())) {
+                    api.clearSession();
+                    session = null;
+                }
             }
         } catch (Exception exception) {
             showFatalKeyError();
             return;
         }
         if (session == null) {
-            showAuth(AuthScreen.LOGIN);
+            PendingRegistrationStore.Pending pending = pendingRegistrationStore.read();
+            if (pending == null) {
+                showAuth(AuthScreen.LOGIN);
+            } else {
+                pendingEmailVerification = pending.email;
+                pendingRegistrationId = pending.registrationId;
+                showAuth(pending.setupToken == null ? AuthScreen.VERIFY_EMAIL : AuthScreen.REGISTRATION_SETUP);
+            }
         } else {
             showHome(Tab.CHATS);
         }
+        receiveNotificationIntent(getIntent());
     }
 
     @Override
     protected void onStart() {
         super.onStart();
         registerNetworkCallback();
+        ensureNotificationPermissionAndRegisterToken();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        receiveNotificationIntent(intent);
+    }
+
+    private void ensureNotificationPermissionAndRegisterToken() {
+        if (session == null || !PushTokenRegistrar.firebaseAvailable(this)) return;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
+                || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
+            PushTokenRegistrar.registerCurrentToken(this);
+            return;
+        }
+        android.content.SharedPreferences preferences = getSharedPreferences("chatapp_notification_setup", MODE_PRIVATE);
+        if (preferences.getBoolean("permission_requested", false)) return;
+        preferences.edit().putBoolean("permission_requested", true).apply();
+        requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, PUSH_PERMISSION);
+    }
+
+    private void receiveNotificationIntent(Intent intent) {
+        if (intent == null) return;
+        String conversationId = intent.getStringExtra(EXTRA_NOTIFICATION_CONVERSATION_ID);
+        if (conversationId == null || conversationId.isBlank()) return;
+        try {
+            UUID.fromString(conversationId);
+            pendingNotificationConversationId = conversationId;
+            openPendingNotificationConversation();
+        } catch (IllegalArgumentException invalidId) {
+            pendingNotificationConversationId = null;
+        }
+    }
+
+    private void openPendingNotificationConversation() {
+        if (session == null || pendingNotificationConversationId == null || notificationConversationLoadInFlight) return;
+        UUID requestedId;
+        try {
+            requestedId = UUID.fromString(pendingNotificationConversationId);
+        } catch (IllegalArgumentException invalidId) {
+            pendingNotificationConversationId = null;
+            return;
+        }
+        notificationConversationLoadInFlight = true;
+        api.conversations(new ApiClient.Callback<>() {
+            @Override public void onSuccess(List<Models.Conversation> conversations) {
+                notificationConversationLoadInFlight = false;
+                if (pendingNotificationConversationId == null) return;
+                if (!pendingNotificationConversationId.equals(requestedId.toString())) {
+                    openPendingNotificationConversation();
+                    return;
+                }
+                Models.Conversation target = null;
+                for (Models.Conversation conversation : conversations) {
+                    if (requestedId.equals(conversation.id)) {
+                        target = conversation;
+                        break;
+                    }
+                }
+                pendingNotificationConversationId = null;
+                if (target != null) {
+                    showHome(Tab.CHATS);
+                    showConversation(target);
+                }
+            }
+
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                notificationConversationLoadInFlight = false;
+                if (failure.requiresSignIn()) handleAuthFailure(failure);
+                if (pendingNotificationConversationId != null
+                        && !pendingNotificationConversationId.equals(requestedId.toString())) {
+                    openPendingNotificationConversation();
+                }
+            }
+        });
     }
 
     @Override
@@ -392,10 +613,30 @@ public final class MainActivity extends Activity {
         super.onResume();
         activityResumed = true;
         if (session != null) {
+            openPendingNotificationConversation();
+            Session resumedSession = session;
+            refreshBoundPeerAvatarViews(null, true);
+            ensureAccountEcdhKeyRegistered(resumedSession, failure -> {
+                if (failure != null) {
+                    Log.w(AUTH_DIAGNOSTIC_TAG, "ACCOUNT_ECDH_KEY_RESUME_REGISTRATION_FAILED"
+                            + " failureType=" + failure.getClass().getName());
+                }
+            });
             connectRealtime();
             syncCurrentAccount();
-            mainHandler.removeCallbacks(pendingSyncPoll);
-            mainHandler.post(pendingSyncPoll);
+            if (sourceQrOffer != null && (sourceQrWaitingInBackground
+                    || profileDestination == ProfileDestination.DEVICE_SYNC_QR
+                    || profileDestination == ProfileDestination.DEVICE_SYNC_PROGRESS)) {
+                mainHandler.removeCallbacks(sourceQrPoll);
+                mainHandler.post(sourceQrPoll);
+            }
+        } else if (deviceSwitchToken != null) {
+            mainHandler.removeCallbacks(deviceSwitchPoll);
+            mainHandler.post(deviceSwitchPoll);
+            if (scannedDeviceSwitchQr != null) {
+                mainHandler.removeCallbacks(deviceSwitchQrEnvelopePoll);
+                mainHandler.post(deviceSwitchQrEnvelopePoll);
+            }
         }
         retryUnavailableAttachmentPreviews();
     }
@@ -412,8 +653,10 @@ public final class MainActivity extends Activity {
             outsideTapFocusedView = null;
             outsideTapWindowToken = null;
             View focused = getCurrentFocus();
-            boolean authInputScreen = authScreen == AuthScreen.LOGIN || authScreen == AuthScreen.REGISTER
-                    || authScreen == AuthScreen.RESET || authScreen == AuthScreen.VERIFY_EMAIL;
+            boolean authInputScreen = authScreen == AuthScreen.LOGIN || authScreen == AuthScreen.LOGIN_TOTP
+                    || authScreen == AuthScreen.REGISTER
+                    || authScreen == AuthScreen.RESET || authScreen == AuthScreen.VERIFY_EMAIL
+                    || authScreen == AuthScreen.RESET_OTP || authScreen == AuthScreen.RESET_PASSWORD;
             boolean appSearchFocused = focused != null && focused == globalSearchField;
             float x = event.getRawX();
             float y = event.getRawY();
@@ -487,7 +730,11 @@ public final class MainActivity extends Activity {
     protected void onPause() {
         activityResumed = false;
         realtimeConnected = false;
-        mainHandler.removeCallbacks(pendingSyncPoll);
+        realtimeConnectionGeneration++;
+        cancelRealtimeReconnect();
+        mainHandler.removeCallbacks(deviceSwitchPoll);
+        mainHandler.removeCallbacks(sourceQrPoll);
+        mainHandler.removeCallbacks(deviceSwitchQrEnvelopePoll);
         super.onPause();
     }
 
@@ -501,6 +748,44 @@ public final class MainActivity extends Activity {
     @Override
     @SuppressWarnings("deprecation") // Activity's Back callback remains the compatible API for minSdk 31.
     public void onBackPressed() {
+        if (session == null && authScreen == AuthScreen.VERIFY_EMAIL && registrationOtpInFlight) {
+            showToast("Đang xác thực email. Hãy đợi.");
+            return;
+        }
+        if (session == null && authScreen == AuthScreen.REGISTRATION_SETUP) {
+            showToast("Hãy hoàn tất thiết lập khóa thiết bị.");
+            return;
+        }
+        if (authScreen == AuthScreen.DEVICE_SWITCH_COMPLETE && session != null) {
+            enterDeviceSwitchHome();
+            return;
+        }
+        if (session == null && deviceSwitchToken != null) {
+            cancelDeviceSwitch();
+            return;
+        }
+        if (session != null && authScreen == AuthScreen.CHANGE_PASSWORD_NEW) {
+            if (passwordChangeSubmitInFlight) {
+                showToast("Vui lòng chờ đổi mật khẩu.");
+            } else {
+                clearPasswordChangeChallenge(true);
+                authScreen = null;
+                returnToProfileDestination(ProfileDestination.ACCOUNT_SECURITY);
+            }
+            return;
+        }
+        if ("group-creation".equals(currentScreenIdentity)) {
+            leaveGroupCreationScreen();
+            return;
+        }
+        if ("group-add-members".equals(currentScreenIdentity)) {
+            leaveGroupMemberAdditionScreen();
+            return;
+        }
+        if ("group-members".equals(currentScreenIdentity)) {
+            leaveGroupMembersScreen();
+            return;
+        }
         if (selectedConversation != null) {
             if (conversationSearchActive) {
                 closeConversationSearch();
@@ -513,6 +798,19 @@ public final class MainActivity extends Activity {
             navigateBackFromProfileDestination();
             return;
         }
+        if (session == null && authScreen == AuthScreen.RESET_OTP) {
+            showAuth(AuthScreen.RESET, ScreenDirection.BACK);
+            return;
+        }
+        if (session == null && authScreen == AuthScreen.RESET_PASSWORD) {
+            showAuth(AuthScreen.RESET_OTP, ScreenDirection.BACK);
+            return;
+        }
+        if (session == null && authScreen == AuthScreen.LOGIN_TOTP) {
+            loginTotpChallengeToken = null;
+            showAuth(AuthScreen.LOGIN, ScreenDirection.BACK);
+            return;
+        }
         if (session == null && authScreen != null && authScreen != AuthScreen.LOGIN) {
             showAuth(AuthScreen.LOGIN, ScreenDirection.BACK);
             return;
@@ -523,6 +821,11 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         unregisterNetworkCallback();
+        realtimeConnectionGeneration++;
+        cancelRealtimeReconnect();
+        mainHandler.removeCallbacks(deviceSwitchPoll);
+        clearSourceDeviceSwitchQr(!sourceQrWaitingInBackground);
+        cancelPasswordResetResendCountdown();
         removeGlobalSearchCacheObservers();
         screenTransitionGeneration++;
         cancelHomeTabTransition();
@@ -698,7 +1001,19 @@ public final class MainActivity extends Activity {
     }
 
     private void showAuth(AuthScreen screen, ScreenDirection direction) {
+        if (authScreen == AuthScreen.LOGIN_TOTP && screen != AuthScreen.LOGIN_TOTP) {
+            loginTotpChallengeToken = null;
+        }
+        cancelPasswordResetResendCountdown();
+        passwordResetRequestGeneration++;
+        if (screen == AuthScreen.LOGIN || screen == AuthScreen.REGISTER) {
+            clearPasswordResetState();
+        }
+        if (screen != AuthScreen.LOGIN && screen != AuthScreen.LOGIN_TOTP) {
+            loginDeviceApprovalNoticeText = null;
+        }
         homeConversationRows.clear();
+        globalSearchConversationRows.clear();
         ScreenSwap swap = beginScreenSwap("auth:" + screen.name(), direction);
         userSearchRequestGeneration++;
         if (pendingUserSearch != null) {
@@ -708,6 +1023,7 @@ public final class MainActivity extends Activity {
         globalSearchField = null;
         profileDestination = null;
         authScreen = screen;
+        if (screen != AuthScreen.DEVICE_SWITCH_WAITING) deviceSwitchScanButton = null;
         selectedConversation = null;
         ScrollView scroll = new ScrollView(this);
         hideScrollbars(scroll);
@@ -717,8 +1033,19 @@ public final class MainActivity extends Activity {
         scroll.addView(content, Ui.matchWidthWrap());
 
         content.setGravity(Gravity.CENTER_HORIZONTAL);
-        content.setPadding(Ui.dp(this, 28), Ui.dp(this, 128), Ui.dp(this, 28), Ui.dp(this, 24));
-        if (screen == AuthScreen.LOGIN) {
+        if (screen == AuthScreen.DEVICE_SWITCH_WAITING || screen == AuthScreen.DEVICE_SWITCH_PROGRESS
+                || screen == AuthScreen.REGISTRATION_SETUP) {
+            int inset = Ui.dp(this, screen == AuthScreen.DEVICE_SWITCH_WAITING ? 20 : KEY_SETUP_LOADING_PADDING_DP);
+            content.setPadding(inset, inset, inset, inset);
+        } else {
+            content.setPadding(Ui.dp(this, 28), Ui.dp(this, 64), Ui.dp(this, 28), Ui.dp(this, 24));
+        }
+        if (screen == AuthScreen.REGISTRATION_SETUP) {
+            content.setGravity(Gravity.CENTER);
+            showRegistrationSetup(content);
+        } else if (screen == AuthScreen.DEVICE_SWITCH_PROGRESS) {
+            showDeviceSwitchLoading(content, "Đang thiết lập khóa thiết bị");
+        } else if (screen == AuthScreen.LOGIN) {
             showAuthHeader(content, "Đăng nhập", 0);
             showLoginForm(content);
         } else if (screen == AuthScreen.REGISTER) {
@@ -727,6 +1054,21 @@ public final class MainActivity extends Activity {
         } else if (screen == AuthScreen.RESET) {
             showAuthHeader(content, "Quên mật khẩu", 0);
             showResetForm(content);
+        } else if (screen == AuthScreen.RESET_OTP) {
+            showAuthHeader(content, "Nhập OTP", 0);
+            showPasswordResetOtpForm(content);
+        } else if (screen == AuthScreen.RESET_PASSWORD || screen == AuthScreen.CHANGE_PASSWORD_NEW) {
+            showAuthHeader(content, "Đặt lại mật khẩu mới", 0);
+            showPasswordResetPasswordForm(content);
+        } else if (screen == AuthScreen.LOGIN_TOTP) {
+            showAuthHeader(content, "Xác minh đăng nhập", 0);
+            showLoginTotpForm(content);
+        } else if (screen == AuthScreen.DEVICE_SWITCH_WAITING) {
+            showAuthHeader(content, "Chuyển đổi thiết bị", 0);
+            showDeviceSwitchWaiting(content);
+        } else if (screen == AuthScreen.DEVICE_SWITCH_COMPLETE) {
+            showAuthHeader(content, "Chuyển đổi hoàn tất", 0);
+            showDeviceSwitchComplete(content);
         } else {
             showAuthHeader(content, "Xác thực email", 0);
             showEmailVerificationForm(content);
@@ -737,7 +1079,7 @@ public final class MainActivity extends Activity {
 
     private void showAuthHeader(LinearLayout content, String title, int titleTopSpacingDp) {
         ImageView logo = Ui.authLogo(this);
-        content.addView(logo, new LinearLayout.LayoutParams(Ui.dp(this, 96), Ui.dp(this, 96)));
+        content.addView(logo, new LinearLayout.LayoutParams(Ui.dp(this, 128), Ui.dp(this, 128)));
 
         TextView heading = Ui.title(this, title);
         heading.setTextSize(32);
@@ -811,7 +1153,11 @@ public final class MainActivity extends Activity {
         Button signIn = Ui.authPrimaryButton(this, "Đăng nhập");
         signIn.setMinHeight(Ui.dp(this, 56));
         TextView deviceApprovalNotice = Ui.muted(this, "");
-        deviceApprovalNotice.setVisibility(View.GONE);
+        if (loginDeviceApprovalNoticeText == null) {
+            deviceApprovalNotice.setVisibility(View.GONE);
+        } else {
+            deviceApprovalNotice.setText(loginDeviceApprovalNoticeText);
+        }
 
         content.addView(identifierLabel, Ui.marginTop(this, Ui.matchWidthWrap(), 48));
         content.addView(identifier, Ui.marginTop(this, Ui.matchWidthWrap(), 8));
@@ -839,33 +1185,149 @@ public final class MainActivity extends Activity {
                 showToast("Nhập email hoặc số điện thoại và mật khẩu.");
                 return;
             }
+            PendingRegistrationStore.Pending pending = pendingRegistrationStore.read();
+            if (pending != null && pending.email.equalsIgnoreCase(identifierValue)) {
+                pendingEmailVerification = pending.email;
+                pendingRegistrationId = pending.registrationId;
+                showAuth(pending.setupToken == null ? AuthScreen.VERIFY_EMAIL : AuthScreen.REGISTRATION_SETUP);
+                return;
+            }
+            try {
+                identity = identities.getOrCreateForAccount(identifierValue);
+            } catch (GeneralSecurityException exception) {
+                showToast("Không thể chuẩn bị xác minh thiết bị.");
+                return;
+            }
             setLoading(signIn, true, "Đang đăng nhập…");
-            api.login(identifierValue, passwordValue, identity, identities.defaultDeviceLabel(), new ApiClient.Callback<>() {
+            submitLoginAttempt(identifierValue, passwordValue, signIn, deviceApprovalNotice, true);
+        });
+        register.setOnClickListener(view -> showAuth(AuthScreen.REGISTER));
+        reset.setOnClickListener(view -> showAuth(AuthScreen.RESET));
+    }
+
+    private void submitLoginAttempt(
+            String identifierValue,
+            String passwordValue,
+            Button signIn,
+            TextView deviceApprovalNotice,
+            boolean allowIdentityRetry) {
+        DeviceIdentityManager.LoginProof proof;
+        try {
+            proof = identities.createLoginProof(identity.deviceId());
+        } catch (GeneralSecurityException exception) {
+            setLoading(signIn, false, "Đăng nhập");
+            showToast("Không thể xác minh thiết bị này. Hãy thử lại.");
+            return;
+        }
+        api.login(identifierValue, passwordValue, identity, identities.defaultDeviceLabel(), proof,
+                new ApiClient.Callback<>() {
                 @Override
-                public void onSuccess(Session newSession) {
-                    finishSignIn(newSession, signIn);
+                public void onSuccess(ApiClient.LoginResult result) {
+                    if (result.requiresTotp()) {
+                        setLoading(signIn, false, "Đăng nhập");
+                        loginTotpChallengeToken = result.challengeToken();
+                        showAuth(AuthScreen.LOGIN_TOTP);
+                    } else if (result.requiresDeviceSwitch()) {
+                        beginDeviceSwitch(result.deviceSwitchToken());
+                    } else {
+                        finishSignIn(result.session(), signIn);
+                    }
                 }
 
                 @Override
                 public void onFailure(ApiClient.ApiFailure failure) {
+                    if ("DEVICE_IDENTITY_CONFLICT".equals(failure.code()) && allowIdentityRetry) {
+                        try {
+                            identity = identities.createFreshForAccount(identifierValue);
+                            submitLoginAttempt(identifierValue, passwordValue, signIn, deviceApprovalNotice, false);
+                        } catch (GeneralSecurityException exception) {
+                            setLoading(signIn, false, "Đăng nhập");
+                            showToast("Không thể làm mới xác minh thiết bị.");
+                        }
+                        return;
+                    }
                     setLoading(signIn, false, "Đăng nhập");
                     if ("EMAIL_VERIFICATION_REQUIRED".equals(failure.code()) && identifierValue.contains("@")) {
                         pendingEmailVerification = identifierValue;
+                        pendingRegistrationId = null;
                         showAuth(AuthScreen.VERIFY_EMAIL);
                     } else if ("DEVICE_SYNC_APPROVAL_REQUIRED".equals(failure.code())) {
-                        deviceApprovalNotice.setText("Thiết bị này đang chờ một thiết bị bạn đã đăng nhập duyệt đồng bộ khóa. "
+                        loginDeviceApprovalNoticeText = "Thiết bị này đang chờ một thiết bị bạn đã đăng nhập duyệt đồng bộ khóa. "
                                 + "Hãy mở tab Hồ sơ trên thiết bị cũ để chấp nhận hoặc từ chối yêu cầu. "
-                                + "Sau khi đồng ý, đăng nhập lại tại đây.");
+                                + "Sau khi đồng ý, đăng nhập lại tại đây.";
+                        deviceApprovalNotice.setText(loginDeviceApprovalNoticeText);
                         deviceApprovalNotice.setVisibility(View.VISIBLE);
                         showToast("Thiết bị mới đang chờ xác nhận đồng bộ.");
+                    } else if ("INVALID_CREDENTIALS".equals(failure.code())) {
+                        showToast("Thông tin đăng nhập hoặc xác minh thiết bị chưa đúng.");
+                    } else if ("DEVICE_IDENTITY_CONFLICT".equals(failure.code())) {
+                        showToast("Không thể xác minh thiết bị. Hãy thử lại.");
                     } else {
                         showFailureToast(failure);
                     }
                 }
             });
+    }
+
+    private void showLoginTotpForm(LinearLayout content) {
+        if (loginTotpChallengeToken == null || loginTotpChallengeToken.isBlank()) {
+            showToast("Phiên xác minh đã hết. Hãy đăng nhập lại.");
+            showAuth(AuthScreen.LOGIN, ScreenDirection.BACK);
+            return;
+        }
+        TextView instructions = Ui.body(this, "Nhập mã 6 số trong ứng dụng xác thực.");
+        instructions.setGravity(Gravity.CENTER_HORIZONTAL);
+        content.addView(instructions, Ui.marginTop(this, Ui.matchWidthWrap(), 28));
+
+        FrameLayout totpField = new FrameLayout(this);
+        EditText code = createEmailOtpCodeInput(totpField);
+        code.setContentDescription("Mã xác thực gồm 6 chữ số");
+        content.addView(totpField, Ui.marginTop(this, Ui.matchWidthWrap(), 24));
+
+        Button confirm = Ui.authPrimaryButton(this, "Xác minh");
+        confirm.setMinHeight(Ui.dp(this, 56));
+        content.addView(confirm, Ui.marginTop(this, Ui.matchWidthWrap(), 20));
+        Button back = Ui.authLinkButton(this, "Quay lại đăng nhập");
+        content.addView(back, Ui.wrap());
+
+        confirm.setOnClickListener(view -> {
+            String token = loginTotpChallengeToken;
+            if (token == null) return;
+            String entered = code.getText().toString().trim();
+            if (!entered.matches("[0-9]{6}")) {
+                showToast("Nhập mã xác thực gồm 6 chữ số.");
+                return;
+            }
+            setLoading(confirm, true, "Đang xác minh…");
+            ApiClient.Callback<ApiClient.LoginResult> callback = new ApiClient.Callback<>() {
+                @Override
+                public void onSuccess(ApiClient.LoginResult result) {
+                    if (authScreen != AuthScreen.LOGIN_TOTP || !token.equals(loginTotpChallengeToken)) return;
+                    loginTotpChallengeToken = null;
+                    if (result.requiresDeviceSwitch()) {
+                        beginDeviceSwitch(result.deviceSwitchToken());
+                    } else {
+                        finishSignIn(result.session(), confirm);
+                    }
+                }
+
+                @Override
+                public void onFailure(ApiClient.ApiFailure failure) {
+                    if (authScreen != AuthScreen.LOGIN_TOTP || !token.equals(loginTotpChallengeToken)) return;
+                    setLoading(confirm, false, "Xác minh");
+                    if ("TOTP_CODE_INVALID".equals(failure.code())) {
+                        showToast("Mã chưa đúng hoặc đã hết hạn. Hãy thử mã mới nhất.");
+                    } else {
+                        showFailureToast(failure);
+                    }
+                }
+            };
+            api.verifyLoginTotp(token, entered, callback);
         });
-        register.setOnClickListener(view -> showAuth(AuthScreen.REGISTER));
-        reset.setOnClickListener(view -> showAuth(AuthScreen.RESET));
+        back.setOnClickListener(view -> {
+            loginTotpChallengeToken = null;
+            showAuth(AuthScreen.LOGIN, ScreenDirection.BACK);
+        });
     }
 
     private void showRegisterForm(LinearLayout content) {
@@ -925,8 +1387,20 @@ public final class MainActivity extends Activity {
                 showToast("Tên người dùng cần 3–32 chữ, số hoặc dấu gạch dưới.");
                 return;
             }
+            if (emailValue.length() > 254 || !android.util.Patterns.EMAIL_ADDRESS.matcher(emailValue).matches()) {
+                showToast("Email không hợp lệ.");
+                return;
+            }
+            if (nameValue.length() > 80) {
+                showToast("Tên hiển thị tối đa 80 ký tự.");
+                return;
+            }
             if (passwordValue.length() < 12) {
                 showToast("Mật khẩu cần ít nhất 12 ký tự.");
+                return;
+            }
+            if (passwordValue.length() > 128) {
+                showToast("Mật khẩu tối đa 128 ký tự.");
                 return;
             }
             if (!passwordValue.equals(confirmation.getText().toString())) {
@@ -934,18 +1408,31 @@ public final class MainActivity extends Activity {
                 return;
             }
             setLoading(register, true, "Đang tạo tài khoản…");
-            api.register(emailValue, handleValue, nameValue, passwordValue, identity, identities.defaultDeviceLabel(),
+            api.startRegistration(emailValue, handleValue, nameValue, passwordValue,
                     new ApiClient.Callback<>() {
                         @Override
-                        public void onSuccess(Models.EmailVerificationPending pending) {
+                        public void onSuccess(ApiClient.RegistrationStarted pending) {
+                            if (isFinishing() || isDestroyed() || authScreen != AuthScreen.REGISTER) return;
                             setLoading(register, false, "Tạo tài khoản");
-                            pendingEmailVerification = pending.email;
+                            try {
+                                pendingRegistrationStore.savePending(pending.email(), pending.registrationId());
+                            } catch (GeneralSecurityException exception) {
+                                showToast("Không thể lưu thông tin đăng ký. Hãy thử lại.");
+                                return;
+                            }
+                            pendingEmailVerification = pending.email();
+                            pendingRegistrationId = pending.registrationId();
                             showAuth(AuthScreen.VERIFY_EMAIL);
                         }
 
                         @Override
                         public void onFailure(ApiClient.ApiFailure failure) {
+                            if (isFinishing() || isDestroyed() || authScreen != AuthScreen.REGISTER) return;
                             setLoading(register, false, "Tạo tài khoản");
+                            if ("RESOURCE_ALREADY_EXISTS".equals(failure.code())) {
+                                showToast("Email hoặc tên người dùng đã được sử dụng.");
+                                return;
+                            }
                             showFailureToast(failure);
                         }
                     });
@@ -1004,6 +1491,47 @@ public final class MainActivity extends Activity {
                 return;
             }
             setLoading(verify, true, "Đang xác thực…");
+            if (pendingRegistrationId != null) {
+                UUID verifyingId = pendingRegistrationId;
+                registrationOtpInFlight = true;
+                resend.setEnabled(false);
+                back.setEnabled(false);
+                api.confirmRegistration(verifyingId, value, new ApiClient.Callback<>() {
+                    @Override public void onSuccess(ApiClient.RegistrationSetup setup) {
+                        registrationOtpInFlight = false;
+                        if (isFinishing() || isDestroyed()) return;
+                        try {
+                            pendingRegistrationStore.saveSetup(verifyingId, setup.userId(), setup.setupToken());
+                        } catch (GeneralSecurityException exception) {
+                            setLoading(verify, false, "Xác thực email");
+                            resend.setEnabled(true);
+                            back.setEnabled(true);
+                            showToast("Không thể lưu thiết lập. Hãy thử lại.");
+                            return;
+                        }
+                        showAuth(AuthScreen.REGISTRATION_SETUP);
+                    }
+
+                    @Override public void onFailure(ApiClient.ApiFailure failure) {
+                        registrationOtpInFlight = false;
+                        if (isFinishing() || isDestroyed()) return;
+                        setLoading(verify, false, "Xác thực email");
+                        resend.setEnabled(true);
+                        back.setEnabled(true);
+                        if ("EMAIL_ALREADY_REGISTERED".equals(failure.code())
+                                || "RESOURCE_ALREADY_EXISTS".equals(failure.code())) {
+                            pendingRegistrationStore.clear();
+                            pendingRegistrationId = null;
+                            pendingEmailVerification = null;
+                            showAuth(AuthScreen.REGISTER);
+                            showToast("Email hoặc tên người dùng đã được sử dụng.");
+                            return;
+                        }
+                        showFailureToast(failure);
+                    }
+                });
+                return;
+            }
             api.confirmEmailVerification(pendingEmailVerification, value, new ApiClient.Callback<>() {
                 @Override
                 public void onSuccess(Void ignored) {
@@ -1021,7 +1549,7 @@ public final class MainActivity extends Activity {
         });
         resend.setOnClickListener(view -> {
             setLoading(resend, true, "Đang gửi lại…");
-            api.resendEmailVerification(pendingEmailVerification, new ApiClient.Callback<>() {
+            ApiClient.Callback<Void> callback = new ApiClient.Callback<>() {
                 @Override
                 public void onSuccess(Void ignored) {
                     setLoading(resend, false, "Gửi lại mã email");
@@ -1031,11 +1559,155 @@ public final class MainActivity extends Activity {
                 @Override
                 public void onFailure(ApiClient.ApiFailure failure) {
                     setLoading(resend, false, "Gửi lại mã email");
+                    if ("REGISTRATION_NOT_FOUND".equals(failure.code())) {
+                        PendingRegistrationStore.Pending pending = pendingRegistrationStore.read();
+                        boolean verified = pending != null && pending.verified;
+                        pendingRegistrationStore.clear();
+                        pendingRegistrationId = null;
+                        pendingEmailVerification = null;
+                        showAuth(verified ? AuthScreen.LOGIN : AuthScreen.REGISTER);
+                        showToast(verified ? "Hãy đăng nhập để tiếp tục." : "Đăng ký đã hết hạn. Hãy đăng ký lại.");
+                        return;
+                    }
                     showFailureToast(failure);
                 }
-            });
+            };
+            if (pendingRegistrationId != null) api.resendRegistration(pendingRegistrationId, callback);
+            else api.resendEmailVerification(pendingEmailVerification, callback);
         });
         back.setOnClickListener(view -> showAuth(AuthScreen.LOGIN));
+    }
+
+    private void showRegistrationSetup(LinearLayout content) {
+        ImageView spinner = new ImageView(this);
+        spinner.setImageResource(R.drawable.anim_registration_spinner);
+        spinner.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        spinner.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View view) { }
+            @Override public void onViewDetachedFromWindow(View view) {
+                if (spinner.getDrawable() instanceof android.graphics.drawable.Animatable animated) animated.stop();
+            }
+        });
+        LinearLayout.LayoutParams spinnerParams = new LinearLayout.LayoutParams(
+                Ui.dp(this, KEY_SETUP_SPINNER_SIZE_DP), Ui.dp(this, KEY_SETUP_SPINNER_SIZE_DP));
+        spinnerParams.gravity = Gravity.CENTER_HORIZONTAL;
+        content.addView(spinner, spinnerParams);
+        if (spinner.getDrawable() instanceof android.graphics.drawable.Animatable animated) animated.start();
+
+        TextView label = keySetupLoadingLabel("Đang thiết lập khoá thiết bị");
+        content.addView(label, Ui.marginTop(this, Ui.matchWidthWrap(), KEY_SETUP_SPINNER_LABEL_GAP_DP));
+
+        Button retry = Ui.authPrimaryButton(this, "Thử lại");
+        retry.setVisibility(View.GONE);
+        LinearLayout.LayoutParams retryParams = new LinearLayout.LayoutParams(Ui.dp(this, 160), Ui.dp(this, 48));
+        retryParams.gravity = Gravity.CENTER_HORIZONTAL;
+        retryParams.topMargin = Ui.dp(this, 24);
+        content.addView(retry, retryParams);
+        retry.setOnClickListener(view -> beginRegistrationDeviceSetup(retry, label, spinner));
+        root.postOnAnimation(() -> root.postOnAnimation(() -> beginRegistrationDeviceSetup(retry, label, spinner)));
+    }
+
+    private TextView showDeviceSwitchLoading(LinearLayout content, String description) {
+        content.setGravity(Gravity.CENTER);
+        ImageView spinner = new ImageView(this);
+        spinner.setImageResource(R.drawable.anim_registration_spinner);
+        spinner.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        spinner.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View view) { }
+            @Override public void onViewDetachedFromWindow(View view) {
+                if (spinner.getDrawable() instanceof android.graphics.drawable.Animatable animated) animated.stop();
+            }
+        });
+        LinearLayout.LayoutParams spinnerParams = new LinearLayout.LayoutParams(
+                Ui.dp(this, KEY_SETUP_SPINNER_SIZE_DP), Ui.dp(this, KEY_SETUP_SPINNER_SIZE_DP));
+        spinnerParams.gravity = Gravity.CENTER_HORIZONTAL;
+        content.addView(spinner, spinnerParams);
+        if (spinner.getDrawable() instanceof android.graphics.drawable.Animatable animated) animated.start();
+        TextView label = keySetupLoadingLabel(description);
+        content.addView(label, Ui.marginTop(this, Ui.matchWidthWrap(), KEY_SETUP_SPINNER_LABEL_GAP_DP));
+        return label;
+    }
+
+    private TextView keySetupLoadingLabel(String description) {
+        TextView label = Ui.body(this, description);
+        label.setTextColor(Color.rgb(64, 64, 64));
+        label.setTextSize(16);
+        label.setGravity(Gravity.CENTER);
+        label.setLineSpacing(Ui.dp(this, 4), 1f);
+        label.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        return label;
+    }
+
+    private void beginRegistrationDeviceSetup(Button retry, TextView label, ImageView spinner) {
+        if (registrationSetupInFlight || isFinishing() || isDestroyed()
+                || authScreen != AuthScreen.REGISTRATION_SETUP) return;
+        PendingRegistrationStore.Pending pending = pendingRegistrationStore.read();
+        if (pending == null || pending.setupToken == null || pending.userId == null) {
+            showAuth(AuthScreen.VERIFY_EMAIL);
+            return;
+        }
+        registrationSetupInFlight = true;
+        retry.setVisibility(View.GONE);
+        label.setText("Đang thiết lập khoá thiết bị");
+        if (spinner.getDrawable() instanceof android.graphics.drawable.Animatable animated) animated.start();
+        cryptoIo.execute(() -> {
+            try {
+                DeviceIdentityManager.DeviceIdentity created =
+                        identities.getOrCreateForRegistration(pending.email, pending.registrationId);
+                mainHandler.post(() -> {
+                    if (!isRegistrationSetupCurrent(pending)) return;
+                    identity = created;
+                    api.completeRegistrationDevice(pending.setupToken, created, identities.defaultDeviceLabel(),
+                            new ApiClient.Callback<>() {
+                                @Override public void onSuccess(Void ignored) {
+                                    if (!isRegistrationSetupCurrent(pending)) return;
+                                    registrationSetupInFlight = false;
+                                    pendingRegistrationStore.clear();
+                                    pendingRegistrationId = null;
+                                    pendingEmailVerification = null;
+                                    showAuth(AuthScreen.LOGIN);
+                                    showToast("Email đã xác thực. Hãy đăng nhập.");
+                                }
+
+                                @Override public void onFailure(ApiClient.ApiFailure failure) {
+                                    if (!isRegistrationSetupCurrent(pending)) return;
+                                    registrationSetupInFlight = false;
+                                    if ("REGISTRATION_SETUP_EXPIRED".equals(failure.code())) {
+                                        pendingRegistrationStore.clearSetup();
+                                        showAuth(AuthScreen.VERIFY_EMAIL);
+                                        showToast("Phiên thiết lập đã hết. Hãy xác thực lại.");
+                                        return;
+                                    }
+                                    retry.setVisibility(View.VISIBLE);
+                                    label.setText("Thiết lập khóa chưa hoàn tất");
+                                    if (spinner.getDrawable() instanceof android.graphics.drawable.Animatable animated) animated.stop();
+                                    if (failure.httpStatus() >= 400 && failure.httpStatus() < 500
+                                            && failure.httpStatus() != 429) {
+                                        showToast("Không thể thiết lập khóa. Hãy thử lại.");
+                                    } else {
+                                        showFailureToast(failure, "Không thể thiết lập khóa. Hãy thử lại.");
+                                    }
+                                }
+                            });
+                });
+            } catch (Exception exception) {
+                mainHandler.post(() -> {
+                    if (!isRegistrationSetupCurrent(pending)) return;
+                    registrationSetupInFlight = false;
+                    retry.setVisibility(View.VISIBLE);
+                    label.setText("Thiết lập khóa chưa hoàn tất");
+                    if (spinner.getDrawable() instanceof android.graphics.drawable.Animatable animated) animated.stop();
+                    showToast("Không thể tạo khóa thiết bị. Hãy thử lại.");
+                });
+            }
+        });
+    }
+
+    private boolean isRegistrationSetupCurrent(PendingRegistrationStore.Pending expected) {
+        if (isFinishing() || isDestroyed() || authScreen != AuthScreen.REGISTRATION_SETUP) return false;
+        PendingRegistrationStore.Pending current = pendingRegistrationStore.read();
+        return current != null && current.registrationId.equals(expected.registrationId)
+                && java.util.Objects.equals(current.setupToken, expected.setupToken);
     }
 
     private EditText createEmailOtpCodeInput(FrameLayout field) {
@@ -1044,8 +1716,11 @@ public final class MainActivity extends Activity {
         cells.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
         cells.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
         TextView[] digits = new TextView[codeLength];
+        FrameLayout[] cellFrames = new FrameLayout[codeLength];
+        View[] carets = new View[codeLength];
 
         for (int index = 0; index < codeLength; index++) {
+            FrameLayout cell = new FrameLayout(this);
             TextView digit = new TextView(this);
             digit.setGravity(Gravity.CENTER);
             digit.setTextColor(getColor(R.color.ink));
@@ -1054,13 +1729,24 @@ public final class MainActivity extends Activity {
                     "sans-serif", android.graphics.Typeface.NORMAL));
             digit.setBackgroundResource(R.drawable.bg_auth_otp_cell);
 
+            cell.addView(digit, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            View caret = new View(this);
+            caret.setBackgroundColor(getColor(R.color.primary));
+            caret.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            caret.setVisibility(View.GONE);
+            cell.addView(caret, new FrameLayout.LayoutParams(
+                    Ui.dp(this, 2), Ui.dp(this, 24), Gravity.LEFT | Gravity.CENTER_VERTICAL));
+
             LinearLayout.LayoutParams digitParams = new LinearLayout.LayoutParams(
                     0, Ui.dp(this, 56), 1f);
             if (index < codeLength - 1) {
                 digitParams.setMarginEnd(Ui.dp(this, 8));
             }
-            cells.addView(digit, digitParams);
+            cells.addView(cell, digitParams);
             digits[index] = digit;
+            cellFrames[index] = cell;
+            carets[index] = caret;
         }
         field.addView(cells, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 56)));
@@ -1093,12 +1779,37 @@ public final class MainActivity extends Activity {
         field.addView(code, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 56)));
 
+        View[] activeCaret = new View[1];
+        android.animation.ValueAnimator caretBlink = android.animation.ValueAnimator.ofFloat(1f, 0f);
+        caretBlink.setDuration(500L);
+        caretBlink.setRepeatMode(android.animation.ValueAnimator.REVERSE);
+        caretBlink.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+        caretBlink.addUpdateListener(animation -> {
+            View caret = activeCaret[0];
+            if (caret != null && caret.getVisibility() == View.VISIBLE) {
+                caret.setAlpha((float) animation.getAnimatedValue());
+            }
+        });
+
         Runnable updateCells = () -> {
             String value = code.getText().toString();
             int activeIndex = Math.min(value.length(), codeLength - 1);
             for (int index = 0; index < codeLength; index++) {
                 digits[index].setText(index < value.length() ? value.substring(index, index + 1) : "");
-                digits[index].setSelected(code.hasFocus() && index == activeIndex);
+                boolean isActiveCell = code.hasFocus() && index == activeIndex;
+                digits[index].setSelected(isActiveCell);
+                carets[index].setVisibility(isActiveCell ? View.VISIBLE : View.GONE);
+                carets[index].setAlpha(1f);
+                if (isActiveCell) {
+                    positionEmailOtpCaret(cellFrames[index], digits[index], carets[index]);
+                    activeCaret[0] = carets[index];
+                }
+            }
+            if (code.hasFocus()) {
+                if (!caretBlink.isStarted()) caretBlink.start();
+            } else {
+                activeCaret[0] = null;
+                if (caretBlink.isStarted()) caretBlink.cancel();
             }
         };
         code.addTextChangedListener(new TextWatcher() {
@@ -1125,45 +1836,119 @@ public final class MainActivity extends Activity {
             code.setSelection(code.length());
             updateCells.run();
         });
+        field.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override
+            public void onViewAttachedToWindow(View view) {
+            }
+
+            @Override
+            public void onViewDetachedFromWindow(View view) {
+                activeCaret[0] = null;
+                caretBlink.cancel();
+            }
+        });
         updateCells.run();
         return code;
+    }
+
+    private void positionEmailOtpCaret(FrameLayout cell, TextView digit, View caret) {
+        if (cell.getWidth() <= 0) {
+            cell.post(() -> {
+                if (caret.getVisibility() == View.VISIBLE) {
+                    positionEmailOtpCaret(cell, digit, caret);
+                }
+            });
+            return;
+        }
+
+        int caretWidth = Ui.dp(this, 2);
+        String value = digit.getText().toString();
+        float textWidth = digit.getPaint().measureText(value);
+        int left = value.isEmpty()
+                ? (cell.getWidth() - caretWidth) / 2
+                : Math.round((cell.getWidth() + textWidth) / 2f + Ui.dp(this, 2));
+        int maximumLeft = Math.max(0, cell.getWidth() - caretWidth - Ui.dp(this, 4));
+        FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) caret.getLayoutParams();
+        params.leftMargin = Math.max(0, Math.min(left, maximumLeft));
+        caret.setLayoutParams(params);
     }
 
     private void showResetForm(LinearLayout content) {
         EditText email = Ui.authInput(this, "Nhập email của tài khoản",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
         email.setId(View.generateViewId());
+        if (passwordResetEmail != null) {
+            email.setText(passwordResetEmail);
+        }
         TextView emailLabel = Ui.fieldLabel(this, "Email tài khoản");
         emailLabel.setLabelFor(email.getId());
         Button request = Ui.authPrimaryButton(this, "Gửi mã khôi phục");
         request.setMinHeight(Ui.dp(this, 56));
-        LinearLayout confirmationSection = Ui.column(this, 0);
-        confirmationSection.setVisibility(View.GONE);
-        showResetConfirmation(confirmationSection, email);
         Button back = Ui.authLinkButton(this, "Quay lại đăng nhập");
         content.addView(emailLabel, Ui.marginTop(this, Ui.matchWidthWrap(), 48));
         content.addView(email, Ui.marginTop(this, Ui.matchWidthWrap(), 8));
         content.addView(request, Ui.marginTop(this, Ui.matchWidthWrap(), 16));
-        content.addView(confirmationSection, Ui.marginTop(this, Ui.matchWidthWrap(), 16));
         content.addView(back, Ui.marginTop(this, Ui.wrap(), 16));
         request.setOnClickListener(view -> {
-            if (email.getText().toString().trim().isEmpty()) {
+            String emailValue = email.getText().toString().trim();
+            if (emailValue.isEmpty()) {
                 showToast("Nhập email trước khi khôi phục mật khẩu.");
                 return;
             }
-            setLoading(request, true, "Đang gửi yêu cầu…");
-            api.requestPasswordReset(email.getText().toString().trim(), new ApiClient.Callback<>() {
+            if (!android.util.Patterns.EMAIL_ADDRESS.matcher(emailValue).matches()) {
+                showToast("Nhập địa chỉ email hợp lệ.");
+                return;
+            }
+            passwordResetEmail = emailValue;
+            passwordResetCode = null;
+            int requestGeneration = ++passwordResetRequestGeneration;
+            email.setEnabled(false);
+            setLoading(request, true, "Đang kiểm tra email…");
+            api.checkPasswordResetEmail(emailValue, new ApiClient.Callback<>() {
                 @Override
-                public void onSuccess(Void ignored) {
-                    setLoading(request, false, "Gửi mã khôi phục");
-                    showToast("Nếu email tồn tại, mã khôi phục đã được gửi.");
-                    confirmationSection.setVisibility(View.VISIBLE);
-                    request.setEnabled(false);
+                public void onSuccess(Boolean exists) {
+                    if (requestGeneration != passwordResetRequestGeneration
+                            || authScreen != AuthScreen.RESET
+                            || !emailValue.equals(passwordResetEmail)) return;
+                    if (!Boolean.TRUE.equals(exists)) {
+                        email.setEnabled(true);
+                        setLoading(request, false, "Gửi mã khôi phục");
+                        showToast("Email không tồn tại.");
+                        return;
+                    }
+
+                    setLoading(request, true, "Đang xếp hàng gửi mã…");
+                    api.requestPasswordReset(emailValue, new ApiClient.Callback<>() {
+                        @Override
+                        public void onSuccess(Void ignored) {
+                            email.setEnabled(true);
+                            setLoading(request, false, "Gửi mã khôi phục");
+                            if (requestGeneration != passwordResetRequestGeneration
+                                    || authScreen != AuthScreen.RESET
+                                    || !emailValue.equals(passwordResetEmail)) return;
+                            showAuth(AuthScreen.RESET_OTP, ScreenDirection.FORWARD);
+                            showToast("Đã gửi mã OTP.");
+                        }
+
+                        @Override
+                        public void onFailure(ApiClient.ApiFailure failure) {
+                            email.setEnabled(true);
+                            setLoading(request, false, "Gửi mã khôi phục");
+                            if (requestGeneration != passwordResetRequestGeneration
+                                    || authScreen != AuthScreen.RESET
+                                    || !emailValue.equals(passwordResetEmail)) return;
+                            showPasswordResetRequestFailure(failure);
+                        }
+                    });
                 }
 
                 @Override
                 public void onFailure(ApiClient.ApiFailure failure) {
+                    email.setEnabled(true);
                     setLoading(request, false, "Gửi mã khôi phục");
+                    if (requestGeneration != passwordResetRequestGeneration
+                            || authScreen != AuthScreen.RESET
+                            || !emailValue.equals(passwordResetEmail)) return;
                     showFailureToast(failure);
                 }
             });
@@ -1171,44 +1956,314 @@ public final class MainActivity extends Activity {
         back.setOnClickListener(view -> showAuth(AuthScreen.LOGIN));
     }
 
-    private void showResetConfirmation(LinearLayout content, EditText email) {
-        EditText code = Ui.authInput(this, "Mã OTP gồm 6 chữ số", InputType.TYPE_CLASS_NUMBER);
-        code.setId(View.generateViewId());
-        code.setFilters(new InputFilter[]{new InputFilter.LengthFilter(6)});
-        AuthPasswordField passwordField = createAuthPasswordField("Mật khẩu mới (tối thiểu 12 ký tự)");
-        EditText password = passwordField.input;
-        TextView codeLabel = Ui.fieldLabel(this, "Mã khôi phục gồm 6 chữ số");
-        codeLabel.setLabelFor(code.getId());
-        TextView passwordLabel = Ui.fieldLabel(this, "Mật khẩu mới");
-        passwordLabel.setLabelFor(password.getId());
-        Button confirm = Ui.authPrimaryButton(this, "Đặt mật khẩu mới");
-        content.addView(codeLabel, Ui.matchWidthWrap());
-        content.addView(code, Ui.marginTop(this, Ui.matchWidthWrap(), 8));
-        content.addView(passwordLabel, Ui.marginTop(this, Ui.matchWidthWrap(), 8));
-        content.addView(passwordField.container, Ui.marginTop(this, Ui.matchWidthWrap(), 8));
-        content.addView(confirm, Ui.marginTop(this, Ui.matchWidthWrap(), 16));
+    private void showPasswordResetRequestFailure(ApiClient.ApiFailure failure) {
+        if ("PASSWORD_RESET_EMAIL_NOT_FOUND".equals(failure.code())) {
+            showToast("Email không tồn tại.");
+        } else if ("PASSWORD_RESET_ACCOUNT_UNAVAILABLE".equals(failure.code())) {
+            showToast("Tài khoản này chưa thể đặt lại mật khẩu.");
+        } else if ("PASSWORD_RESET_RATE_LIMITED".equals(failure.code())) {
+            showToast("Bạn đã yêu cầu quá nhiều mã. Hãy thử lại sau.");
+        } else {
+            showFailureToast(failure);
+        }
+    }
+
+    private void showPasswordResetOtpForm(LinearLayout content) {
+        String email = passwordResetEmail;
+        TextView instructions = Ui.body(this,
+                "Nhập mã OTP vừa được gửi đến email " + (email == null ? "" : email) + ".");
+        instructions.setGravity(Gravity.CENTER_HORIZONTAL);
+
+        FrameLayout codeField = new FrameLayout(this);
+        EditText code = createEmailOtpCodeInput(codeField);
+        code.setContentDescription("Mã OTP gồm 6 chữ số");
+        if (passwordResetCode != null) {
+            code.setText(passwordResetCode);
+        }
+
+        Button confirm = Ui.authPrimaryButton(this, "Xác nhận");
+        confirm.setMinHeight(Ui.dp(this, 56));
+        Button resend = Ui.authLinkButton(this, "Gửi lại mã");
+        resend.setMinHeight(Ui.dp(this, 48));
+
+        LinearLayout resendRow = Ui.row(this, 0);
+        resendRow.setGravity(Gravity.CENTER);
+        TextView resendPrompt = Ui.body(this, "Không nhận được mã? ");
+        resendPrompt.setTextSize(16);
+        resendRow.addView(resendPrompt, Ui.wrap());
+        resendRow.addView(resend, Ui.wrap());
+        TextView resendCooldown = Ui.body(this, "");
+        resendCooldown.setGravity(Gravity.CENTER);
+        resendCooldown.setTextSize(16);
+        resendCooldown.setMinHeight(Ui.dp(this, 48));
+        resendCooldown.setVisibility(View.GONE);
+
+        content.addView(instructions, Ui.marginTop(this, Ui.matchWidthWrap(), 24));
+        content.addView(codeField, Ui.marginTop(this, Ui.matchWidthWrap(), 24));
+        content.addView(confirm, Ui.marginTop(this, Ui.matchWidthWrap(), 24));
+        content.addView(resendRow, Ui.marginTop(this, Ui.matchWidthWrap(), 12));
+        content.addView(resendCooldown, Ui.marginTop(this, Ui.matchWidthWrap(), 12));
+        renderPasswordResetResendState(email, resendRow, resendCooldown, resend);
+
+        code.setOnEditorActionListener((view, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                confirm.performClick();
+                return true;
+            }
+            return false;
+        });
         confirm.setOnClickListener(view -> {
-            String value = code.getText().toString().trim();
-            if (!value.matches("[0-9]{6}") || password.getText().length() < 12) {
-                showToast("Nhập mã 6 số và mật khẩu mới từ 12 ký tự.");
+            String value = code.getText().toString();
+            if (!value.matches("[0-9]{6}")) {
+                showToast("Nhập mã OTP gồm 6 chữ số.");
                 return;
             }
-            setLoading(confirm, true, "Đang đổi mật khẩu…");
-            api.confirmPasswordReset(email.getText().toString().trim(), value,
-                    password.getText().toString(), new ApiClient.Callback<>() {
+            if (passwordResetEmail == null || passwordResetEmail.isBlank()) {
+                showToast("Phiên khôi phục đã hết hạn. Hãy nhập lại email.");
+                showAuth(AuthScreen.RESET, ScreenDirection.BACK);
+                return;
+            }
+            String verificationEmail = passwordResetEmail;
+            code.setEnabled(false);
+            setLoading(confirm, true, "Đang xác thực…");
+            api.verifyPasswordResetCode(verificationEmail, value, new ApiClient.Callback<>() {
                 @Override
                 public void onSuccess(Void ignored) {
-                showToast("Đã đổi mật khẩu. Hãy đăng nhập lại.");
-                    showAuth(AuthScreen.LOGIN);
+                    code.setEnabled(true);
+                    setLoading(confirm, false, "Xác nhận");
+                    if (authScreen != AuthScreen.RESET_OTP
+                            || !verificationEmail.equals(passwordResetEmail)) return;
+                    passwordResetCode = value;
+                    showAuth(AuthScreen.RESET_PASSWORD, ScreenDirection.FORWARD);
                 }
 
                 @Override
                 public void onFailure(ApiClient.ApiFailure failure) {
-                    setLoading(confirm, false, "Đặt mật khẩu mới");
-                    showFailureToast(failure);
+                    code.setEnabled(true);
+                    setLoading(confirm, false, "Xác nhận");
+                    if (authScreen != AuthScreen.RESET_OTP
+                            || !verificationEmail.equals(passwordResetEmail)) return;
+                    if ("RESET_CODE_INVALID".equals(failure.code())) {
+                        showToast("Mã OTP không đúng, đã hết hạn hoặc đã được thay thế. Hãy dùng mã mới nhất.");
+                    } else {
+                        showFailureToast(failure);
+                    }
                 }
             });
         });
+        resend.setOnClickListener(view -> {
+            if (email == null || email.isBlank()) {
+                showToast("Phiên khôi phục đã hết hạn. Hãy nhập lại email.");
+                showAuth(AuthScreen.RESET, ScreenDirection.BACK);
+                return;
+            }
+            setLoading(resend, true, "Đang gửi lại…");
+            api.requestPasswordReset(email, new ApiClient.Callback<>() {
+                @Override
+                public void onSuccess(Void ignored) {
+                    passwordResetResendEmail = email;
+                    passwordResetResendDeadlineEpochMillis = System.currentTimeMillis()
+                            + PASSWORD_RESET_RESEND_COOLDOWN_MS;
+                    if (authScreen != AuthScreen.RESET_OTP || !email.equals(passwordResetEmail)) return;
+                    setLoading(resend, false, "Gửi lại mã");
+                    passwordResetCode = null;
+                    code.setText("");
+                    renderPasswordResetResendState(email, resendRow, resendCooldown, resend);
+                    showToast("Đã gửi mã OTP.");
+                }
+
+                @Override
+                public void onFailure(ApiClient.ApiFailure failure) {
+                    if (authScreen != AuthScreen.RESET_OTP || !email.equals(passwordResetEmail)) return;
+                    setLoading(resend, false, "Gửi lại mã");
+                    if ("PASSWORD_RESET_EMAIL_NOT_FOUND".equals(failure.code())) {
+                        passwordResetCode = null;
+                        showAuth(AuthScreen.RESET, ScreenDirection.BACK);
+                    }
+                    showPasswordResetRequestFailure(failure);
+                }
+            });
+        });
+    }
+
+    private void renderPasswordResetResendState(
+            String email, LinearLayout resendRow, TextView cooldownText, Button resend) {
+        cancelPasswordResetResendCountdown();
+        if (email == null || !email.equals(passwordResetResendEmail)) {
+            resendRow.setVisibility(View.VISIBLE);
+            cooldownText.setVisibility(View.GONE);
+            resend.setEnabled(true);
+            resend.setText("Gửi lại mã");
+            return;
+        }
+
+        long remainingMillis = passwordResetResendDeadlineEpochMillis - System.currentTimeMillis();
+        if (remainingMillis <= 0L) {
+            passwordResetResendEmail = null;
+            passwordResetResendDeadlineEpochMillis = 0L;
+            resendRow.setVisibility(View.VISIBLE);
+            cooldownText.setVisibility(View.GONE);
+            resend.setEnabled(true);
+            resend.setText("Gửi lại mã");
+            return;
+        }
+
+        resendRow.setVisibility(View.GONE);
+        cooldownText.setVisibility(View.VISIBLE);
+        setPasswordResetCountdownText(cooldownText, remainingMillis);
+
+        Runnable countdown = new Runnable() {
+            @Override
+            public void run() {
+                if (passwordResetResendCountdown != this) return;
+                if (authScreen != AuthScreen.RESET_OTP || !email.equals(passwordResetEmail)) {
+                    passwordResetResendCountdown = null;
+                    return;
+                }
+
+                long remaining = passwordResetResendDeadlineEpochMillis - System.currentTimeMillis();
+                if (remaining <= 0L) {
+                    passwordResetResendEmail = null;
+                    passwordResetResendDeadlineEpochMillis = 0L;
+                    passwordResetResendCountdown = null;
+                    cooldownText.setVisibility(View.GONE);
+                    resendRow.setVisibility(View.VISIBLE);
+                    resend.setEnabled(true);
+                    resend.setText("Gửi lại mã");
+                    return;
+                }
+
+                setPasswordResetCountdownText(cooldownText, remaining);
+                mainHandler.postDelayed(this, passwordResetResendCountdownDelay(remaining));
+            }
+        };
+        passwordResetResendCountdown = countdown;
+        mainHandler.postDelayed(countdown, passwordResetResendCountdownDelay(remainingMillis));
+    }
+
+    private void setPasswordResetCountdownText(TextView cooldownText, long remainingMillis) {
+        String prefix = "Thử lại sau ";
+        String seconds = Integer.toString(secondsRemaining(remainingMillis));
+        SpannableString text = new SpannableString(prefix + seconds + " giây");
+        text.setSpan(new ForegroundColorSpan(getColor(R.color.primary)), prefix.length(),
+                prefix.length() + seconds.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        cooldownText.setText(text);
+    }
+
+    private int secondsRemaining(long remainingMillis) {
+        if (remainingMillis <= 500L) return 0;
+        return (int) ((remainingMillis + 999L) / 1_000L);
+    }
+
+    private long passwordResetResendCountdownDelay(long remainingMillis) {
+        long intervalMillis = remainingMillis <= 1_000L ? 500L : 1_000L;
+        return Math.min(intervalMillis, remainingMillis);
+    }
+
+    private void cancelPasswordResetResendCountdown() {
+        if (passwordResetResendCountdown != null) {
+            mainHandler.removeCallbacks(passwordResetResendCountdown);
+            passwordResetResendCountdown = null;
+        }
+    }
+
+    private void showPasswordResetPasswordForm(LinearLayout content) {
+        boolean changingPassword = authScreen == AuthScreen.CHANGE_PASSWORD_NEW;
+        AuthPasswordField newPasswordField = createAuthPasswordField("Nhập mật khẩu mới");
+        EditText newPassword = newPasswordField.input;
+        newPassword.setFilters(new InputFilter[]{new InputFilter.LengthFilter(128)});
+        AuthPasswordField confirmationField = createAuthPasswordField("Nhập lại mật khẩu mới");
+        EditText confirmation = confirmationField.input;
+        confirmation.setFilters(new InputFilter[]{new InputFilter.LengthFilter(128)});
+
+        TextView newPasswordLabel = Ui.fieldLabel(this, "Mật khẩu mới");
+        newPasswordLabel.setLabelFor(newPassword.getId());
+        TextView confirmationLabel = Ui.fieldLabel(this, "Nhập lại mật khẩu mới");
+        confirmationLabel.setLabelFor(confirmation.getId());
+        Button confirm = Ui.authPrimaryButton(this, "Xác nhận");
+        confirm.setMinHeight(Ui.dp(this, 56));
+
+        newPassword.setImeOptions(EditorInfo.IME_ACTION_NEXT);
+        newPassword.setNextFocusForwardId(confirmation.getId());
+        confirmation.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        newPassword.setAutofillHints("newPassword");
+        confirmation.setAutofillHints("newPassword");
+
+        content.addView(newPasswordLabel, Ui.marginTop(this, Ui.matchWidthWrap(), 48));
+        content.addView(newPasswordField.container, Ui.marginTop(this, Ui.matchWidthWrap(), 8));
+        content.addView(confirmationLabel, Ui.marginTop(this, Ui.matchWidthWrap(), 8));
+        content.addView(confirmationField.container, Ui.marginTop(this, Ui.matchWidthWrap(), 8));
+        content.addView(confirm, Ui.marginTop(this, Ui.matchWidthWrap(), 16));
+
+        confirmation.setOnEditorActionListener((view, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                confirm.performClick();
+                return true;
+            }
+            return false;
+        });
+        confirm.setOnClickListener(view -> {
+            String passwordValue = newPassword.getText().toString();
+            String confirmationValue = confirmation.getText().toString();
+            if (passwordValue.isEmpty() || confirmationValue.isEmpty()) {
+                showToast("Nhập mật khẩu mới vào cả hai ô.");
+                return;
+            }
+            if (passwordValue.length() < 12 || passwordValue.length() > 128) {
+                showToast("Mật khẩu cần từ 12 đến 128 ký tự.");
+                return;
+            }
+            if (!passwordValue.equals(confirmationValue)) {
+                showToast("Hai mật khẩu chưa giống nhau.");
+                return;
+            }
+            if (changingPassword) {
+                submitVerifiedPasswordChange(confirm, passwordValue);
+                return;
+            }
+            if (passwordResetEmail == null || passwordResetCode == null) {
+                showToast("Mã OTP đã hết hạn. Hãy xác thực lại.");
+                showAuth(AuthScreen.RESET_OTP, ScreenDirection.BACK);
+                return;
+            }
+
+            String resetEmail = passwordResetEmail;
+            String resetCode = passwordResetCode;
+            setLoading(confirm, true, "Đang đặt lại mật khẩu…");
+            api.confirmPasswordReset(resetEmail, resetCode, passwordValue,
+                    new ApiClient.Callback<>() {
+                        @Override
+                        public void onSuccess(Void ignored) {
+                            setLoading(confirm, false, "Xác nhận");
+                            if (authScreen == AuthScreen.RESET_PASSWORD
+                                    && resetEmail.equals(passwordResetEmail)
+                                    && resetCode.equals(passwordResetCode)) {
+                                showAuth(AuthScreen.LOGIN, ScreenDirection.BACK);
+                            }
+                            showToast("Đặt lại mật khẩu thành công, hãy tiếp tục đăng nhập");
+                        }
+
+                        @Override
+                        public void onFailure(ApiClient.ApiFailure failure) {
+                            if (authScreen != AuthScreen.RESET_PASSWORD
+                                    || !resetEmail.equals(passwordResetEmail)
+                                    || !resetCode.equals(passwordResetCode)) return;
+                            setLoading(confirm, false, "Xác nhận");
+                            if ("RESET_CODE_INVALID".equals(failure.code())) {
+                                passwordResetCode = null;
+                                showAuth(AuthScreen.RESET_OTP, ScreenDirection.BACK);
+                                showToast("Mã OTP đã hết hạn hoặc được thay thế. Hãy kiểm tra mã mới nhất.");
+                            } else {
+                                showFailureToast(failure);
+                            }
+                        }
+                    });
+        });
+    }
+
+    private void clearPasswordResetState() {
+        passwordResetEmail = null;
+        passwordResetCode = null;
     }
 
     private void finishSignIn(Session newSession, Button submitButton) {
@@ -1218,20 +2273,591 @@ public final class MainActivity extends Activity {
                 throw new IllegalStateException("Backend trả về một thiết bị không khớp với Android Keystore hiện tại.");
             }
             failureStage = "session_store";
+            identities.activate(identity.deviceId());
             api.saveSession(newSession);
             session = newSession;
-            failureStage = "activate_home";
-            showToast("Đăng nhập thành công.");
-            showHome(Tab.CHATS);
-            failureStage = "realtime_connect";
-            connectRealtime();
-            syncCurrentAccount();
+            loginDeviceApprovalNoticeText = null;
+            registerAccountEcdhKey(newSession, submitButton);
         } catch (Exception exception) {
             Log.e(AUTH_DIAGNOSTIC_TAG, "LOGIN_FINALIZATION_FAILED stage=" + failureStage
                     + " exceptionType=" + exception.getClass().getName());
             setLoading(submitButton, false, "Đăng nhập");
             showToast("Không thể lưu phiên đăng nhập. Hãy thử lại.");
         }
+    }
+
+    private void registerAccountEcdhKey(Session signedIn, Button submitButton) {
+        ensureAccountEcdhKeyRegistered(signedIn, failure -> {
+            if (session == null || !session.userId().equals(signedIn.userId())) return;
+            if (failure != null) {
+                Log.w(AUTH_DIAGNOSTIC_TAG, "ACCOUNT_ECDH_KEY_REGISTRATION_FAILED"
+                        + " failureType=" + failure.getClass().getName());
+                api.logout(new ApiClient.Callback<>() {
+                    @Override public void onSuccess(Void ignored) { finishAccountKeyRegistrationFailure(submitButton); }
+                    @Override public void onFailure(ApiClient.ApiFailure ignored) {
+                        finishAccountKeyRegistrationFailure(submitButton);
+                    }
+                });
+                return;
+            }
+            showToast("Đăng nhập thành công.");
+            showHome(Tab.CHATS);
+            ensureNotificationPermissionAndRegisterToken();
+            openPendingNotificationConversation();
+            connectRealtime();
+            syncCurrentAccount();
+        });
+    }
+
+    private void ensureAccountEcdhKeyRegistered(Session signedIn, AccountKeyRegistrationCallback callback) {
+        cryptoIo.execute(() -> {
+            byte[] publicKey = null;
+            byte[] payload = null;
+            byte[] signature = null;
+            try {
+                AccountIdentityManager.AccountIdentity accountIdentity =
+                        accountIdentities.loadOrCreate(signedIn.userId());
+                publicKey = accountIdentity.publicKey();
+                payload = DeviceSwitchKeyTransfer.accountKeyPayload(signedIn.userId(), 1, publicKey);
+                signature = identities.sign(identity.deviceId(), payload);
+                String encodedPublicKey = com.chatapp.android.crypto.Base64Url.encode(publicKey);
+                String encodedSignature = com.chatapp.android.crypto.Base64Url.encode(signature);
+                mainHandler.post(() -> api.registerAccountEcdhKey(1, encodedPublicKey, encodedSignature,
+                        new ApiClient.Callback<>() {
+                            @Override public void onSuccess(Void ignored) { callback.onComplete(null); }
+                            @Override public void onFailure(ApiClient.ApiFailure failure) { callback.onComplete(failure); }
+                        }));
+            } catch (Exception exception) {
+                mainHandler.post(() -> callback.onComplete(exception));
+            } finally {
+                if (publicKey != null) java.util.Arrays.fill(publicKey, (byte) 0);
+                if (payload != null) java.util.Arrays.fill(payload, (byte) 0);
+                if (signature != null) java.util.Arrays.fill(signature, (byte) 0);
+            }
+        });
+    }
+
+    private void finishAccountKeyRegistrationFailure(Button submitButton) {
+        api.clearSession();
+        session = null;
+        setLoading(submitButton, false, "Đăng nhập");
+        showAuth(AuthScreen.LOGIN, ScreenDirection.BACK);
+        showToast("Không thể mở khóa tài khoản. Hãy chuyển khóa từ thiết bị hiện tại.");
+    }
+
+    private void beginDeviceSwitch(String token) {
+        if (token == null || token.isBlank()) {
+            showToast("Không thể tiếp tục yêu cầu chuyển đổi. Hãy đăng nhập lại.");
+            showAuth(AuthScreen.LOGIN, ScreenDirection.BACK);
+            return;
+        }
+        loginTotpChallengeToken = null;
+        deviceSwitchToken = token;
+        deviceSwitchAccountId = null;
+        deviceSwitchManifest = null;
+        deviceSwitchStatus = null;
+        deviceSwitchAccountKeyConfirmed = false;
+        scannedDeviceSwitchQr = null;
+        deviceSwitchQrFetchInFlight = false;
+        deviceSwitchStatusInFlight = false;
+        deviceSwitchWorkStarted = false;
+        deviceSwitchRetryRequired = false;
+        deviceSwitchHistoryRetries = 0;
+        api.setDeviceSwitchToken(token);
+        showAuth(AuthScreen.DEVICE_SWITCH_WAITING);
+        showToast("Thiết bị mới đang chờ xác nhận chuyển đổi.");
+        if (activityResumed) {
+            mainHandler.removeCallbacks(deviceSwitchPoll);
+            mainHandler.post(deviceSwitchPoll);
+        }
+    }
+
+    private void checkDeviceSwitchStatus() {
+        if (deviceSwitchToken == null || deviceSwitchStatusInFlight || !networkAvailable) {
+            mainHandler.postDelayed(deviceSwitchPoll, 3500);
+            return;
+        }
+        deviceSwitchStatusInFlight = true;
+        api.deviceSwitchStatus(new ApiClient.Callback<>() {
+            @Override public void onSuccess(Models.DeviceSwitchStatus status) {
+                deviceSwitchStatusInFlight = false;
+                if (deviceSwitchToken == null || status == null) return;
+                deviceSwitchAccountId = status.userId.toString();
+                deviceSwitchStatus = status;
+                deviceSwitchAccountKeyConfirmed = status.accountKeyConfirmed;
+                switch (status.status) {
+                    case "WAITING_SOURCE_APPROVAL" -> {
+                        setDeviceSwitchScanEnabled(deviceSwitchRetryRequired
+                                || (!status.accountKeyConfirmed && scannedDeviceSwitchQr == null));
+                        mainHandler.postDelayed(deviceSwitchPoll, 3000);
+                    }
+                    case "TRANSFERRING_KEYS" -> {
+                        setDeviceSwitchScanEnabled(deviceSwitchRetryRequired
+                                || (!status.accountKeyConfirmed && scannedDeviceSwitchQr == null));
+                        mainHandler.postDelayed(deviceSwitchPoll, 3000);
+                    }
+                    case "KEYS_READY" -> {
+                        setDeviceSwitchScanEnabled(deviceSwitchRetryRequired
+                                || (!status.accountKeyConfirmed && scannedDeviceSwitchQr == null));
+                        if (!status.accountKeyConfirmed || deviceSwitchRetryRequired) {
+                            mainHandler.postDelayed(deviceSwitchPoll, 3000);
+                        } else {
+                            mainHandler.removeCallbacks(deviceSwitchPoll);
+                            if (!deviceSwitchWorkStarted) startDeviceSwitchTransfer();
+                        }
+                    }
+                    case "REJECTED" -> {
+                        clearDeviceSwitchAttempt(true);
+                        showAuth(AuthScreen.LOGIN, ScreenDirection.BACK);
+                        showToast("Thiết bị hiện tại đã hủy yêu cầu chuyển đổi.");
+                    }
+                    default -> {
+                        clearDeviceSwitchAttempt(true);
+                        showAuth(AuthScreen.LOGIN, ScreenDirection.BACK);
+                        showToast("Yêu cầu chuyển đổi không còn hoạt động. Hãy đăng nhập lại.");
+                    }
+                }
+            }
+
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                deviceSwitchStatusInFlight = false;
+                setDeviceSwitchScanEnabled(deviceSwitchRetryRequired || (deviceSwitchStatus != null
+                        && !deviceSwitchAccountKeyConfirmed && scannedDeviceSwitchQr == null));
+                if (deviceSwitchToken != null && failure.requiresSignIn()) {
+                    clearDeviceSwitchAttempt(true);
+                    showAuth(AuthScreen.LOGIN, ScreenDirection.BACK);
+                    showToast("Yêu cầu chuyển đổi đã hết hạn. Hãy đăng nhập lại.");
+                    return;
+                }
+                mainHandler.postDelayed(deviceSwitchPoll, 5000);
+            }
+        });
+    }
+
+    private void startDeviceSwitchTransfer() {
+        if (deviceSwitchToken == null || deviceSwitchAccountId == null || deviceSwitchWorkStarted
+                || !deviceSwitchAccountKeyConfirmed) return;
+        deviceSwitchWorkStarted = true;
+        deviceSwitchRetryRequired = false;
+        deviceSwitchHistoryRetries = 0;
+        showAuth(AuthScreen.DEVICE_SWITCH_PROGRESS);
+        api.deviceSwitchManifest(new ApiClient.Callback<>() {
+            @Override public void onSuccess(Models.DeviceSwitchManifest manifest) {
+                if (deviceSwitchToken == null) return;
+                deviceSwitchManifest = manifest;
+                api.conversationKeyVersions(new ApiClient.Callback<>() {
+                    @Override public void onSuccess(List<Models.ConversationKeyVersion> versions) {
+                        if (versions == null || versions.size() != manifest.totalConversationKeys) {
+                            failDeviceSwitch("Chưa nhận đủ khóa cuộc trò chuyện. Hãy thử lại.");
+                            return;
+                        }
+                        restoreDeviceSwitchKeyVersion(versions, 0);
+                    }
+
+                    @Override public void onFailure(ApiClient.ApiFailure failure) {
+                        failDeviceSwitch(failure, "Không thể tải danh sách khóa.");
+                    }
+                });
+            }
+
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                failDeviceSwitch(failure, "Không thể kiểm tra dữ liệu cần chuyển.");
+            }
+        });
+    }
+
+    private void restoreDeviceSwitchKeyVersion(List<Models.ConversationKeyVersion> versions, int index) {
+        if (deviceSwitchToken == null || deviceSwitchManifest == null) return;
+        if (index >= versions.size()) {
+            downloadDeviceSwitchPreviews();
+            return;
+        }
+        Models.ConversationKeyVersion version = versions.get(index);
+        conversationKeys.ensureVersion(version.conversationId, version.membershipVersion, identity,
+                new ConversationKeyManager.Callback() {
+                    @Override public void onSuccess(byte[] rootKey) {
+                        if (rootKey != null) java.util.Arrays.fill(rootKey, (byte) 0);
+                        restoreDeviceSwitchKeyVersion(versions, index + 1);
+                    }
+
+                    @Override public void onFailure(ApiClient.ApiFailure failure) {
+                        failDeviceSwitch(failure, "Không thể lưu khóa vào thiết bị mới.");
+                    }
+                });
+    }
+
+    private void downloadDeviceSwitchPreviews() {
+        if (deviceSwitchToken == null || deviceSwitchManifest == null || deviceSwitchAccountId == null) return;
+        chatRepository.restoreDeviceSwitchPreviews(deviceSwitchAccountId, deviceSwitchManifest,
+                null, new ChatRepository.Callback<>() {
+                    @Override public void onSuccess(List<Models.DownloadedConversationHistory> histories) {
+                        api.completeDeviceSwitch(histories, new ApiClient.Callback<>() {
+                            @Override public void onSuccess(Session newSession) {
+                                finishDeviceSwitch(newSession);
+                            }
+
+                            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                                if (("DEVICE_SWITCH_HISTORY_CHANGED".equals(failure.code())
+                                        || "DEVICE_SWITCH_HISTORY_INCOMPLETE".equals(failure.code()))
+                                        && deviceSwitchHistoryRetries++ < 3) {
+                                    refreshDeviceSwitchManifestAndHistory();
+                                } else {
+                                    failDeviceSwitch(failure, "Chưa thể hoàn tất chuyển đổi thiết bị.");
+                                }
+                            }
+                        });
+                    }
+
+                    @Override public void onFailure(Exception failure) {
+                        if (failure instanceof ApiClient.ApiFailure apiFailure) {
+                            failDeviceSwitch(apiFailure, "Không thể tải tin nhắn gần nhất.");
+                        } else {
+                            failDeviceSwitch("Không thể lưu tin nhắn gần nhất vào thiết bị mới.");
+                        }
+                    }
+                });
+    }
+
+    private void refreshDeviceSwitchManifestAndHistory() {
+        api.deviceSwitchManifest(new ApiClient.Callback<>() {
+            @Override public void onSuccess(Models.DeviceSwitchManifest manifest) {
+                deviceSwitchManifest = manifest;
+                downloadDeviceSwitchPreviews();
+            }
+
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                failDeviceSwitch(failure, "Không thể cập nhật danh sách lịch sử.");
+            }
+        });
+    }
+
+    private void finishDeviceSwitch(Session newSession) {
+        try {
+            if (newSession == null || !newSession.deviceId().equals(identity.deviceId())
+                    || (deviceSwitchAccountId != null && !newSession.userId().toString().equals(deviceSwitchAccountId))) {
+                throw new IllegalStateException("The switched session does not match the target device.");
+            }
+            identities.activate(identity.deviceId());
+            api.clearDeviceSwitchToken();
+            deviceSwitchToken = null;
+            deviceSwitchStatusInFlight = false;
+            deviceSwitchManifest = null;
+            deviceSwitchStatus = null;
+            deviceSwitchAccountKeyConfirmed = false;
+            scannedDeviceSwitchQr = null;
+            deviceSwitchQrFetchInFlight = false;
+            mainHandler.removeCallbacks(deviceSwitchQrEnvelopePoll);
+            deviceSwitchWorkStarted = false;
+            mainHandler.removeCallbacks(deviceSwitchPoll);
+            api.saveSession(newSession);
+            session = newSession;
+            enterDeviceSwitchHome();
+            showToast("Chuyển đổi thiết bị thành công.");
+        } catch (Exception exception) {
+            failDeviceSwitch("Không thể hoàn tất phiên đăng nhập trên thiết bị mới.");
+        }
+    }
+
+    private void enterDeviceSwitchHome() {
+        if (session == null) return;
+        showHome(Tab.CHATS);
+        ensureNotificationPermissionAndRegisterToken();
+        openPendingNotificationConversation();
+        connectRealtime();
+        syncCurrentAccount();
+    }
+
+    private void cancelDeviceSwitch() {
+        if (deviceSwitchToken == null) {
+            showAuth(AuthScreen.LOGIN, ScreenDirection.BACK);
+            return;
+        }
+        api.cancelDeviceSwitch(new ApiClient.Callback<>() {
+            @Override public void onSuccess(Void ignored) {
+                clearDeviceSwitchAttempt(true);
+                showAuth(AuthScreen.LOGIN, ScreenDirection.BACK);
+                showToast("Đã hủy yêu cầu chuyển đổi.");
+            }
+
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                showFailureToast(failure, "Không thể hủy yêu cầu lúc này.");
+                handleAuthFailure(failure);
+            }
+        });
+    }
+
+    private void clearDeviceSwitchAttempt(boolean clearLocalTransferData) {
+        String accountId = deviceSwitchAccountId;
+        mainHandler.removeCallbacks(deviceSwitchPoll);
+        mainHandler.removeCallbacks(deviceSwitchQrEnvelopePoll);
+        scannedDeviceSwitchQr = null;
+        deviceSwitchQrFetchInFlight = false;
+        deviceSwitchToken = null;
+        deviceSwitchStatusInFlight = false;
+        deviceSwitchWorkStarted = false;
+        deviceSwitchManifest = null;
+        deviceSwitchStatus = null;
+        deviceSwitchAccountKeyConfirmed = false;
+        deviceSwitchScanButton = null;
+        deviceSwitchAccountId = null;
+        deviceSwitchRetryRequired = false;
+        api.clearDeviceSwitchToken();
+        if (clearLocalTransferData) {
+            conversationKeyStore.clearAll();
+            if (accountId != null) {
+                try {
+                    accountIdentities.clear(UUID.fromString(accountId));
+                } catch (Exception ignored) {
+                    // The transfer is already being discarded; the next attempt can report local cleanup failure.
+                }
+                chatRepository.clearAccount(accountId, new ChatRepository.Callback<>() {
+                    @Override public void onSuccess(Void ignored) { }
+                    @Override public void onFailure(Exception failure) {
+                        showToast("Không thể xóa dữ liệu tải dở khỏi thiết bị.");
+                    }
+                });
+            }
+        }
+    }
+
+    private void failDeviceSwitch(ApiClient.ApiFailure failure, String fallback) {
+        deviceSwitchWorkStarted = false;
+        if (deviceSwitchToken != null && !failure.requiresSignIn()) showDeviceSwitchRetry();
+        showFailureToast(failure, fallback);
+        handleAuthFailure(failure);
+    }
+
+    private void failDeviceSwitch(String message) {
+        deviceSwitchWorkStarted = false;
+        if (deviceSwitchToken != null) showDeviceSwitchRetry();
+        showToast(message);
+    }
+
+    private void showDeviceSwitchRetry() {
+        deviceSwitchRetryRequired = true;
+        showAuth(AuthScreen.DEVICE_SWITCH_WAITING, ScreenDirection.BACK);
+        mainHandler.removeCallbacks(deviceSwitchPoll);
+        if (activityResumed) mainHandler.postDelayed(deviceSwitchPoll, 3000);
+    }
+
+    private void showDeviceSwitchWaiting(LinearLayout content) {
+        ImageView qrScanner = new ImageView(this);
+        qrScanner.setImageResource(R.drawable.qr_scanner_transparent);
+        qrScanner.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        qrScanner.setContentDescription("Biểu tượng quét mã QR");
+        LinearLayout.LayoutParams qrScannerParams = new LinearLayout.LayoutParams(
+                Ui.dp(this, 256), Ui.dp(this, 256));
+        qrScannerParams.topMargin = Ui.dp(this, 16);
+        content.addView(qrScanner, qrScannerParams);
+
+        TextView description = Ui.body(this, deviceSwitchRetryRequired
+                ? "Nhấn Thử lại để tiếp tục chuyển đổi thiết bị."
+                : "Truy cập tính năng chuyển đổi thiết bị đang giữ phiên đăng nhập để quét mã QR");
+        description.setGravity(Gravity.CENTER);
+        content.addView(description, Ui.marginTop(this, Ui.matchWidthWrap(), 20));
+        View spacer = new View(this);
+        content.addView(spacer, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        deviceSwitchScanButton = Ui.primaryButton(this, deviceSwitchRetryRequired ? "Thử lại" : "Quét mã QR");
+        deviceSwitchScanButton.setMinHeight(Ui.dp(this, 44));
+        deviceSwitchScanButton.setEnabled(deviceSwitchRetryRequired);
+        deviceSwitchScanButton.setAlpha(deviceSwitchRetryRequired ? 1f : 0.5f);
+        content.addView(deviceSwitchScanButton, Ui.matchWidthWrap());
+        deviceSwitchScanButton.setOnClickListener(view -> {
+            if (deviceSwitchRetryRequired) startDeviceSwitchTransfer();
+            else scanDeviceSwitchQr();
+        });
+    }
+
+    private void setDeviceSwitchScanEnabled(boolean enabled) {
+        if (deviceSwitchScanButton == null) return;
+        deviceSwitchScanButton.setEnabled(enabled);
+        deviceSwitchScanButton.setAlpha(enabled ? 1f : 0.5f);
+    }
+
+    private void scanDeviceSwitchQr() {
+        if (deviceSwitchToken == null) {
+            showToast("Yêu cầu chuyển đổi không còn hoạt động. Hãy đăng nhập lại.");
+            return;
+        }
+        api.deviceSwitchStatus(new ApiClient.Callback<>() {
+            @Override public void onSuccess(Models.DeviceSwitchStatus status) {
+                if (deviceSwitchToken == null || status == null) return;
+                deviceSwitchStatus = status;
+                deviceSwitchAccountId = status.userId.toString();
+                if ("REJECTED".equals(status.status)) {
+                    checkDeviceSwitchStatus();
+                    return;
+                }
+                setDeviceSwitchScanEnabled(true);
+                new IntentIntegrator(MainActivity.this)
+                        .setDesiredBarcodeFormats(IntentIntegrator.QR_CODE)
+                        .setPrompt("Quét mã QR trên thiết bị hiện tại")
+                        .setBeepEnabled(false)
+                        .setOrientationLocked(true)
+                        .initiateScan();
+            }
+
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                showFailureToast(failure, "Không thể kiểm tra yêu cầu chuyển đổi.");
+                handleAuthFailure(failure);
+            }
+        });
+    }
+
+    private void handleDeviceSwitchQr(String qrValue) {
+        Models.DeviceSwitchStatus expected = deviceSwitchStatus;
+        if (qrValue == null || expected == null || identity == null || deviceSwitchToken == null) {
+            showToast("Chưa sẵn sàng nhận mã chuyển đổi.");
+            return;
+        }
+        try {
+            if (new JSONObject(qrValue).optInt("version") == 2) {
+                claimScannedDeviceSwitchQr(qrValue, expected);
+                return;
+            }
+        } catch (Exception ignored) {
+            // All invalid or obsolete QR formats use the same message below.
+        }
+        showToast("Mã QR không hợp lệ hoặc đã hết hạn.");
+    }
+
+    private void claimScannedDeviceSwitchQr(String qrValue, Models.DeviceSwitchStatus expected) {
+        String switchToken = deviceSwitchToken;
+        if (switchToken == null || deviceSwitchQrFetchInFlight) return;
+        deviceSwitchQrFetchInFlight = true;
+        showAuth(AuthScreen.DEVICE_SWITCH_PROGRESS);
+        cryptoIo.execute(() -> {
+            try {
+                String pairingToken = DeviceSwitchKeyTransfer.validateQrOffer(qrValue, expected);
+                mainHandler.post(() -> {
+                    if (!switchToken.equals(deviceSwitchToken)) {
+                        deviceSwitchQrFetchInFlight = false;
+                        return;
+                    }
+                    api.claimDeviceSwitchQr(pairingToken, new ApiClient.Callback<>() {
+                        @Override public void onSuccess(Void ignored) {
+                            deviceSwitchQrFetchInFlight = false;
+                            if (!switchToken.equals(deviceSwitchToken)) return;
+                            scannedDeviceSwitchQr = qrValue;
+                            mainHandler.removeCallbacks(deviceSwitchQrEnvelopePoll);
+                            mainHandler.post(deviceSwitchQrEnvelopePoll);
+                        }
+
+                        @Override public void onFailure(ApiClient.ApiFailure failure) {
+                            deviceSwitchQrFetchInFlight = false;
+                            if (!switchToken.equals(deviceSwitchToken)) return;
+                            showDeviceSwitchScanner();
+                            showFailureToast(failure, "Không thể ghép thiết bị. Hãy quét lại.");
+                            handleAuthFailure(failure);
+                        }
+                    });
+                });
+            } catch (Exception exception) {
+                mainHandler.post(() -> {
+                    deviceSwitchQrFetchInFlight = false;
+                    if (switchToken.equals(deviceSwitchToken)) {
+                        showDeviceSwitchScanner();
+                        showToast("Mã QR không hợp lệ hoặc đã hết hạn.");
+                    }
+                });
+            }
+        });
+    }
+
+    private void pollDeviceSwitchQrEnvelope() {
+        String qrValue = scannedDeviceSwitchQr;
+        String switchToken = deviceSwitchToken;
+        Models.DeviceSwitchStatus expected = deviceSwitchStatus;
+        DeviceIdentityManager.DeviceIdentity target = identity;
+        if (qrValue == null || switchToken == null || expected == null || target == null
+                || deviceSwitchAccountKeyConfirmed || deviceSwitchQrFetchInFlight) return;
+        if (!networkAvailable) {
+            mainHandler.postDelayed(deviceSwitchQrEnvelopePoll, 5000);
+            return;
+        }
+        deviceSwitchQrFetchInFlight = true;
+        api.receiveDeviceSwitchQrEnvelope(new ApiClient.Callback<>() {
+            @Override public void onSuccess(String envelope) {
+                if (!switchToken.equals(deviceSwitchToken) || !qrValue.equals(scannedDeviceSwitchQr)) {
+                    deviceSwitchQrFetchInFlight = false;
+                    return;
+                }
+                if (envelope == null || envelope.isBlank()) {
+                    deviceSwitchQrFetchInFlight = false;
+                    mainHandler.postDelayed(deviceSwitchQrEnvelopePoll, 2500);
+                    return;
+                }
+                cryptoIo.execute(() -> {
+                    try {
+                        String proof = DeviceSwitchKeyTransfer.importQrOffer(
+                                qrValue, envelope, expected, target, identities, accountIdentities);
+                        mainHandler.post(() -> {
+                            if (!switchToken.equals(deviceSwitchToken)) {
+                                deviceSwitchQrFetchInFlight = false;
+                                return;
+                            }
+                            api.confirmDeviceSwitchAccountKey(proof, new ApiClient.Callback<>() {
+                                @Override public void onSuccess(Void ignored) {
+                                    deviceSwitchQrFetchInFlight = false;
+                                    if (!switchToken.equals(deviceSwitchToken)) return;
+                                    scannedDeviceSwitchQr = null;
+                                    deviceSwitchAccountKeyConfirmed = true;
+                                    showToast("Đã nhận khóa tài khoản an toàn.");
+                                    checkDeviceSwitchStatus();
+                                }
+
+                                @Override public void onFailure(ApiClient.ApiFailure failure) {
+                                    deviceSwitchQrFetchInFlight = false;
+                                    if (!switchToken.equals(deviceSwitchToken)) return;
+                                    showFailureToast(failure, "Không thể xác nhận khóa tài khoản.");
+                                    handleAuthFailure(failure);
+                                    if (deviceSwitchToken != null) mainHandler.postDelayed(deviceSwitchQrEnvelopePoll, 5000);
+                                }
+                            });
+                        });
+                    } catch (Exception exception) {
+                        mainHandler.post(() -> {
+                            deviceSwitchQrFetchInFlight = false;
+                            scannedDeviceSwitchQr = null;
+                            if (switchToken.equals(deviceSwitchToken)) {
+                                showDeviceSwitchScanner();
+                                showToast("Không thể mở khóa từ mã QR. Hãy thử lại.");
+                            }
+                        });
+                    }
+                });
+            }
+
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                deviceSwitchQrFetchInFlight = false;
+                if (!switchToken.equals(deviceSwitchToken)) return;
+                if ("DEVICE_SWITCH_QR_EXPIRED".equals(failure.code())) {
+                    scannedDeviceSwitchQr = null;
+                    showDeviceSwitchScanner();
+                    showToast("Mã QR đã hết hạn. Hãy quét mã mới.");
+                } else {
+                    handleAuthFailure(failure);
+                    if (deviceSwitchToken != null) mainHandler.postDelayed(deviceSwitchQrEnvelopePoll, 5000);
+                }
+            }
+        });
+    }
+
+    private void showDeviceSwitchScanner() {
+        deviceSwitchRetryRequired = false;
+        showAuth(AuthScreen.DEVICE_SWITCH_WAITING, ScreenDirection.BACK);
+        setDeviceSwitchScanEnabled(true);
+    }
+
+    private void showDeviceSwitchComplete(LinearLayout content) {
+        TextView description = Ui.body(this, "Khóa và lịch sử trò chuyện đã sẵn sàng trên thiết bị này.");
+        description.setGravity(Gravity.CENTER);
+        content.addView(description, Ui.marginTop(this, Ui.matchWidthWrap(), 20));
+        Button home = Ui.authPrimaryButton(this, "Quay về màn hình chính");
+        content.addView(home, Ui.marginTop(this, Ui.matchWidthWrap(), 28));
+        home.setOnClickListener(view -> enterDeviceSwitchHome());
     }
 
     private void showHome(Tab tab) {
@@ -1242,11 +2868,16 @@ public final class MainActivity extends Activity {
     }
 
     private void showHome(Tab tab, ScreenDirection direction) {
+        boolean leavingDeviceSwitchQr = profileDestination == ProfileDestination.DEVICE_SYNC_QR;
+        if (isDeviceSwitchSourceDestination(profileDestination) && !sourceQrWaitingInBackground) clearSourceDeviceSwitchQr();
+        if (profileDestination != null && isTotpDestination(profileDestination)) cancelPendingTotpSetup();
+        if (!passwordChangeSubmitInFlight) clearPasswordChangeChallenge(true);
         removeProfileDestinationObserver();
         removeHomeDataObservers();
         removeConversationMessagesObserver();
         if (hasActiveHomeShell()) {
             switchHomeTab(tab, direction);
+            if (leavingDeviceSwitchQr) discardDeviceSwitchQrBitmap();
             return;
         }
         ScreenSwap swap = beginScreenSwap("home:" + tab.name(), direction);
@@ -1256,18 +2887,19 @@ public final class MainActivity extends Activity {
             pendingUserSearch = null;
         }
         globalUserSearchQuery = "";
+        globalSearchConversationRows.clear();
         globalSearchField = null;
         authScreen = null;
         profileDestination = null;
         profileDestinationHistory.clear();
         selectedConversation = null;
+        pendingDirectConversationId = null;
+        pendingDirectFriend = null;
+        pendingDirectCreationInProgress = false;
         conversationHistoryContextMode = false;
         if (conversationSearchField != null) conversationSearchField.setText("");
         conversationSearchGeneration++;
         conversationSearchActive = false;
-        conversationSearchHistoryLoading = false;
-        conversationSearchHistoryLoaded = false;
-        conversationSearchHistoryPartial = false;
         conversationSearchQuery = "";
         conversationMessages.clear();
         pendingConversationMessages.clear();
@@ -1278,11 +2910,14 @@ public final class MainActivity extends Activity {
         conversationTitle = null;
         conversationSearchButton = null;
         chatStatus = null;
-        messageColumn = null;
-        conversationSearchScroll = null;
+        conversationSearchResults = null;
+        conversationSearchAdapter = null;
         conversationTimelineView = null;
         conversationTimelineAdapter = null;
         conversationComposer = null;
+        conversationAttachButton = null;
+        conversationImageButton = null;
+        conversationSendButton = null;
         currentHomeTab = tab;
         root.requestFocus();
         LinearLayout shell = Ui.column(this, 0);
@@ -1300,7 +2935,7 @@ public final class MainActivity extends Activity {
         android.graphics.drawable.TransitionDrawable searchBackground =
                 new android.graphics.drawable.TransitionDrawable(new android.graphics.drawable.Drawable[] {
                         new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT),
-                        getDrawable(R.drawable.bg_input).mutate()
+                        getDrawable(R.drawable.bg_global_search_focused).mutate()
                 });
         searchBackground.setCrossFadeEnabled(true);
         searchBackground.resetTransition();
@@ -1357,7 +2992,7 @@ public final class MainActivity extends Activity {
 
         View divider = new View(this);
         divider.setBackgroundColor(getColor(R.color.outline));
-        shell.addView(divider, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 4)));
+        shell.addView(divider, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 1)));
         LinearLayout tabs = Ui.row(this, 0);
         tabs.setBackgroundColor(getColor(R.color.surface));
         tabs.setElevation(Ui.dp(this, 4));
@@ -1378,6 +3013,7 @@ public final class MainActivity extends Activity {
         root.addView(shell, Ui.match());
         observeGlobalSearchCache();
         finishScreenSwap(swap);
+        if (leavingDeviceSwitchQr) discardDeviceSwitchQrBitmap();
         search.clearFocus();
         root.requestFocus();
         chatsNav.setOnClickListener(view -> showHome(Tab.CHATS, directionForHomeTab(Tab.CHATS)));
@@ -1399,7 +3035,7 @@ public final class MainActivity extends Activity {
                 globalUserSearchQuery = value.toString();
                 setGlobalSearchMode(search, panelLayer, globalSearchScroll, globalSearchResults);
                 scheduleUserSearch(globalUserSearchQuery, globalSearchResults,
-                        globalUserSearchQuery.trim().length() < 2 ? 0 : 300);
+                        GLOBAL_SEARCH_DEBOUNCE_MS);
             }
 
             @Override
@@ -1407,7 +3043,7 @@ public final class MainActivity extends Activity {
         });
         search.setOnEditorActionListener((view, actionId, event) -> {
             if (actionId == EditorInfo.IME_ACTION_SEARCH) {
-                scheduleUserSearch(globalUserSearchQuery, globalSearchResults, 0);
+                hideSoftKeyboard(search);
                 return true;
             }
             return false;
@@ -1447,8 +3083,8 @@ public final class MainActivity extends Activity {
             groupFilter = Ui.chatFilterButton(this, "Chat nhóm");
             directFilter.setId(View.generateViewId());
             groupFilter.setId(View.generateViewId());
-            filters.addView(directFilter, new RadioGroup.LayoutParams(0, Ui.dp(this, 52), 1));
-            filters.addView(groupFilter, new RadioGroup.LayoutParams(0, Ui.dp(this, 52), 1));
+            filters.addView(directFilter, new RadioGroup.LayoutParams(0, Ui.dp(this, 48), 1));
+            filters.addView(groupFilter, new RadioGroup.LayoutParams(0, Ui.dp(this, 48), 1));
             filterTrackView = new FrameLayout(this);
             filterTrackView.addView(filters, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -1456,23 +3092,23 @@ public final class MainActivity extends Activity {
             filterIndicatorView.setBackgroundColor(getColor(R.color.chat_accent));
             filterIndicatorView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             filterTrackView.addView(filterIndicatorView, new FrameLayout.LayoutParams(
-                    Ui.dp(this, 4), Ui.dp(this, 4), Gravity.BOTTOM | Gravity.LEFT));
+                    1, Ui.dp(this, 2), Gravity.BOTTOM | Gravity.LEFT));
             LinearLayout filterRow = Ui.row(this, 0);
             filterRow.setBackgroundColor(getColor(R.color.surface));
             filterRow.setPadding(0, 0, 0, 0);
-            filterRow.addView(filterTrackView, new LinearLayout.LayoutParams(0, Ui.dp(this, 52), 1));
+            filterRow.addView(filterTrackView, new LinearLayout.LayoutParams(0, Ui.dp(this, 48), 1));
             normal.addView(filterRow, Ui.matchWidthWrap());
             View filterDivider = new View(this);
             filterDivider.setBackgroundColor(getColor(R.color.chat_divider));
             normal.addView(filterDivider, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 4)));
+                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 1)));
             styleChatFilters(directFilter, groupFilter, chatFilter);
             filters.check(chatFilter == ChatFilter.DIRECT ? directFilter.getId() : groupFilter.getId());
         }
 
         ScrollView pageScroll = new ScrollView(this);
         hideScrollbars(pageScroll);
-        pageScroll.setFillViewport(tab == Tab.PROFILE);
+        pageScroll.setFillViewport(tab == Tab.PROFILE || tab == Tab.CHATS);
         pageScroll.setClipToPadding(false);
         pageScroll.addView(content, Ui.matchWidthWrap());
         normal.addView(pageScroll, new LinearLayout.LayoutParams(
@@ -1587,6 +3223,7 @@ public final class MainActivity extends Activity {
     }
 
     private void resetGlobalSearchForTabSwitch() {
+        globalSearchConversationRows.clear();
         EditText search = globalSearchField;
         if (search != null && search.hasFocus()) {
             InputMethodManager input = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
@@ -1604,8 +3241,6 @@ public final class MainActivity extends Activity {
         }
         if (homeSearchResults != null) {
             homeSearchResults.removeAllViews();
-            homeSearchResults.addView(homeListState(
-                    "Tìm người dùng theo tên, email hoặc số điện thoại."), Ui.matchWidthWrap());
         }
     }
 
@@ -1666,49 +3301,39 @@ public final class MainActivity extends Activity {
                 mainHandler.removeCallbacks(pendingUserSearch);
                 pendingUserSearch = null;
             }
-        } else if (search.getText().toString().trim().isEmpty() && results.getChildCount() == 0) {
-            results.addView(homeListState("Tìm người dùng theo tên, email hoặc số điện thoại."),
-                    Ui.matchWidthWrap());
+        } else if (search.getText().toString().trim().isEmpty()) {
+            results.removeAllViews();
         }
     }
 
     private void scheduleUserSearch(String query, LinearLayout results, long delayMillis) {
-        scheduleUserSearch(query, results, delayMillis, false);
-    }
-
-    private void scheduleUserSearch(String query, LinearLayout results, long delayMillis, boolean explicitRetry) {
         if (pendingUserSearch != null) mainHandler.removeCallbacks(pendingUserSearch);
         userSearchRequestGeneration++;
+        results.removeAllViews();
         String requestedQuery = query.trim();
-        pendingUserSearch = () -> renderGlobalUserSearch(requestedQuery, results, explicitRetry);
+        pendingUserSearch = () -> renderGlobalUserSearch(requestedQuery, results);
         mainHandler.postDelayed(pendingUserSearch, delayMillis);
     }
 
-    private void renderGlobalUserSearch(String query, LinearLayout results, boolean explicitRetry) {
+    private void renderGlobalUserSearch(String query, LinearLayout results) {
         int requestGeneration = ++userSearchRequestGeneration;
         results.removeAllViews();
         if (query.isEmpty()) {
+            globalSearchConversationRows.clear();
             cachedGlobalRemoteSearchQuery = "";
             cachedGlobalRemoteSearchProfiles = List.of();
             cachedGlobalRemoteSearchComplete = false;
-            results.addView(homeListState("Tìm đoạn chat và bạn bè đã lưu trên thiết bị."), Ui.matchWidthWrap());
             return;
         }
-        renderCachedGlobalSearchResults(query, results);
         if (query.length() < 2) {
             cachedGlobalRemoteSearchQuery = query;
             cachedGlobalRemoteSearchProfiles = List.of();
             cachedGlobalRemoteSearchComplete = false;
-            results.addView(homeListState(results.getChildCount() == 0
-                    ? "Nhập ít nhất 2 ký tự để tìm tài khoản mới."
-                    : "Nhập thêm ký tự để tìm tài khoản mới."), Ui.matchWidthWrap());
             return;
         }
         cachedGlobalRemoteSearchQuery = query;
         cachedGlobalRemoteSearchProfiles = List.of();
         cachedGlobalRemoteSearchComplete = false;
-        TextView loading = homeListState("Đang tìm tài khoản mới…");
-        results.addView(loading, Ui.matchWidthWrap());
         api.searchUsers(query, new ApiClient.Callback<>() {
             @Override
             public void onSuccess(List<Models.Profile> profiles) {
@@ -1716,109 +3341,50 @@ public final class MainActivity extends Activity {
                 cachedGlobalRemoteSearchQuery = query;
                 cachedGlobalRemoteSearchProfiles = profiles == null ? List.of() : List.copyOf(profiles);
                 cachedGlobalRemoteSearchComplete = true;
+                syncGlobalSearchSentFriendRequests(cachedGlobalRemoteSearchProfiles);
                 results.removeAllViews();
-                Set<String> currentCachedFriendIds = renderCachedGlobalSearchResults(query, results);
-                renderGlobalRemoteSearchResults(cachedGlobalRemoteSearchProfiles,
-                        currentCachedFriendIds, results);
+                renderGlobalRemoteSearchResults(cachedGlobalRemoteSearchProfiles, query, results);
             }
 
             @Override
             public void onFailure(ApiClient.ApiFailure failure) {
                 if (requestGeneration != userSearchRequestGeneration || profileDestination != null || authScreen != null) return;
-                results.removeView(loading);
-                results.addView(homeListState("Tìm tài khoản mới cần kết nối mạng."), Ui.matchWidthWrap());
-                Button retry = Ui.secondaryButton(MainActivity.this, "Thử lại tìm kiếm");
-                results.addView(retry, Ui.matchWidthWrap());
-                retry.setOnClickListener(view -> scheduleUserSearch(query, results, 0, true));
-                if (explicitRetry) showFailureToast(failure);
+                results.removeAllViews();
+                showFailureToast(failure);
                 handleAuthFailure(failure);
             }
         });
     }
 
-    private Set<String> renderCachedGlobalSearchResults(String query, LinearLayout results) {
-        String normalized = query.trim().toLowerCase(Locale.ROOT);
-        LinearLayout localResults = Ui.column(this, 0);
-        Set<String> friendIds = new HashSet<>();
-        ArrayList<Models.Conversation> conversations = new ArrayList<>();
-        List<Models.Conversation> searchConversations = cachedGlobalSearchConversations != null
-                ? cachedGlobalSearchConversations : cachedHomeConversations;
-        if (searchConversations != null) {
-            for (Models.Conversation conversation : searchConversations) {
-                if (conversationRowTitle(conversation).toLowerCase(Locale.ROOT).contains(normalized)) {
-                    conversations.add(conversation);
-                    for (UUID memberId : conversation.memberUserIds) {
-                        if (session == null || !session.userId().equals(memberId)) {
-                            friendIds.add(memberId.toString());
-                        }
-                    }
-                }
+    private void syncGlobalSearchSentFriendRequests(List<Models.Profile> profiles) {
+        String accountId = currentAccountId();
+        if (accountId == null) return;
+        for (Models.Profile candidate : profiles) {
+            String requestKey = accountId + "_" + candidate.id;
+            if (candidate.friendRequestSent) {
+                globalSearchSentFriendRequests.add(requestKey);
+            } else {
+                globalSearchSentFriendRequests.remove(requestKey);
             }
         }
-        ArrayList<Models.Friend> friends = new ArrayList<>();
-        List<Models.Friend> searchFriends = cachedGlobalSearchFriends != null
-                ? cachedGlobalSearchFriends : cachedHomeFriends;
-        if (searchFriends != null) {
-            for (Models.Friend friend : searchFriends) {
-                if (matchesCachedFriend(friend, normalized)) {
-                    friends.add(friend);
-                    friendIds.add(friend.userId.toString());
-                }
-            }
-        }
-        ArrayList<Models.Friend> incoming = new ArrayList<>();
-        List<Models.Friend> searchIncoming = cachedGlobalSearchIncomingFriends != null
-                ? cachedGlobalSearchIncomingFriends : cachedHomeIncomingFriends;
-        if (searchIncoming != null) {
-            for (Models.Friend friend : searchIncoming) {
-                if (matchesCachedFriend(friend, normalized)) {
-                    incoming.add(friend);
-                    friendIds.add(friend.userId.toString());
-                }
-            }
-        }
-        if (!conversations.isEmpty()) {
-            localResults.addView(Ui.sectionTitle(this, "Đoạn chat đã lưu"), Ui.matchWidthWrap());
-            for (Models.Conversation conversation : conversations) {
-                localResults.addView(conversationRow(conversation).row, Ui.matchWidthWrap());
-            }
-        }
-        if (!friends.isEmpty()) {
-            if (localResults.getChildCount() > 0) addProfileDivider(localResults);
-            localResults.addView(Ui.sectionTitle(this, "Bạn bè đã lưu"), Ui.matchWidthWrap());
-            for (Models.Friend friend : friends) localResults.addView(friendRow(friend, false), Ui.matchWidthWrap());
-        }
-        if (!incoming.isEmpty()) {
-            if (localResults.getChildCount() > 0) addProfileDivider(localResults);
-            localResults.addView(Ui.sectionTitle(this, "Lời mời đã lưu"), Ui.matchWidthWrap());
-            for (Models.Friend friend : incoming) localResults.addView(friendRow(friend, true), Ui.matchWidthWrap());
-        }
-        if (localResults.getChildCount() > 0) {
-            localResults.setTag(GLOBAL_SEARCH_CACHE_TAG);
-            results.addView(localResults, 0, Ui.matchWidthWrap());
-        }
-        return friendIds;
     }
 
     private void renderGlobalRemoteSearchResults(List<Models.Profile> profiles,
-            Set<String> cachedFriendIds, LinearLayout results) {
+            String query, LinearLayout results) {
         removeTaggedGlobalSearchResult(results, GLOBAL_SEARCH_REMOTE_TAG);
         LinearLayout remoteResults = Ui.column(this, 0);
         remoteResults.setTag(GLOBAL_SEARCH_REMOTE_TAG);
         ArrayList<Models.Profile> remoteProfiles = new ArrayList<>();
         for (Models.Profile candidate : profiles) {
             if (session != null && candidate.id.equals(session.userId())) continue;
-            if (cachedFriendIds.contains(candidate.id.toString())) continue;
             remoteProfiles.add(candidate);
         }
-        if (!remoteProfiles.isEmpty()) {
-            if (results.getChildCount() > 0) addProfileDivider(remoteResults);
-            remoteResults.addView(Ui.sectionTitle(this, "Tài khoản mới"), Ui.matchWidthWrap());
-            for (Models.Profile candidate : remoteProfiles) {
-                remoteResults.addView(profileSearchRow(candidate), Ui.matchWidthWrap());
-            }
-        } else {
-            remoteResults.addView(homeListState("Không tìm thấy tài khoản mới."), Ui.matchWidthWrap());
+        if (remoteProfiles.isEmpty()) {
+            return;
+        }
+        if (results.getChildCount() > 0) addProfileDivider(remoteResults);
+        for (Models.Profile candidate : remoteProfiles) {
+            remoteResults.addView(profileSearchRow(candidate, query), Ui.matchWidthWrap());
         }
         results.addView(remoteResults, Ui.matchWidthWrap());
     }
@@ -1835,12 +3401,9 @@ public final class MainActivity extends Activity {
                 || globalUserSearchQuery.trim().isEmpty()
                 || profileDestination != null || authScreen != null) return;
         String query = globalUserSearchQuery.trim();
-        removeTaggedGlobalSearchResult(homeSearchResults, GLOBAL_SEARCH_CACHE_TAG);
-        Set<String> cachedFriendIds = renderCachedGlobalSearchResults(query, homeSearchResults);
         removeTaggedGlobalSearchResult(homeSearchResults, GLOBAL_SEARCH_REMOTE_TAG);
         if (cachedGlobalRemoteSearchComplete && query.equals(cachedGlobalRemoteSearchQuery)) {
-            renderGlobalRemoteSearchResults(cachedGlobalRemoteSearchProfiles,
-                    cachedFriendIds, homeSearchResults);
+            renderGlobalRemoteSearchResults(cachedGlobalRemoteSearchProfiles, query, homeSearchResults);
         }
     }
 
@@ -1873,6 +3436,7 @@ public final class MainActivity extends Activity {
     }
 
     private void removeGlobalSearchCacheObservers() {
+        globalSearchConversationRows.clear();
         if (globalSearchConversationsSource != null && globalSearchConversationsObserver != null) {
             globalSearchConversationsSource.removeObserver(globalSearchConversationsObserver);
         }
@@ -1970,8 +3534,12 @@ public final class MainActivity extends Activity {
                 positionChatFilterIndicator(directFilter, groupFilter);
             }
         });
-        TextView result = homeListState("Đang tải cuộc trò chuyện…");
-        content.addView(result, Ui.matchWidthWrap());
+        TextView result = homeListState("");
+        result.setVisibility(View.GONE);
+        FrameLayout resultContainer = new FrameLayout(this);
+        resultContainer.addView(result, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
+        content.addView(resultContainer, Ui.matchWidthWrap());
         LinearLayout conversationList = Ui.column(this, 0);
         conversationList.setBackgroundColor(getColor(R.color.surface));
         content.addView(conversationList, Ui.matchWidthWrap());
@@ -2181,18 +3749,53 @@ public final class MainActivity extends Activity {
     private void renderHomeConversations(LinearLayout list, TextView result,
             List<Models.Conversation> conversations, String query) {
         if (conversations.isEmpty() && !homeSyncAttemptFinished) {
-            result.setText("Đang tải cuộc trò chuyện đã lưu…");
-            result.setVisibility(View.VISIBLE);
+            result.setVisibility(View.GONE);
             list.removeAllViews();
             return;
         }
         if (conversations.isEmpty() && homeSyncLastFailed) {
             list.removeAllViews();
-            result.setText("Chưa có đoạn chat nào được lưu trên thiết bị.");
-            result.setVisibility(View.VISIBLE);
+            showChatListResult(result, "Chưa có đoạn chat nào được lưu trên thiết bị.", true);
             return;
         }
         renderConversationList(list, result, conversations, query);
+    }
+
+    private void showChatListResult(TextView result, String message, boolean empty) {
+        result.setBackgroundColor(empty ? Color.TRANSPARENT : getColor(R.color.surface));
+        result.setTextSize(empty ? 16 : 12);
+        result.setGravity(empty ? Gravity.CENTER : Gravity.CENTER_VERTICAL);
+        result.setLineSpacing(Ui.dp(this, empty ? 12 : 2), 1f);
+        if (empty) {
+            android.graphics.drawable.Drawable icon = getDrawable(R.drawable.ic_empty_conversations);
+            int iconSize = Ui.dp(this, 128);
+            icon.setBounds(0, 0, iconSize, iconSize);
+            result.setCompoundDrawables(null, icon, null, null);
+            result.setCompoundDrawablePadding(Ui.dp(this, 16));
+        } else {
+            result.setCompoundDrawables(null, null, null, null);
+            result.setCompoundDrawablePadding(0);
+        }
+        result.setText(message);
+        result.setContentDescription(null);
+        setChatListResultExpanded(result, empty);
+        result.setVisibility(View.VISIBLE);
+    }
+
+    private void setChatListResultExpanded(TextView result, boolean expanded) {
+        if (!(result.getParent() instanceof FrameLayout)) return;
+        FrameLayout container = (FrameLayout) result.getParent();
+        if (container.getLayoutParams() instanceof LinearLayout.LayoutParams) {
+            LinearLayout.LayoutParams params = (LinearLayout.LayoutParams) container.getLayoutParams();
+            params.height = expanded ? 0 : ViewGroup.LayoutParams.WRAP_CONTENT;
+            params.weight = expanded ? 1f : 0f;
+            container.setLayoutParams(params);
+        }
+        if (result.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) result.getLayoutParams();
+            params.gravity = expanded ? Gravity.CENTER : Gravity.TOP;
+            result.setLayoutParams(params);
+        }
     }
 
     private void renderConversationList(LinearLayout list, TextView result,
@@ -2210,6 +3813,7 @@ public final class MainActivity extends Activity {
         for (Models.Conversation conversation : conversations) {
             presentIds.add(conversation.id.toString());
             boolean isGroup = "GROUP".equals(conversation.type);
+            if (!isGroup && conversation.latestSequence <= 0) continue;
             if ((chatFilter == ChatFilter.GROUP) != isGroup) {
                 continue;
             }
@@ -2224,22 +3828,16 @@ public final class MainActivity extends Activity {
         }
 
         if (visible.isEmpty()) {
-            String message;
-            if (conversations.isEmpty()) {
-                message = "Chưa có đoạn chat. Hãy kết bạn hoặc tạo cuộc trò chuyện mới.";
-            } else if (!normalizedQuery.isEmpty()) {
-                message = "Không tìm thấy đoạn chat phù hợp.";
-            } else if (chatFilter == ChatFilter.GROUP) {
-                message = "Chưa có chat nhóm.";
+            if (normalizedQuery.isEmpty()) {
+                showChatListResult(result, "Hiện chưa có đoạn chat nào", true);
             } else {
-                message = "Chưa có chat riêng.";
+                showChatListResult(result, "Không tìm thấy đoạn chat phù hợp.", false);
             }
-            result.setText(message);
-            result.setVisibility(View.VISIBLE);
             return;
         }
 
         result.setVisibility(View.GONE);
+        setChatListResultExpanded(result, false);
         for (int index = 0; index < visible.size(); index++) {
             if (index > 0) addProfileDivider(list);
             list.addView(conversationRow(visible.get(index)).row, Ui.matchWidthWrap());
@@ -2277,7 +3875,7 @@ public final class MainActivity extends Activity {
         row.setPadding(Ui.dp(this, 20), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12));
         row.setMinimumHeight(Ui.dp(this, 84));
 
-        TextView marker = homeListAvatar("");
+        HomeListAvatar marker = homeListAvatar("");
         LinearLayout.LayoutParams avatarParams = new LinearLayout.LayoutParams(
                 Ui.dp(this, 52), Ui.dp(this, 52));
         avatarParams.rightMargin = Ui.dp(this, 16);
@@ -2298,7 +3896,14 @@ public final class MainActivity extends Activity {
 
     private void bindConversationRow(HomeConversationRowBinding binding, Models.Conversation conversation) {
         String conversationName = conversationRowTitle(conversation);
-        binding.marker.setText(homeListInitials(conversationName));
+        UUID peerUserId = directConversationPeer(conversation);
+        if ("GROUP".equals(conversation.type)) {
+            binding.marker.showResource(GroupAvatarCatalog.drawableFor(conversation.groupAvatarId));
+        } else if (peerUserId == null) {
+            binding.marker.clearPeerBinding(conversationName);
+        } else {
+            bindPeerAvatar(binding.marker, peerUserId, conversationName);
+        }
         binding.title.setText(conversationName);
         binding.row.setOnClickListener(view -> showConversation(conversation));
 
@@ -2317,7 +3922,7 @@ public final class MainActivity extends Activity {
                 binding.resolvedPreviewMessageKey = null;
                 binding.previewRequestPending = false;
                 binding.previewGeneration++;
-                setConversationPreview(binding, conversationName, "Đang tải tin nhắn gần nhất…");
+                setConversationPreview(binding, conversationName, "");
             }
             return;
         }
@@ -2331,7 +3936,7 @@ public final class MainActivity extends Activity {
             binding.previewSequence = latest.sequenceNumber;
             binding.previewRequestPending = false;
             binding.previewGeneration++;
-            setConversationPreview(binding, conversationName, "Đang tải tin nhắn gần nhất…");
+            setConversationPreview(binding, conversationName, "");
         }
 
         binding.previewRequestPending = true;
@@ -2355,6 +3960,14 @@ public final class MainActivity extends Activity {
             }
         }
         return conversation.displayName();
+    }
+
+    private UUID directConversationPeer(Models.Conversation conversation) {
+        if (conversation == null || !"DIRECT".equals(conversation.type) || session == null) return null;
+        for (UUID memberId : conversation.memberUserIds) {
+            if (memberId != null && !session.userId().equals(memberId)) return memberId;
+        }
+        return null;
     }
 
     private void bindLatestMessagePreview(Models.Conversation conversation,
@@ -2390,19 +4003,27 @@ public final class MainActivity extends Activity {
             String plaintext;
             if (latest.protocolVersion >= 2) {
                 if (conversationKey == null) throw new IllegalStateException("Conversation key is unavailable.");
-                plaintext = MessageCrypto.decryptConversationPayload(
-                        conversationKey, conversation.id, latest.senderDeviceId, latest.clientMessageId,
-                        latest.membershipVersion, latest.packetKind, latest.nonce, latest.ciphertext);
+                plaintext = latest.protocolVersion >= MessageCrypto.DIRECT_PROTOCOL_VERSION
+                        ? MessageCrypto.decryptDirectConversationPayload(
+                                conversationKey, conversation.id, latest.senderDeviceId, latest.clientMessageId,
+                                latest.membershipVersion, latest.packetKind, latest.nonce, latest.ciphertext)
+                        : MessageCrypto.decryptConversationPayload(
+                                conversationKey, conversation.id, latest.senderDeviceId, latest.clientMessageId,
+                                latest.membershipVersion, latest.packetKind, latest.nonce, latest.ciphertext);
             } else {
                 plaintext = MessageCrypto.decryptText(
                         identities, identity, conversation.id, latest.senderDeviceId, latest.clientMessageId,
                         latest.membershipVersion, latest.packetKind, latest.nonce, latest.ciphertext,
                         latest.ownEnvelope);
             }
-            summary = latestMessagePreviewText(latest, plaintext)
+            AttachmentMeta previewAttachment = "ATTACHMENT".equals(latest.packetKind)
+                    ? attachmentMeta(plaintext, latest.attachmentIds) : null;
+            boolean imagePreview = previewAttachment != null && isImageAttachment(previewAttachment);
+            summary = (imagePreview ? "Đã gửi một ảnh"
+                    : latestMessagePreviewText(latest, plaintext, previewAttachment))
                     .replace('\n', ' ').replace('\r', ' ').trim();
             if (summary.isEmpty()) summary = "Tin nhắn trống";
-            if ("GROUP".equals(conversation.type)) {
+            if (!imagePreview && "GROUP".equals(conversation.type)) {
                 String senderName = null;
                 if (session != null && session.userId().equals(latest.senderUserId)) {
                     senderName = "Bạn";
@@ -2411,7 +4032,7 @@ public final class MainActivity extends Activity {
                 }
                 if (senderName == null || senderName.isBlank()) senderName = "Thành viên";
                 summary = senderName + ": " + summary;
-            } else if (session != null && session.userId().equals(latest.senderUserId)) {
+            } else if (!imagePreview && session != null && session.userId().equals(latest.senderUserId)) {
                 summary = "Bạn: " + summary;
             }
         } catch (Exception exception) {
@@ -2422,7 +4043,8 @@ public final class MainActivity extends Activity {
         String finalSummary = summary;
         runOnUiThread(() -> {
             HomeConversationRowBinding current = homeConversationRows.get(conversation.id.toString());
-            if (current != binding || binding.previewGeneration != previewGeneration
+            HomeConversationRowBinding currentSearch = globalSearchConversationRows.get(conversation.id.toString());
+            if ((current != binding && currentSearch != binding) || binding.previewGeneration != previewGeneration
                     || !messageKey.equals(binding.previewMessageKey)) return;
             binding.previewRequestPending = false;
             binding.resolvedPreviewMessageKey = messageKey;
@@ -2435,7 +4057,8 @@ public final class MainActivity extends Activity {
             HomeConversationRowBinding binding, String messageKey, long previewGeneration) {
         runOnUiThread(() -> {
             HomeConversationRowBinding current = homeConversationRows.get(conversation.id.toString());
-            if (current != binding || binding.previewGeneration != previewGeneration
+            HomeConversationRowBinding currentSearch = globalSearchConversationRows.get(conversation.id.toString());
+            if ((current != binding && currentSearch != binding) || binding.previewGeneration != previewGeneration
                     || !messageKey.equals(binding.previewMessageKey)) return;
             binding.previewRequestPending = false;
             binding.resolvedPreviewMessageKey = messageKey;
@@ -2449,32 +4072,56 @@ public final class MainActivity extends Activity {
         row.setContentDescription("Mở cuộc trò chuyện " + conversationName + ". " + preview);
     }
 
-    private String latestMessagePreviewText(Models.WireMessage message, String plaintext) {
+    private String latestMessagePreviewText(
+            Models.WireMessage message, String plaintext, AttachmentMeta meta) {
         if (!"ATTACHMENT".equals(message.packetKind)) return plaintext;
-        AttachmentMeta meta = attachmentMeta(plaintext, message.attachmentIds);
         return meta == null ? "Đã gửi tệp" : "Đã gửi " + meta.name;
     }
 
     private void showFriendsPanel(LinearLayout content) {
         removeHomeDataObservers();
-        content.addView(profileSectionHeading("Lời mời kết bạn"), Ui.matchWidthWrap());
+        content.addView(listSectionHeading("Lời mời kết bạn"), Ui.matchWidthWrap());
         LinearLayout incoming = Ui.column(this, 0);
         incoming.setBackgroundColor(getColor(R.color.surface));
         content.addView(incoming, Ui.matchWidthWrap());
-        content.addView(profileSectionHeading("Danh sách bạn bè"), Ui.matchWidthWrap());
+        content.addView(listSectionHeading("Danh sách bạn bè"), Ui.matchWidthWrap());
         LinearLayout contacts = Ui.column(this, 0);
         contacts.setBackgroundColor(getColor(R.color.surface));
         content.addView(contacts, Ui.matchWidthWrap());
         loadFriendLists(incoming, contacts);
     }
 
-    private View profileSearchRow(Models.Profile profile) {
+    private String searchFriendshipStatus(Models.Profile profile) {
+        if (List.of("ACCEPTED", "PENDING_INCOMING", "PENDING_OUTGOING", "NONE")
+                .contains(profile.friendshipStatus)) return profile.friendshipStatus;
+        List<Models.Friend> friends = cachedGlobalSearchFriends != null
+                ? cachedGlobalSearchFriends : cachedHomeFriends;
+        if (friends != null) {
+            for (Models.Friend friend : friends) {
+                if (profile.id.equals(friend.userId) && "ACCEPTED".equals(friend.status)) return "ACCEPTED";
+            }
+        }
+        List<Models.Friend> incoming = cachedGlobalSearchIncomingFriends != null
+                ? cachedGlobalSearchIncomingFriends : cachedHomeIncomingFriends;
+        if (incoming != null) {
+            for (Models.Friend friend : incoming) {
+                if (profile.id.equals(friend.userId)) return "PENDING_INCOMING";
+            }
+        }
+        return profile.friendRequestSent ? "PENDING_OUTGOING" : "NONE";
+    }
+
+    private View profileSearchRow(Models.Profile profile, String searchQuery) {
         LinearLayout row = Ui.row(this, 0);
         row.setBackgroundColor(getColor(R.color.surface));
+        applyHomeRowInteraction(row);
         row.setPadding(Ui.dp(this, 20), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12));
         row.setMinimumHeight(Ui.dp(this, 84));
+        row.setContentDescription("Xem thông tin " + profile.displayName + ", @" + profile.handle);
+        row.setOnClickListener(view -> showSearchProfileDialog(profile, searchQuery));
 
-        TextView avatar = homeListAvatar(profile.displayName);
+        HomeListAvatar avatar = homeListAvatar(profile.displayName);
+        if (profile.hasAvatar) bindPeerAvatar(avatar, profile.id, profile.displayName, searchQuery);
         LinearLayout.LayoutParams avatarParams = new LinearLayout.LayoutParams(
                 Ui.dp(this, 52), Ui.dp(this, 52));
         avatarParams.rightMargin = Ui.dp(this, 16);
@@ -2489,38 +4136,311 @@ public final class MainActivity extends Activity {
         handle.setEllipsize(android.text.TextUtils.TruncateAt.END);
         detail.addView(name, Ui.matchWidthWrap());
         detail.addView(handle, Ui.matchWidthWrap());
-        Button add = Ui.compactButton(this, "Kết bạn");
         row.addView(detail, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        LinearLayout.LayoutParams addParams = Ui.wrap();
+
+        String relationship = searchFriendshipStatus(profile);
+        if ("ACCEPTED".equals(relationship) || "PENDING_INCOMING".equals(relationship)) {
+            return row;
+        }
+        String requestKey = currentAccountId() + "_" + profile.id;
+        boolean requestAlreadySent = "PENDING_OUTGOING".equals(relationship)
+                || globalSearchSentFriendRequests.contains(requestKey);
+        boolean requestInProgress = globalSearchPendingFriendRequests.contains(requestKey);
+        Button add = friendRequestActionButton(
+                requestAlreadySent ? "Đã gửi" : "Kết bạn",
+                requestAlreadySent ? R.drawable.bg_friend_request_sent : R.drawable.bg_friend_request_accept);
+        add.setTextColor(getColor(requestAlreadySent ? R.color.primary_dark : R.color.on_primary));
+        add.setEnabled(!requestAlreadySent && !requestInProgress);
+        add.setContentDescription(requestAlreadySent
+                ? "Đã gửi lời mời kết bạn tới " + profile.displayName
+                : "Kết bạn với " + profile.displayName);
+        LinearLayout.LayoutParams addParams = new LinearLayout.LayoutParams(
+                Ui.dp(this, 64), Ui.dp(this, 32));
         addParams.leftMargin = Ui.dp(this, 12);
         row.addView(add, addParams);
         add.setOnClickListener(view -> {
+            if (!requireNetworkForAction()) return;
+            if (!globalSearchPendingFriendRequests.add(requestKey)) return;
             add.setEnabled(false);
             api.friendAction(profile.id, "request", new ApiClient.Callback<>() {
                 @Override
                 public void onSuccess(Void ignored) {
-                    showToast("Đã gửi lời mời kết bạn.");
+                    globalSearchPendingFriendRequests.remove(requestKey);
+                    globalSearchSentFriendRequests.add(requestKey);
+                    add.setText("Đã gửi");
+                    add.setTextColor(getColor(R.color.primary_dark));
+                    add.setBackgroundResource(R.drawable.bg_friend_request_sent);
+                    add.setContentDescription("Đã gửi lời mời kết bạn tới " + profile.displayName);
+                    showToast("Đã gửi lời mời kết bạn");
                     refreshFriendshipCache();
-                    ViewGroup parent = (ViewGroup) row.getParent();
-                    if (parent != null) {
-                        parent.removeView(row);
+                    if (homeSearchResults != null && searchQuery.equals(globalUserSearchQuery.trim())) {
+                        scheduleUserSearch(searchQuery, homeSearchResults, 0);
                     }
                 }
 
                 @Override
                 public void onFailure(ApiClient.ApiFailure failure) {
+                    globalSearchPendingFriendRequests.remove(requestKey);
                     add.setEnabled(true);
                     showFailureToast(failure);
                     handleAuthFailure(failure);
+                    refreshVisibleGlobalSearchCacheResults();
                 }
             });
         });
         return row;
     }
 
+    private void showSearchProfileDialog(Models.Profile candidate, String searchQuery) {
+        showPersonProfileDialog(candidate.id, candidate.displayName, searchQuery);
+    }
+
+    private static final class SearchProfileFields {
+        final TextView name;
+        final TextView birthDate;
+        final TextView gender;
+        final TextView hint;
+
+        SearchProfileFields(TextView name, TextView birthDate, TextView gender, TextView hint) {
+            this.name = name;
+            this.birthDate = birthDate;
+            this.gender = gender;
+            this.hint = hint;
+        }
+    }
+
+    private void showPersonProfileDialog(UUID userId, String displayName, String searchQuery) {
+        showPersonProfileDialog(userId, displayName, searchQuery, null);
+    }
+
+    private void showPersonProfileDialog(UUID userId, String displayName, String searchQuery, UUID groupId) {
+        String accountId = currentAccountId();
+        if (accountId == null || userId == null || (searchQuery != null && searchQuery.length() < 2)) return;
+        ScrollView scroll = new ScrollView(this);
+        hideScrollbars(scroll);
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(getColor(R.color.surface));
+        background.setCornerRadius(Ui.dp(this, 4));
+        scroll.setBackground(background);
+        scroll.setClipToOutline(true);
+
+        LinearLayout card = Ui.column(this, 0);
+        card.setPadding(Ui.dp(this, 16), Ui.dp(this, 32), Ui.dp(this, 16), Ui.dp(this, 16));
+        scroll.addView(card, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        HomeListAvatar avatar = homeListAvatar(displayName);
+        avatar.fallback.setTextSize(36);
+        avatar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        avatar.setContentDescription("Ảnh đại diện của " + displayName);
+        LinearLayout.LayoutParams avatarParams = new LinearLayout.LayoutParams(Ui.dp(this, 128), Ui.dp(this, 128));
+        avatarParams.gravity = Gravity.CENTER_HORIZONTAL;
+        avatarParams.bottomMargin = Ui.dp(this, 32);
+        card.addView(avatar, avatarParams);
+
+        LinearLayout details = Ui.column(this, 0);
+        TextView hint = Ui.muted(this, "Kết bạn để nhắn tin.");
+        hint.setVisibility(View.INVISIBLE);
+        SearchProfileFields fields = createSearchProfileFields(details, hint);
+        card.addView(details, Ui.matchWidthWrap());
+        FrameLayout spacing = new FrameLayout(this);
+        spacing.addView(hint, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL));
+        card.addView(spacing, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 32)));
+        Button message = Ui.primaryButton(this, "Nhắn tin");
+        message.setBackgroundResource(R.drawable.bg_search_profile_message);
+        message.setBackgroundTintList(null);
+        message.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        message.setEnabled(false);
+        LinearLayout.LayoutParams messageParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 48));
+        card.addView(message, messageParams);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setView(scroll)
+                .create();
+        dialog.setCancelable(true);
+        dialog.setCanceledOnTouchOutside(true);
+        boolean[] loading = {false};
+        boolean[] loaded = {false};
+        boolean[] refreshPending = {false};
+        dialog.show();
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            window.setLayout(Math.min(getResources().getDisplayMetrics().widthPixels - Ui.dp(this, 32),
+                    Ui.dp(this, 360)), ViewGroup.LayoutParams.WRAP_CONTENT);
+            window.getDecorView().setAccessibilityPaneTitle("Thông tin cá nhân");
+        }
+        searchProfileDialogAvatar = avatar;
+        if (session != null && userId.equals(session.userId()) && ownAvatarBitmap != null && !ownAvatarBitmap.isRecycled()) {
+            avatar.showBitmap(ownAvatarBitmap);
+        } else {
+            bindPeerAvatar(avatar, userId, displayName, searchQuery);
+        }
+        Runnable refresh = () -> {
+            if (loading[0]) {
+                refreshPending[0] = true;
+                return;
+            }
+            requestSearchProfile(dialog, fields, message, userId, searchQuery, groupId,
+                    accountId, loading, loaded, refreshPending, false, false);
+        };
+        refreshOpenSearchProfile = refresh;
+        dialog.setOnDismissListener(ignored -> {
+            if (refreshOpenSearchProfile == refresh) refreshOpenSearchProfile = null;
+            if (searchProfileDialogAvatar == avatar) searchProfileDialogAvatar = null;
+        });
+        message.setOnClickListener(view -> {
+            if (!"ACCEPTED".equals(message.getTag()) && !requireNetworkForAction()) return;
+            requestSearchProfile(dialog, fields, message, userId, searchQuery, groupId,
+                    accountId, loading, loaded, refreshPending, true, true);
+        });
+        requestSearchProfile(dialog, fields, message, userId, searchQuery, groupId,
+                accountId, loading, loaded, refreshPending, false, true);
+    }
+
+    private void requestSearchProfile(AlertDialog dialog, SearchProfileFields fields, Button message,
+            UUID userId, String searchQuery, UUID groupId, String accountId, boolean[] loading, boolean[] loaded,
+            boolean[] refreshPending, boolean openChat, boolean showError) {
+        if (loading[0] || !dialog.isShowing() || !accountId.equals(currentAccountId())) return;
+        loading[0] = true;
+        boolean previouslyEnabled = message.isEnabled();
+        message.setEnabled(false);
+        ApiClient.Callback<Models.Profile> callback = new ApiClient.Callback<>() {
+            @Override
+            public void onSuccess(Models.Profile profile) {
+                loading[0] = false;
+                if (!dialog.isShowing() || !accountId.equals(currentAccountId())) return;
+                if (refreshPending[0]) {
+                    refreshPending[0] = false;
+                    requestSearchProfile(dialog, fields, message, userId, searchQuery, groupId,
+                            accountId, loading, loaded, refreshPending, openChat, showError);
+                    return;
+                }
+                loaded[0] = true;
+                renderSearchProfileDetails(fields, message, profile);
+                if (!openChat) return;
+                if ("PENDING_INCOMING".equals(profile.friendshipStatus)) {
+                    showToast("Xem lời mời trong tab Bạn bè.");
+                    return;
+                }
+                if ("NONE".equals(profile.friendshipStatus)) {
+                    if (!requireNetworkForAction()) {
+                        message.setEnabled(previouslyEnabled);
+                        return;
+                    }
+                    message.setEnabled(false);
+                    api.friendAction(userId, "request", new ApiClient.Callback<>() {
+                        @Override public void onSuccess(Void ignored) {
+                            if (!accountId.equals(currentAccountId())) return;
+                            if (dialog.isShowing()) {
+                                message.setText("Đã gửi");
+                                message.setEnabled(false);
+                            }
+                            refreshFriendshipCache();
+                            showToast("Đã gửi lời mời kết bạn.");
+                            if (searchQuery != null && homeSearchResults != null
+                                    && searchQuery.equals(globalUserSearchQuery.trim())) {
+                                scheduleUserSearch(searchQuery, homeSearchResults, 0);
+                            }
+                        }
+
+                        @Override public void onFailure(ApiClient.ApiFailure failure) {
+                            if (!accountId.equals(currentAccountId())) return;
+                            if (dialog.isShowing()) message.setEnabled(true);
+                            showFailureToast(failure);
+                            handleAuthFailure(failure);
+                        }
+                    });
+                    return;
+                }
+                if (!"ACCEPTED".equals(profile.friendshipStatus)) {
+                    return;
+                }
+                dialog.dismiss();
+                openChatWithFriend(new Models.Friend(
+                        profile.id, profile.handle, profile.displayName, "ACCEPTED", false));
+            }
+
+            @Override
+            public void onFailure(ApiClient.ApiFailure failure) {
+                loading[0] = false;
+                if (!dialog.isShowing() || !accountId.equals(currentAccountId())) return;
+                if (refreshPending[0]) {
+                    refreshPending[0] = false;
+                    requestSearchProfile(dialog, fields, message, userId, searchQuery, groupId,
+                            accountId, loading, loaded, refreshPending, openChat, showError);
+                    return;
+                }
+                if (!loaded[0] || failure.httpStatus() == 404) dialog.dismiss();
+                else message.setEnabled(previouslyEnabled);
+                if (!loaded[0] || showError || failure.httpStatus() == 404) showFailureToast(failure);
+                handleAuthFailure(failure);
+            }
+        };
+        if (groupId != null) api.groupMemberProfile(groupId, userId, callback);
+        else if (searchQuery == null) api.contactUserProfile(userId, callback);
+        else api.searchUserProfile(userId, searchQuery, callback);
+    }
+
+    private SearchProfileFields createSearchProfileFields(LinearLayout details, TextView hint) {
+        TextView name = searchProfileInfoValue("", true);
+        TextView birthDate = searchProfileInfoValue("", false);
+        TextView gender = searchProfileInfoValue("", false);
+        name.setText("");
+        birthDate.setText("");
+        gender.setText("");
+        details.addView(searchProfileInfoRow("Tên", name), Ui.matchWidthWrap());
+        details.addView(searchProfileInfoRow("Ngày sinh", birthDate), Ui.matchWidthWrap());
+        details.addView(searchProfileInfoRow("Giới tính", gender), Ui.matchWidthWrap());
+        return new SearchProfileFields(name, birthDate, gender, hint);
+    }
+
+    private void renderSearchProfileDetails(SearchProfileFields fields, Button message, Models.Profile profile) {
+        fields.name.setText(profile.displayName == null || profile.displayName.isBlank()
+                ? "Chưa cập nhật" : profile.displayName);
+        fields.birthDate.setText(profileBirthDateLabel(profile.birthDate));
+        fields.gender.setText(genderLabel(profile.gender));
+        boolean own = session != null && session.userId().equals(profile.id);
+        boolean accepted = "ACCEPTED".equals(profile.friendshipStatus);
+        boolean sent = "PENDING_OUTGOING".equals(profile.friendshipStatus);
+        message.setTag(profile.friendshipStatus);
+        message.setText(own || accepted ? "Nhắn tin" : sent ? "Đã gửi" : "Kết bạn");
+        message.setEnabled(!own && !sent);
+        fields.hint.setVisibility(View.INVISIBLE);
+    }
+
+    private View searchProfileInfoRow(String label, String value, boolean emphasizeValue) {
+        return searchProfileInfoRow(label, searchProfileInfoValue(value, emphasizeValue));
+    }
+
+    private TextView searchProfileInfoValue(String value, boolean emphasizeValue) {
+        TextView valueView = Ui.body(this, value == null || value.isBlank() ? "Chưa cập nhật" : value);
+        valueView.setTextSize(16);
+        valueView.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        valueView.setMaxLines(1);
+        valueView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        if (emphasizeValue) {
+            valueView.setTypeface(android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL));
+        }
+        return valueView;
+    }
+
+    private View searchProfileInfoRow(String label, TextView valueView) {
+        LinearLayout column = Ui.column(this, 0);
+        LinearLayout row = Ui.row(this, 12);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(Ui.dp(this, 48));
+        TextView labelView = Ui.muted(this, label);
+        labelView.setTextSize(16);
+        row.addView(labelView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        row.addView(valueView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.5f));
+        column.addView(row, Ui.matchWidthWrap());
+        addProfileDivider(column);
+        return column;
+    }
+
     private void loadFriendLists(LinearLayout incoming, LinearLayout contacts) {
-        incoming.addView(homeListState("Đang tải…"), Ui.matchWidthWrap());
-        contacts.addView(homeListState("Đang tải…"), Ui.matchWidthWrap());
         homeIncomingFriendList = incoming;
         homeFriendList = contacts;
         cachedHomeFriends = null;
@@ -2547,18 +4467,22 @@ public final class MainActivity extends Activity {
         target.removeAllViews();
         if (friends.isEmpty()) {
             if (!homeSyncAttemptFinished) {
-                target.addView(homeListState("Đang tải dữ liệu đã lưu…"), Ui.matchWidthWrap());
                 return;
             }
+            String emptyMessage;
             if (homeSyncLastFailed) {
-                target.addView(homeListState(incoming
+                emptyMessage = incoming
                         ? "Chưa có lời mời nào được lưu trên thiết bị."
-                        : "Chưa có bạn bè nào được lưu trên thiết bị."), Ui.matchWidthWrap());
-                return;
+                        : "Chưa có bạn bè nào được lưu trên thiết bị.";
+            } else {
+                emptyMessage = incoming ? "Hiện chưa có lời mời kết bạn" : "Hiện chưa có bạn bè";
             }
-            target.addView(homeListState(incoming
-                    ? "Không có lời mời mới."
-                    : "Chưa có bạn bè được chấp nhận."), Ui.matchWidthWrap());
+            TextView emptyState = homeListState(emptyMessage);
+            emptyState.setMinHeight(Ui.dp(this, 64));
+            emptyState.setTextSize(16);
+            emptyState.setBackgroundColor(getColor(R.color.canvas));
+            emptyState.setGravity(Gravity.CENTER);
+            target.addView(emptyState, Ui.matchWidthWrap());
             return;
         }
         for (int index = 0; index < friends.size(); index++) {
@@ -2595,7 +4519,7 @@ public final class MainActivity extends Activity {
     private void syncCurrentAccount() {
         String accountId = currentAccountId();
         if (accountId == null || chatRepository == null) return;
-        chatRepository.scheduleOutboxRecovery(accountId);
+        chatRepository.disableOutboxRecovery(accountId);
         if (!accountId.equals(homeSyncAccountId)) {
             homeSyncAccountId = accountId;
             homeSyncAttemptFinished = false;
@@ -2607,10 +4531,11 @@ public final class MainActivity extends Activity {
             refreshVisibleHomeData();
             return;
         }
-        chatRepository.flushOutbox(accountId, null);
         chatRepository.syncAccount(accountId, new ChatRepository.Callback<>() {
             @Override
             public void onSuccess(Void ignored) {
+                bootstrapAcceptedFriendKeys();
+                syncRecentConversationMessages(accountId);
                 finishHomeSyncAttempt(accountId, null);
             }
 
@@ -2619,6 +4544,101 @@ public final class MainActivity extends Activity {
                 finishHomeSyncAttempt(accountId, failure);
             }
         });
+    }
+
+    private void bootstrapAcceptedFriendKeys() {
+        Session activeSession = session;
+        DeviceIdentityManager.DeviceIdentity activeIdentity = identity;
+        if (activeSession == null || activeIdentity == null || !networkAvailable) return;
+        api.friends(new ApiClient.Callback<>() {
+            @Override public void onSuccess(List<Models.Friend> friends) {
+                if (session == null || !activeSession.userId().equals(session.userId())) return;
+                if (friends == null) return;
+                for (Models.Friend friend : friends) {
+                    if (friend == null || friend.userId == null || !"ACCEPTED".equals(friend.status)) continue;
+                    friendshipKeys.ensureFriendshipKey(activeSession.userId(), friend.userId, activeIdentity,
+                            new FriendshipKeyManager.Callback() {
+                                @Override public void onSuccess(byte[] key) {
+                                    if (key != null) java.util.Arrays.fill(key, (byte) 0);
+                                }
+
+                                @Override public void onFailure(ApiClient.ApiFailure failure) {
+                                    handleAuthFailure(failure);
+                                }
+                            });
+                }
+            }
+
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                handleAuthFailure(failure);
+            }
+        });
+    }
+
+    private void syncRecentConversationMessages(String accountId) {
+        if (!networkAvailable || !accountId.equals(currentAccountId())) return;
+        long requestGeneration = ++recentConversationSyncGeneration;
+        api.conversations(new ApiClient.Callback<>() {
+            @Override public void onSuccess(List<Models.Conversation> conversations) {
+                if (requestGeneration != recentConversationSyncGeneration
+                        || !accountId.equals(currentAccountId()) || conversations == null) return;
+                Session activeSession = session;
+                DeviceIdentityManager.DeviceIdentity activeIdentity = identity;
+                for (Models.Conversation conversation : conversations) {
+                    if ("GROUP".equals(conversation.type) && activeSession != null && activeIdentity != null) {
+                        if (selectedConversation != null && selectedConversation.id.equals(conversation.id)) {
+                            boolean justClosed = !isClosedGroup(selectedConversation) && isClosedGroup(conversation);
+                            selectedConversation = conversation;
+                            if (justClosed) {
+                                showClosedGroupHistory();
+                            }
+                        }
+                        if (groupMembersReturnConversation != null
+                                && groupMembersReturnConversation.id.equals(conversation.id)) {
+                            groupMembersReturnConversation = conversation;
+                        }
+                        if (groupAdditionReturnConversation != null
+                                && groupAdditionReturnConversation.id.equals(conversation.id)) {
+                            groupAdditionReturnConversation = conversation;
+                        }
+                        if (!isClosedGroup(conversation)) {
+                            bootstrapGroupConversationKey(accountId, activeSession.userId(), activeIdentity, conversation);
+                        }
+                    }
+                    chatRepository.syncConversation(accountId, conversation.id, null);
+                }
+            }
+
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                if (requestGeneration == recentConversationSyncGeneration
+                        && accountId.equals(currentAccountId())) handleAuthFailure(failure);
+            }
+        });
+    }
+
+    private void bootstrapGroupConversationKey(String accountId, UUID userId,
+            DeviceIdentityManager.DeviceIdentity activeIdentity, Models.Conversation conversation) {
+        boolean memberNeedsToCreate = conversation.keySetupRequired
+                && (userId.equals(conversation.ownerUserId) || conversation.membershipVersion > 1);
+        if (conversation.keySetupRequired && !memberNeedsToCreate) return;
+        ConversationKeyManager.Callback callback = new ConversationKeyManager.Callback() {
+            @Override public void onSuccess(byte[] rootKey) {
+                if (rootKey != null) java.util.Arrays.fill(rootKey, (byte) 0);
+                if (memberNeedsToCreate && accountId.equals(currentAccountId())) {
+                    refreshConversationCache();
+                    syncRecentConversationMessages(accountId);
+                }
+            }
+
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                if (accountId.equals(currentAccountId())) handleAuthFailure(failure);
+            }
+        };
+        if (memberNeedsToCreate) {
+            conversationKeys.ensureCurrent(conversation, userId, activeIdentity, callback);
+        } else {
+            conversationKeys.keyForVersion(conversation.id, conversation.membershipVersion, activeIdentity, callback);
+        }
     }
 
     private void finishHomeSyncAttempt(String accountId, Exception failure) {
@@ -2643,9 +4663,11 @@ public final class MainActivity extends Activity {
         }
         if (homeProfileContent != null && cachedHomeProfile == null && homeSyncAttemptFinished
                 && homeProfileLoading != null) {
-            homeProfileLoading.setText(homeSyncLastFailed
+            showToast(homeSyncLastFailed
                     ? "Hồ sơ chưa được lưu trên thiết bị."
                     : "Không có dữ liệu hồ sơ đã lưu.");
+            homeProfileContent.removeView(homeProfileLoading);
+            homeProfileLoading = null;
         }
     }
 
@@ -2699,6 +4721,7 @@ public final class MainActivity extends Activity {
         conversationOutboxObserver = null;
         pendingConversationMessages.clear();
         lastRenderedPendingCount = 0;
+        conversationInitialScrollPending = false;
         conversationOlderPageLoading = false;
         conversationOlderAttemptedBefore = 0;
         conversationHistoryHasMore = true;
@@ -2715,10 +4738,14 @@ public final class MainActivity extends Activity {
     private View friendRow(Models.Friend friend, boolean incoming) {
         LinearLayout row = Ui.row(this, 0);
         row.setBackgroundColor(getColor(R.color.surface));
-        row.setPadding(Ui.dp(this, 20), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12));
+        applyHomeRowInteraction(row);
+        row.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
         row.setMinimumHeight(Ui.dp(this, 84));
+        row.setContentDescription("Xem thông tin " + friend.displayName + ", @" + friend.handle);
+        row.setOnClickListener(view -> showPersonProfileDialog(friend.userId, friend.displayName, null));
 
-        TextView avatar = homeListAvatar(friend.displayName);
+        HomeListAvatar avatar = homeListAvatar(friend.displayName);
+        bindPeerAvatar(avatar, friend.userId, friend.displayName);
         LinearLayout.LayoutParams avatarParams = new LinearLayout.LayoutParams(
                 Ui.dp(this, 52), Ui.dp(this, 52));
         avatarParams.rightMargin = Ui.dp(this, 16);
@@ -2726,6 +4753,7 @@ public final class MainActivity extends Activity {
 
         LinearLayout detail = Ui.column(this, 2);
         TextView name = Ui.titleSmall(this, friend.displayName);
+        name.setTextSize(16);
         name.setMaxLines(1);
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
         TextView handle = Ui.muted(this, "@" + friend.handle);
@@ -2745,23 +4773,19 @@ public final class MainActivity extends Activity {
             row.addView(reject, rejectParams);
             accept.setOnClickListener(view -> friendActionThenRefresh(friend.userId, "accept"));
             reject.setOnClickListener(view -> friendActionThenRefresh(friend.userId, "reject"));
-        } else {
-            applyHomeRowInteraction(row);
-            row.setContentDescription("Mở đoạn chat với " + friend.displayName + ", @" + friend.handle);
-            row.setOnClickListener(view -> openChatWithFriend(friend));
         }
         return row;
     }
 
     private Button friendRequestActionButton(String label, int backgroundResource) {
-        int minimumWidth = Ui.dp(this, 64);
-        int minimumHeight = Ui.dp(this, 48);
+        int minimumWidth = Ui.dp(this, 48);
+        int minimumHeight = Ui.dp(this, 32);
         Button button = new CompactFriendRequestButton(this, minimumWidth, minimumHeight);
         button.setText(label);
         button.setTransformationMethod(null);
         button.setTypeface(android.graphics.Typeface.create(
                 "sans-serif", android.graphics.Typeface.NORMAL));
-        button.setTextSize(16);
+        button.setTextSize(12);
         button.setTextColor(getColor(R.color.on_primary));
         button.setGravity(Gravity.CENTER);
         button.setMinWidth(minimumWidth);
@@ -2801,17 +4825,292 @@ public final class MainActivity extends Activity {
         return state;
     }
 
-    private TextView homeListAvatar(String displayName) {
-        TextView avatar = new TextView(this);
-        avatar.setText(homeListInitials(displayName));
-        avatar.setTextColor(getColor(R.color.primary_dark));
-        avatar.setTextSize(16);
-        avatar.setTypeface(android.graphics.Typeface.create(
-                "sans-serif-medium", android.graphics.Typeface.NORMAL));
-        avatar.setGravity(Gravity.CENTER);
-        avatar.setBackgroundResource(R.drawable.bg_avatar_circle);
-        avatar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        return avatar;
+    private HomeListAvatar homeListAvatar(String displayName) {
+        return new HomeListAvatar(displayName);
+    }
+
+    private final class HomeListAvatar extends FrameLayout {
+        private final TextView fallback;
+        private final ImageView image;
+        private String displayName;
+        private String viewerAccountId;
+        private UUID peerUserId;
+
+        HomeListAvatar(String displayName) {
+            super(MainActivity.this);
+            this.displayName = displayName == null ? "" : displayName;
+            setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+
+            fallback = new TextView(MainActivity.this);
+            fallback.setTextColor(getColor(R.color.primary_dark));
+            fallback.setTextSize(16);
+            fallback.setTypeface(android.graphics.Typeface.create(
+                    "sans-serif-medium", android.graphics.Typeface.NORMAL));
+            fallback.setGravity(Gravity.CENTER);
+            fallback.setBackgroundResource(R.drawable.bg_avatar_circle);
+            fallback.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            addView(fallback, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+            image = new ImageView(MainActivity.this);
+            image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            image.setBackgroundResource(R.drawable.bg_avatar_circle);
+            image.setClipToOutline(true);
+            image.setVisibility(View.GONE);
+            image.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            addView(image, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            showFallback(this.displayName);
+        }
+
+        void showFallback(String name) {
+            displayName = name == null ? "" : name;
+            fallback.setText(homeListInitials(displayName));
+            image.setImageDrawable(null);
+            image.setVisibility(View.GONE);
+        }
+
+        void showBitmap(Bitmap bitmap) {
+            if (bitmap == null || bitmap.isRecycled()) {
+                showFallback(displayName);
+                return;
+            }
+            image.setImageBitmap(bitmap);
+            image.setVisibility(View.VISIBLE);
+        }
+
+        void showResource(int drawableResource) {
+            viewerAccountId = null;
+            peerUserId = null;
+            avatarSearchQuery = null;
+            image.setImageResource(drawableResource);
+            image.setVisibility(View.VISIBLE);
+        }
+
+        void clearPeerBinding(String name) {
+            viewerAccountId = null;
+            peerUserId = null;
+            avatarSearchQuery = null;
+            showFallback(name);
+        }
+
+        private String avatarSearchQuery;
+    }
+
+    private void bindPeerAvatar(HomeListAvatar avatar, UUID peerUserId, String displayName) {
+        bindPeerAvatar(avatar, peerUserId, displayName, false, null);
+    }
+
+    private void bindPeerAvatar(HomeListAvatar avatar, UUID peerUserId, String displayName, boolean forceRefresh) {
+        bindPeerAvatar(avatar, peerUserId, displayName, forceRefresh, null);
+    }
+
+    private void bindPeerAvatar(HomeListAvatar avatar, UUID peerUserId, String displayName, String searchQuery) {
+        bindPeerAvatar(avatar, peerUserId, displayName, false, searchQuery);
+    }
+
+    private void bindPeerAvatar(HomeListAvatar avatar, UUID peerUserId, String displayName,
+            boolean forceRefresh, String searchQuery) {
+        if (avatar == null) return;
+        String viewerAccountId = currentAccountId();
+        if (viewerAccountId == null || peerUserId == null
+                || viewerAccountId.equals(peerUserId.toString()) || peerAvatarCache == null) {
+            avatar.clearPeerBinding(displayName);
+            return;
+        }
+
+        boolean changedPeer = !viewerAccountId.equals(avatar.viewerAccountId)
+                || !peerUserId.equals(avatar.peerUserId);
+        avatar.viewerAccountId = viewerAccountId;
+        avatar.peerUserId = peerUserId;
+        avatar.displayName = displayName == null ? "" : displayName;
+        avatar.avatarSearchQuery = searchQuery;
+        if (changedPeer) avatar.showFallback(displayName);
+
+        String cacheKey = peerAvatarKey(viewerAccountId, peerUserId);
+        Bitmap memory = peerAvatarBitmaps.get(cacheKey);
+        if (memory != null && !memory.isRecycled()) {
+            avatar.showBitmap(memory);
+            requestPeerAvatar(peerUserId, viewerAccountId, forceRefresh, searchQuery);
+            return;
+        }
+
+        long accountGeneration = chatRepository.generationForAccount(viewerAccountId);
+        long avatarGeneration = peerAvatarCache.generationFor(viewerAccountId, peerUserId.toString());
+        imagePreviewIo.execute(() -> {
+            PeerAvatarCache.CachedAvatar cached = peerAvatarCache.load(viewerAccountId, peerUserId.toString());
+            Bitmap decoded = cached == null ? null : decodePeerAvatar(cached.imageBytes);
+            runOnUiThread(() -> {
+                if (!isPeerAvatarRequestCurrent(viewerAccountId, peerUserId,
+                        accountGeneration, avatarGeneration)) return;
+                if (cached != null && cached.etag != null) peerAvatarEtags.put(cacheKey, cached.etag);
+                if (decoded != null) {
+                    peerAvatarBitmaps.put(cacheKey, decoded);
+                    if (isPeerAvatarViewBound(avatar, viewerAccountId, peerUserId)) avatar.showBitmap(decoded);
+                }
+                if (networkAvailable) requestPeerAvatar(peerUserId, viewerAccountId, forceRefresh, searchQuery);
+            });
+        });
+    }
+
+    private void requestPeerAvatar(UUID peerUserId, String viewerAccountId, boolean forceRefresh) {
+        requestPeerAvatar(peerUserId, viewerAccountId, forceRefresh, null);
+    }
+
+    private void requestPeerAvatar(UUID peerUserId, String viewerAccountId,
+            boolean forceRefresh, String searchQuery) {
+        if (!networkAvailable || peerUserId == null || viewerAccountId == null
+                || !viewerAccountId.equals(currentAccountId())) return;
+        String cacheKey = peerAvatarKey(viewerAccountId, peerUserId);
+        if (peerAvatarRequests.contains(cacheKey)) return;
+        long now = System.currentTimeMillis();
+        Long lastRefresh = peerAvatarLastRefresh.get(cacheKey);
+        if (!forceRefresh && lastRefresh != null && now - lastRefresh < 120_000L) return;
+
+        peerAvatarRequests.add(cacheKey);
+        peerAvatarLastRefresh.put(cacheKey, now);
+        long accountGeneration = chatRepository.generationForAccount(viewerAccountId);
+        long avatarGeneration = peerAvatarCache.generationFor(viewerAccountId, peerUserId.toString());
+        api.peerAvatar(peerUserId, peerAvatarEtags.get(cacheKey), viewerAccountId, searchQuery,
+                new ApiClient.Callback<>() {
+                    @Override
+                    public void onSuccess(ApiClient.PeerAvatarResponse response) {
+                        peerAvatarRequests.remove(cacheKey);
+                        if (response == null || !isPeerAvatarRequestCurrent(viewerAccountId, peerUserId,
+                                accountGeneration, avatarGeneration)) return;
+                        if (response.notModified) {
+                            if (response.etag != null) peerAvatarEtags.put(cacheKey, response.etag);
+                            Bitmap cached = peerAvatarBitmaps.get(cacheKey);
+                            if (cached == null) {
+                                peerAvatarEtags.remove(cacheKey);
+                                peerAvatarLastRefresh.remove(cacheKey);
+                                requestPeerAvatar(peerUserId, viewerAccountId, true, searchQuery);
+                            } else {
+                                refreshBoundPeerAvatarViews(peerUserId, false);
+                            }
+                            return;
+                        }
+                        imagePreviewIo.execute(() -> {
+                            Bitmap decoded = decodePeerAvatar(response.imageBytes);
+                            if (decoded == null) return;
+                            try {
+                                peerAvatarCache.store(viewerAccountId, peerUserId.toString(), response.etag,
+                                        response.imageBytes, avatarGeneration);
+                            } catch (Exception ignored) {
+                                // Keep the in-memory image available if private cache storage is unavailable.
+                            }
+                            runOnUiThread(() -> {
+                                if (!isPeerAvatarRequestCurrent(viewerAccountId, peerUserId,
+                                        accountGeneration, avatarGeneration)) return;
+                                peerAvatarEtags.put(cacheKey, response.etag);
+                                peerAvatarBitmaps.put(cacheKey, decoded);
+                                refreshBoundPeerAvatarViews(peerUserId, false);
+                            });
+                        });
+                    }
+
+                    @Override
+                    public void onFailure(ApiClient.ApiFailure failure) {
+                        peerAvatarRequests.remove(cacheKey);
+                        if (failure.httpStatus() == 404
+                                && isPeerAvatarRequestCurrent(viewerAccountId, peerUserId,
+                                        accountGeneration, avatarGeneration)) {
+                            clearPeerAvatar(viewerAccountId, peerUserId);
+                        } else if (failure.requiresSignIn() && viewerAccountId.equals(currentAccountId())) {
+                            handleAuthFailure(failure);
+                        }
+                    }
+                });
+    }
+
+    private void clearPeerAvatar(String viewerAccountId, UUID peerUserId) {
+        String cacheKey = peerAvatarKey(viewerAccountId, peerUserId);
+        peerAvatarCache.clear(viewerAccountId, peerUserId.toString());
+        peerAvatarBitmaps.remove(cacheKey);
+        peerAvatarEtags.remove(cacheKey);
+        peerAvatarLastRefresh.remove(cacheKey);
+        refreshBoundPeerAvatarViews(peerUserId, false);
+    }
+
+    private void clearPeerAvatarViewer(String viewerAccountId) {
+        if (viewerAccountId == null || peerAvatarCache == null) return;
+        String prefix = viewerAccountId + "_";
+        peerAvatarCache.clearViewer(viewerAccountId);
+        for (String key : new ArrayList<>(peerAvatarBitmaps.snapshot().keySet())) {
+            if (key.startsWith(prefix)) peerAvatarBitmaps.remove(key);
+        }
+        for (String key : new ArrayList<>(peerAvatarEtags.keySet())) {
+            if (key.startsWith(prefix)) peerAvatarEtags.remove(key);
+        }
+        for (String key : new ArrayList<>(peerAvatarLastRefresh.keySet())) {
+            if (key.startsWith(prefix)) peerAvatarLastRefresh.remove(key);
+        }
+        for (String key : new ArrayList<>(peerAvatarRequests)) {
+            if (key.startsWith(prefix)) peerAvatarRequests.remove(key);
+        }
+    }
+
+    private void refreshBoundPeerAvatarViews(UUID peerUserId, boolean forceRefresh) {
+        if (root == null || session == null) return;
+        String viewerAccountId = currentAccountId();
+        if (viewerAccountId == null) return;
+        refreshBoundPeerAvatarViews(root, viewerAccountId, peerUserId, forceRefresh);
+        if (searchProfileDialogAvatar != null) {
+            refreshBoundPeerAvatarViews(searchProfileDialogAvatar, viewerAccountId, peerUserId, forceRefresh);
+        }
+    }
+
+    private void refreshBoundPeerAvatarViews(View view, String viewerAccountId,
+            UUID peerUserId, boolean forceRefresh) {
+        if (view instanceof HomeListAvatar) {
+            HomeListAvatar avatar = (HomeListAvatar) view;
+            if (viewerAccountId.equals(avatar.viewerAccountId) && avatar.peerUserId != null
+                    && (peerUserId == null || peerUserId.equals(avatar.peerUserId))) {
+                String cacheKey = peerAvatarKey(viewerAccountId, avatar.peerUserId);
+                Bitmap bitmap = peerAvatarBitmaps.get(cacheKey);
+                if (bitmap == null || bitmap.isRecycled()) avatar.showFallback(avatar.displayName);
+                else avatar.showBitmap(bitmap);
+                if (forceRefresh) requestPeerAvatar(
+                        avatar.peerUserId, viewerAccountId, true, avatar.avatarSearchQuery);
+            }
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int index = 0; index < group.getChildCount(); index++) {
+                refreshBoundPeerAvatarViews(group.getChildAt(index), viewerAccountId, peerUserId, forceRefresh);
+            }
+        }
+    }
+
+    private boolean isPeerAvatarRequestCurrent(String viewerAccountId, UUID peerUserId,
+            long accountGeneration, long avatarGeneration) {
+        return viewerAccountId != null && viewerAccountId.equals(currentAccountId())
+                && chatRepository.generationForAccount(viewerAccountId) == accountGeneration
+                && peerAvatarCache.generationFor(viewerAccountId, peerUserId.toString()) == avatarGeneration;
+    }
+
+    private boolean isPeerAvatarViewBound(HomeListAvatar avatar, String viewerAccountId, UUID peerUserId) {
+        return avatar != null && viewerAccountId.equals(avatar.viewerAccountId)
+                && peerUserId.equals(avatar.peerUserId);
+    }
+
+    private Bitmap decodePeerAvatar(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) return null;
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null;
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inSampleSize = 1;
+        while (bounds.outWidth / options.inSampleSize > 256
+                || bounds.outHeight / options.inSampleSize > 256) {
+            options.inSampleSize *= 2;
+        }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.length, options);
+    }
+
+    private String peerAvatarKey(String viewerAccountId, UUID peerUserId) {
+        return viewerAccountId + "_" + peerUserId;
     }
 
     private String homeListInitials(String displayName) {
@@ -2841,7 +5140,8 @@ public final class MainActivity extends Activity {
 
     private void showProfilePanel(LinearLayout content) {
         removeHomeDataObservers();
-        TextView loading = Ui.muted(this, "Đang tải hồ sơ…");
+        TextView loading = Ui.muted(this, "");
+        loading.setVisibility(View.GONE);
         loading.setPadding(Ui.dp(this, 20), Ui.dp(this, 12), Ui.dp(this, 20), Ui.dp(this, 12));
         content.addView(loading, Ui.matchWidthWrap());
         homeProfileContent = content;
@@ -2860,10 +5160,13 @@ public final class MainActivity extends Activity {
                     renderProfileHome(content, loaded);
                     homeProfileLoading = null;
                 }
-            } else if (homeSyncAttemptFinished && homeProfileContent == content) {
-                loading.setText(homeSyncLastFailed
+            } else if (homeSyncAttemptFinished && homeProfileContent == content
+                    && homeProfileLoading == loading) {
+                showToast(homeSyncLastFailed
                         ? "Hồ sơ chưa được lưu trên thiết bị."
                         : "Không có dữ liệu hồ sơ đã lưu.");
+                content.removeView(loading);
+                homeProfileLoading = null;
             }
         };
         homeProfileSource.observeForever(homeProfileObserver);
@@ -2883,16 +5186,13 @@ public final class MainActivity extends Activity {
         name.setGravity(Gravity.CENTER);
         name.setMaxLines(1);
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        name.setMaxWidth(Math.max(Ui.dp(this, 4),
+        name.setMaxWidth(Math.max(Ui.dp(this, 1),
                 getResources().getDisplayMetrics().widthPixels - Ui.dp(this, 64)));
         identityHeader.addView(name, Ui.marginTop(this, Ui.matchWidthWrap(), 12));
         content.addView(identityHeader, Ui.matchWidthWrap());
         addProfileDivider(content);
 
-        TextView accountHeading = Ui.sectionTitle(this, "Tài khoản");
-        accountHeading.setBackgroundColor(getColor(R.color.canvas));
-        accountHeading.setPadding(Ui.dp(this, 20), Ui.dp(this, 12), Ui.dp(this, 20), Ui.dp(this, 8));
-        content.addView(accountHeading, Ui.matchWidthWrap());
+        content.addView(listSectionHeading("Tài khoản"), Ui.matchWidthWrap());
 
         LinearLayout accountActions = Ui.column(this, 0);
         accountActions.setBackgroundColor(getColor(R.color.surface));
@@ -2904,9 +5204,8 @@ public final class MainActivity extends Activity {
                 "", () -> navigateToProfileDestination(ProfileDestination.ACCOUNT_SECURITY)),
                 Ui.matchWidthWrap());
         addProfileDivider(accountActions);
-        accountActions.addView(profileActionRow(R.drawable.ic_devices, "Thiết bị và đồng bộ khóa",
-                "",
-                () -> navigateToProfileDestination(ProfileDestination.DEVICES)), Ui.matchWidthWrap());
+        accountActions.addView(profileActionRow(R.drawable.ic_devices, "Chuyển đổi thiết bị",
+                "", this::beginDeviceSwitchQrChallenge), Ui.matchWidthWrap());
         addProfileDivider(accountActions);
         content.addView(accountActions, Ui.matchWidthWrap());
     }
@@ -2915,23 +5214,28 @@ public final class MainActivity extends Activity {
         View divider = new View(this);
         divider.setBackgroundColor(getColor(R.color.chat_divider));
         container.addView(divider, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 4)));
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 1)));
     }
 
-    private TextView profileSectionHeading(String text) {
+    private TextView listSectionHeading(String text) {
         TextView heading = Ui.sectionTitle(this, text);
         heading.setBackgroundColor(getColor(R.color.canvas));
-        heading.setPadding(Ui.dp(this, 20), Ui.dp(this, 12), Ui.dp(this, 20), Ui.dp(this, 8));
+        heading.setPadding(Ui.dp(this, 20), Ui.dp(this, 16), Ui.dp(this, 20), Ui.dp(this, 16));
         return heading;
     }
 
     private View profileSecurityStatusRow(String title, String summary) {
         LinearLayout row = Ui.column(this, 4);
-        row.setPadding(Ui.dp(this, 20), Ui.dp(this, 16), Ui.dp(this, 20), Ui.dp(this, 16));
-        row.setMinimumHeight(Ui.dp(this, 72));
-        row.addView(Ui.titleSmall(this, title), Ui.matchWidthWrap());
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
+        row.setMinimumHeight(Ui.dp(this, 64));
+        TextView titleView = Ui.titleSmall(this, title);
+        titleView.setTextSize(16);
+        titleView.setMaxLines(1);
+        titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        row.addView(titleView, Ui.matchWidthWrap());
         TextView detail = Ui.muted(this, summary);
-        detail.setMaxLines(3);
+        detail.setMaxLines(2);
         detail.setEllipsize(android.text.TextUtils.TruncateAt.END);
         row.addView(detail, Ui.matchWidthWrap());
         return row;
@@ -2944,38 +5248,48 @@ public final class MainActivity extends Activity {
                 selectableBackground, true)) {
             row.setBackgroundResource(selectableBackground.resourceId);
         }
-        row.setPadding(Ui.dp(this, 20), Ui.dp(this, 16), Ui.dp(this, 20), Ui.dp(this, 16));
-        row.setMinimumHeight(Ui.dp(this, 72));
+        row.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
+        row.setMinimumHeight(Ui.dp(this, 64));
         row.setClickable(true);
         row.setFocusable(true);
 
         LinearLayout labels = Ui.column(this, 4);
-        labels.addView(Ui.titleSmall(this, title), Ui.matchWidthWrap());
+        TextView titleView = Ui.titleSmall(this, title);
+        titleView.setTextSize(16);
+        titleView.setMaxLines(1);
+        titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        labels.addView(titleView, Ui.matchWidthWrap());
         TextView detail = Ui.muted(this, summary);
-        detail.setMaxLines(3);
+        detail.setMaxLines(2);
         detail.setEllipsize(android.text.TextUtils.TruncateAt.END);
         labels.addView(detail, Ui.matchWidthWrap());
         row.addView(labels, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1));
 
-        TextView arrow = Ui.muted(this, "›");
-        arrow.setTextSize(28);
-        arrow.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        row.addView(arrow, Ui.wrap());
         row.setContentDescription(title + ". " + summary);
         row.setOnClickListener(view -> action.run());
         return row;
     }
 
     private View profileActionRow(int iconResource, String title, String summary, Runnable action) {
+        return profileActionRow(iconResource, title, summary, action, 64, 32);
+    }
+
+    private View profileActionRow(
+            int iconResource, String title, String summary, Runnable action, int minimumHeightDp) {
+        return profileActionRow(iconResource, title, summary, action, minimumHeightDp, 28);
+    }
+
+    private View profileActionRow(
+            int iconResource, String title, String summary, Runnable action, int minimumHeightDp, int arrowSizeSp) {
         LinearLayout row = Ui.row(this, 14);
         android.util.TypedValue selectableBackground = new android.util.TypedValue();
         if (getTheme().resolveAttribute(android.R.attr.selectableItemBackground,
                 selectableBackground, true)) {
             row.setBackgroundResource(selectableBackground.resourceId);
         }
-        row.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12));
-        row.setMinimumHeight(Ui.dp(this, 84));
+        row.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
+        row.setMinimumHeight(Ui.dp(this, minimumHeightDp));
         row.setClickable(true);
         row.setFocusable(true);
 
@@ -2987,7 +5301,11 @@ public final class MainActivity extends Activity {
         row.addView(icon, new LinearLayout.LayoutParams(Ui.dp(this, 28), Ui.dp(this, 28)));
 
         LinearLayout labels = Ui.column(this, 3);
-        labels.addView(Ui.titleSmall(this, title), Ui.matchWidthWrap());
+        TextView titleView = Ui.titleSmall(this, title);
+        titleView.setTextSize(16);
+        titleView.setMaxLines(1);
+        titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        labels.addView(titleView, Ui.matchWidthWrap());
         if (!summary.isEmpty()) {
             TextView description = Ui.muted(this, summary);
             description.setMaxLines(2);
@@ -3000,7 +5318,7 @@ public final class MainActivity extends Activity {
         row.addView(labels, labelsParams);
 
         TextView arrow = Ui.muted(this, "›");
-        arrow.setTextSize(28);
+        arrow.setTextSize(arrowSizeSp);
         arrow.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         row.addView(arrow, Ui.wrap());
         row.setContentDescription(summary.isEmpty() ? title : title + ". " + summary);
@@ -3008,45 +5326,43 @@ public final class MainActivity extends Activity {
         return row;
     }
 
-    private View profileCountActionRow(int iconResource, String title, TextView count, Runnable action) {
+    private View profileLogoutActionRow() {
         LinearLayout row = Ui.row(this, 14);
         android.util.TypedValue selectableBackground = new android.util.TypedValue();
         if (getTheme().resolveAttribute(android.R.attr.selectableItemBackground,
                 selectableBackground, true)) {
             row.setBackgroundResource(selectableBackground.resourceId);
         }
-        row.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12));
-        row.setMinimumHeight(Ui.dp(this, 72));
+        row.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
+        row.setMinimumHeight(Ui.dp(this, 64));
         row.setClickable(true);
         row.setFocusable(true);
 
+        int dangerColor = getColor(R.color.danger_soft);
         ImageView icon = new ImageView(this);
-        icon.setImageResource(iconResource);
-        icon.setColorFilter(getColor(R.color.primary));
+        icon.setImageResource(R.drawable.ic_logout_device);
+        icon.setColorFilter(dangerColor);
         icon.setContentDescription(null);
         icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         row.addView(icon, new LinearLayout.LayoutParams(Ui.dp(this, 28), Ui.dp(this, 28)));
 
-        LinearLayout labels = Ui.column(this, 3);
-        labels.addView(Ui.titleSmall(this, title), Ui.matchWidthWrap());
-        LinearLayout.LayoutParams labelsParams =
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-        labelsParams.leftMargin = Ui.dp(this, 20);
-        row.addView(labels, labelsParams);
+        TextView title = Ui.titleSmall(this, "Đăng xuất khỏi thiết bị này");
+        title.setTextSize(16);
+        title.setTextColor(dangerColor);
+        title.setMaxLines(1);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        titleParams.leftMargin = Ui.dp(this, 20);
+        row.addView(title, titleParams);
 
-        count.setTextColor(getColor(R.color.primary));
-        count.setTextSize(16);
-        count.setTypeface(android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL));
-        count.setGravity(Gravity.CENTER);
-        count.setMinWidth(Ui.dp(this, 24));
-        count.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        row.addView(count, Ui.wrap());
         TextView arrow = Ui.muted(this, "›");
         arrow.setTextSize(28);
+        arrow.setTextColor(dangerColor);
         arrow.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         row.addView(arrow, Ui.wrap());
-        row.setContentDescription(title);
-        row.setOnClickListener(view -> action.run());
+        row.setContentDescription("Đăng xuất khỏi thiết bị này");
+        row.setOnClickListener(view -> confirmLogout());
         return row;
     }
 
@@ -3074,7 +5390,7 @@ public final class MainActivity extends Activity {
         GradientDrawable badgeBackground = new GradientDrawable();
         badgeBackground.setShape(GradientDrawable.OVAL);
         badgeBackground.setColor(getColor(R.color.primary));
-        badgeBackground.setStroke(Ui.dp(this, 4), getColor(R.color.surface));
+        badgeBackground.setStroke(Ui.dp(this, 2), getColor(R.color.surface));
         editBadge.setBackground(badgeBackground);
         editBadge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         ImageView pencil = new ImageView(this);
@@ -3170,7 +5486,7 @@ public final class MainActivity extends Activity {
         View divider = new View(this);
         divider.setBackgroundColor(getColor(R.color.chat_divider));
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 4));
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 1));
         params.leftMargin = Ui.dp(this, 64);
         sheet.addView(divider, params);
     }
@@ -3239,6 +5555,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showProfileDestination(ProfileDestination destination, ScreenDirection direction) {
+        ProfileDestination previousDestination = profileDestination;
         removeProfileDestinationObserver();
         if (destination == ProfileDestination.OVERVIEW) {
             showHome(Tab.PROFILE, direction);
@@ -3252,6 +5569,17 @@ public final class MainActivity extends Activity {
             focused.clearFocus();
         }
         ScreenSwap swap = beginScreenSwap("profile:" + destination.name(), direction);
+        if (previousDestination == ProfileDestination.DEVICE_SYNC_QR
+                && destination != ProfileDestination.DEVICE_SYNC_QR) {
+            discardDeviceSwitchQrBitmap();
+        }
+        if (isDeviceSwitchSourceDestination(previousDestination)
+                && !isDeviceSwitchSourceDestination(destination) && !sourceQrWaitingInBackground) {
+            clearSourceDeviceSwitchQr();
+        }
+        if (previousDestination == ProfileDestination.CHANGE_PASSWORD && destination != previousDestination) {
+            clearPasswordChangeChallenge(true);
+        }
         userSearchRequestGeneration++;
         if (pendingUserSearch != null) {
             mainHandler.removeCallbacks(pendingUserSearch);
@@ -3274,16 +5602,18 @@ public final class MainActivity extends Activity {
         toolbar.addView(back, new LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)));
         TextView title = Ui.titleSmall(this, profileDestinationTitle(destination));
         title.setTextColor(Color.WHITE);
+        title.setMaxLines(1);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         toolbar.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        final Button toolbarSave = isProfileFieldEditor(destination) ? Ui.textButton(this, "LƯU") : null;
+        final ProfileSaveControl toolbarSave = isProfileFieldEditor(destination)
+                || destination == ProfileDestination.UPDATE_PHONE
+                ? new ProfileSaveControl() : null;
         Runnable[] saveAction = {null};
         if (toolbarSave != null) {
-            toolbarSave.setTextColor(getColor(R.color.on_primary));
-            toolbarSave.setTypeface(android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL));
-            toolbarSave.setEnabled(false);
-            toolbar.addView(toolbarSave, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 48)));
-            toolbarSave.setOnClickListener(view -> {
+            LinearLayout.LayoutParams saveParams = new LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48));
+            saveParams.setMarginEnd(Ui.dp(this, 8));
+            toolbar.addView(toolbarSave, saveParams);
+            toolbarSave.button.setOnClickListener(view -> {
                 if (saveAction[0] != null) saveAction[0].run();
             });
         }
@@ -3296,47 +5626,67 @@ public final class MainActivity extends Activity {
         boolean fullWidthProfilePage = destination == ProfileDestination.PERSONAL_INFO
                 || destination == ProfileDestination.ACCOUNT_SECURITY
                 || destination == ProfileDestination.DEVICE_SESSIONS
-                || destination == ProfileDestination.DEVICES;
+                || destination == ProfileDestination.DEVICES
+                || destination == ProfileDestination.DEVICE_SYNC;
         boolean flatProfileEditorPage = isProfileFieldEditor(destination)
                 || destination == ProfileDestination.UPDATE_PHONE
-                || destination == ProfileDestination.VERIFY_PHONE
-                || destination == ProfileDestination.CHANGE_PASSWORD;
+                || destination == ProfileDestination.CHANGE_PASSWORD
+                || isTotpDestination(destination)
+                || destination == ProfileDestination.DEVICE_SYNC_OTP
+                || destination == ProfileDestination.DEVICE_SYNC_CONFIRMATION
+                || destination == ProfileDestination.DEVICE_SYNC_QR;
         scroll.setFillViewport(flatProfileEditorPage);
         LinearLayout content = Ui.column(this, fullWidthProfilePage || flatProfileEditorPage ? 0 : 10);
         if (fullWidthProfilePage) {
             content.setBackgroundColor(getColor(R.color.canvas));
             content.setPadding(0, 0, 0, Ui.dp(this, 24));
         } else if (flatProfileEditorPage) {
-            content.setBackgroundColor(getColor(R.color.canvas));
-            content.setPadding(0, 0, 0, Ui.dp(this, 24));
+            boolean paddedDevicePage = destination == ProfileDestination.DEVICE_SYNC_CONFIRMATION
+                    || destination == ProfileDestination.DEVICE_SYNC_QR;
+            content.setBackgroundColor(getColor(paddedDevicePage ? R.color.surface : R.color.canvas));
+            if (paddedDevicePage) {
+                int inset = Ui.dp(this, destination == ProfileDestination.DEVICE_SYNC_QR ? 16 : 20);
+                content.setPadding(inset, inset, inset, inset);
+            } else {
+                content.setPadding(0, 0, 0, Ui.dp(this, 24));
+            }
         } else {
             content.setPadding(Ui.dp(this, 16), 0, Ui.dp(this, 16), Ui.dp(this, 24));
         }
-        scroll.addView(content, Ui.matchWidthWrap());
+        scroll.addView(content, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                destination == ProfileDestination.DEVICE_SYNC_CONFIRMATION
+                        || destination == ProfileDestination.DEVICE_SYNC_QR
+                        ? ViewGroup.LayoutParams.MATCH_PARENT : ViewGroup.LayoutParams.WRAP_CONTENT));
         shell.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         root.addView(shell, Ui.match());
         finishScreenSwap(swap);
 
         if (destination == ProfileDestination.DEVICES) {
-            TextView deviceSyncHelp = Ui.body(this,
-                    "Duyệt thiết bị mới để chuyển khóa trò chuyện. Thiết bị chưa được duyệt sẽ không đọc được lịch sử.");
-            deviceSyncHelp.setPadding(Ui.dp(this, 20), Ui.dp(this, 12), Ui.dp(this, 20), Ui.dp(this, 4));
-            content.addView(deviceSyncHelp, Ui.matchWidthWrap());
             renderPendingDeviceSyncRequests(content);
-            renderDeviceSessions(content, true);
+        } else if (destination == ProfileDestination.DEVICE_SYNC
+                || destination == ProfileDestination.DEVICE_SYNC_OTP) {
+            renderDeviceSwitchOtp(content);
+        } else if (destination == ProfileDestination.DEVICE_SYNC_CONFIRMATION) {
+            renderDeviceSyncConfirmation(content);
+        } else if (destination == ProfileDestination.DEVICE_SYNC_QR) {
+            renderDeviceSwitchQr(content);
         } else if (destination == ProfileDestination.DEVICE_SESSIONS) {
             renderDeviceSessions(content, false);
-        } else if (destination == ProfileDestination.DEVICE_SYNC) {
-            renderPendingDeviceSyncRequests(content);
         } else if (destination == ProfileDestination.CHANGE_PASSWORD) {
             renderChangePasswordPage(content);
+        } else if (destination == ProfileDestination.TOTP_SETUP_INTRO) {
+            renderTotpSetupIntro(content);
+        } else if (destination == ProfileDestination.TOTP_SETUP_QR) {
+            renderTotpSetupQr(content);
+        } else if (destination == ProfileDestination.TOTP_SETUP_OTP) {
+            renderTotpSetupOtp(content);
+        } else if (destination == ProfileDestination.TOTP_DISABLE) {
+            renderTotpDisable(content);
         } else {
-            TextView loading = Ui.muted(this, "Đang tải thông tin…");
-            content.addView(loading, Ui.matchWidthWrap());
             String accountId = currentAccountId();
             if (accountId == null) {
-                content.removeView(loading);
-                content.addView(Ui.muted(this, "Hồ sơ chưa có trên thiết bị."), Ui.matchWidthWrap());
+                showToast("Hồ sơ chưa có trên thiết bị.");
             } else {
                 boolean[] rendered = {false};
                 profileDestinationSource = chatRepository.observeProfile(accountId);
@@ -3360,8 +5710,7 @@ public final class MainActivity extends Activity {
                         if (profileDestination != destination || rendered[0]
                                 || !accountId.equals(currentAccountId())) return;
                         content.removeAllViews();
-                        content.addView(Ui.muted(MainActivity.this,
-                                "Chưa có hồ sơ lưu trên thiết bị. Kết nối mạng để tải lần đầu."), Ui.matchWidthWrap());
+                        showToast("Không thể tải hồ sơ lúc này.");
                         Button retry = Ui.secondaryButton(MainActivity.this, "Tải hồ sơ");
                         content.addView(retry, Ui.marginTop(MainActivity.this, Ui.matchWidthWrap(), 12));
                         retry.setOnClickListener(view -> chatRepository.syncProfile(accountId,
@@ -3382,26 +5731,13 @@ public final class MainActivity extends Activity {
     }
 
     private void renderProfileDestinationData(ProfileDestination destination, LinearLayout content,
-            Models.Profile loaded, Button toolbarSave, Runnable[] saveAction) {
+            Models.Profile loaded, ProfileSaveControl toolbarSave, Runnable[] saveAction) {
         if (destination == ProfileDestination.PERSONAL_INFO) {
             renderPersonalInformation(content, loaded);
         } else if (destination == ProfileDestination.ACCOUNT_SECURITY) {
             renderAccountSecurity(content, loaded);
         } else if (destination == ProfileDestination.UPDATE_PHONE) {
-            if (!loaded.pendingPhoneE164.isBlank()) {
-                navigateToProfileDestination(ProfileDestination.VERIFY_PHONE);
-            } else {
-                renderPhoneUpdatePage(content, loaded);
-            }
-        } else if (destination == ProfileDestination.VERIFY_PHONE) {
-            if (loaded.pendingPhoneE164.isBlank()) {
-                content.addView(Ui.body(this, "Chưa có mã xác thực đang chờ."), Ui.matchWidthWrap());
-                Button updatePhone = Ui.primaryButton(this, "Cập nhật số điện thoại");
-                content.addView(updatePhone, Ui.marginTop(this, Ui.matchWidthWrap(), 12));
-                updatePhone.setOnClickListener(view -> navigateToProfileDestination(ProfileDestination.UPDATE_PHONE));
-            } else {
-                renderPendingPhoneVerification(content, loaded.pendingPhoneE164);
-            }
+            renderPhoneUpdatePage(content, loaded, toolbarSave, saveAction);
         } else if (isProfileFieldEditor(destination)) {
             renderProfileFieldEditor(content, loaded, destination, toolbarSave, saveAction);
         }
@@ -3415,14 +5751,63 @@ public final class MainActivity extends Activity {
             case EDIT_GENDER -> "Giới tính";
             case EDIT_BIO -> "Giới thiệu";
             case UPDATE_PHONE -> "Cập nhật số điện thoại";
-            case VERIFY_PHONE -> "Xác thực số điện thoại";
             case ACCOUNT_SECURITY -> "Tài khoản và bảo mật";
             case CHANGE_PASSWORD -> "Đổi mật khẩu";
-            case DEVICES -> "Thiết bị và đồng bộ";
+            case TOTP_SETUP_INTRO -> "Xác thực 2 bước";
+            case TOTP_SETUP_QR -> "Quét mã thiết lập";
+            case TOTP_SETUP_OTP -> "Xác minh ứng dụng";
+            case TOTP_DISABLE -> "Xác thực 2 bước";
+            case DEVICES -> "Chuyển đổi thiết bị";
             case DEVICE_SESSIONS -> "Thiết bị đang đăng nhập";
-            case DEVICE_SYNC -> "Đồng bộ";
+            case DEVICE_SYNC -> "Chuyển đổi thiết bị";
+            case DEVICE_SYNC_OTP -> "Chuyển đổi thiết bị";
+            case DEVICE_SYNC_PREPARING, DEVICE_SYNC_PROGRESS -> "Chuyển đổi thiết bị";
+            case DEVICE_SYNC_CONFIRMATION -> "Chuyển đổi thiết bị";
+            case DEVICE_SYNC_QR -> "Chuyển đổi thiết bị";
             case OVERVIEW -> "Hồ sơ";
         };
+    }
+
+    private final class ProfileSaveControl extends FrameLayout {
+        final ImageButton button;
+        final ProgressBar progress;
+
+        ProfileSaveControl() {
+            super(MainActivity.this);
+            button = new ImageButton(MainActivity.this);
+            button.setImageResource(R.drawable.ic_save_check);
+            button.setScaleType(ImageView.ScaleType.CENTER);
+            button.setPadding(0, 0, 0, 0);
+            button.setContentDescription("Lưu thay đổi");
+            android.util.TypedValue selectableBackground = new android.util.TypedValue();
+            if (getTheme().resolveAttribute(android.R.attr.selectableItemBackgroundBorderless,
+                    selectableBackground, true)) {
+                button.setBackgroundResource(selectableBackground.resourceId);
+            } else {
+                button.setBackgroundColor(Color.TRANSPARENT);
+            }
+            addView(button, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+            progress = new ProgressBar(MainActivity.this, null, android.R.attr.progressBarStyleSmall);
+            progress.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(Color.WHITE));
+            progress.setContentDescription("Đang lưu");
+            progress.setVisibility(View.GONE);
+            addView(progress, new FrameLayout.LayoutParams(Ui.dp(MainActivity.this, 24),
+                    Ui.dp(MainActivity.this, 24), Gravity.CENTER));
+            setReady(false);
+        }
+
+        void setReady(boolean ready) {
+            button.setEnabled(ready);
+            button.setAlpha(ready ? 1f : 0.5f);
+        }
+
+        void setLoading(boolean loading) {
+            setReady(!loading);
+            button.setVisibility(loading ? View.INVISIBLE : View.VISIBLE);
+            progress.setVisibility(loading ? View.VISIBLE : View.GONE);
+        }
     }
 
     private boolean isProfileFieldEditor(ProfileDestination destination) {
@@ -3436,8 +5821,14 @@ public final class MainActivity extends Activity {
         if (!profileDestinationHistory.isEmpty()) return profileDestinationHistory.peek();
         return switch (destination) {
             case EDIT_DISPLAY_NAME, EDIT_BIRTH_DATE, EDIT_GENDER, EDIT_BIO -> ProfileDestination.PERSONAL_INFO;
-            case UPDATE_PHONE, VERIFY_PHONE -> phoneVerificationReturnDestination;
-            case CHANGE_PASSWORD, DEVICE_SESSIONS, DEVICE_SYNC -> ProfileDestination.ACCOUNT_SECURITY;
+            case UPDATE_PHONE -> phoneUpdateReturnDestination;
+            case CHANGE_PASSWORD, DEVICE_SESSIONS, DEVICE_SYNC, DEVICE_SYNC_OTP,
+                    DEVICE_SYNC_PREPARING, DEVICE_SYNC_PROGRESS -> ProfileDestination.ACCOUNT_SECURITY;
+            case DEVICE_SYNC_CONFIRMATION -> ProfileDestination.DEVICE_SYNC;
+            case DEVICE_SYNC_QR -> ProfileDestination.DEVICE_SYNC_CONFIRMATION;
+            case TOTP_SETUP_INTRO, TOTP_DISABLE -> ProfileDestination.ACCOUNT_SECURITY;
+            case TOTP_SETUP_QR -> ProfileDestination.TOTP_SETUP_INTRO;
+            case TOTP_SETUP_OTP -> ProfileDestination.TOTP_SETUP_QR;
             default -> ProfileDestination.OVERVIEW;
         };
     }
@@ -3454,10 +5845,32 @@ public final class MainActivity extends Activity {
     }
 
     private void navigateBackFromProfileDestination() {
+        if (profileDestination == ProfileDestination.TOTP_SETUP_INTRO && setupTotpSecret != null) {
+            cancelPendingTotpSetup();
+            returnToProfileDestination(ProfileDestination.ACCOUNT_SECURITY);
+            return;
+        }
+        if (isDeviceSwitchSourceDestination(profileDestination)) {
+            returnToProfileDestination(sourceQrReturnDestination);
+            return;
+        }
         ProfileDestination previous = profileDestinationHistory.isEmpty()
                 ? profileBackDestination(profileDestination)
                 : profileDestinationHistory.pop();
+        if (profileDestination == ProfileDestination.DEVICE_SYNC_CONFIRMATION) {
+            selectedPendingDeviceSync = null;
+        }
         showProfileDestination(previous, ScreenDirection.BACK);
+    }
+
+    private void cancelPendingTotpSetup() {
+        boolean hasPendingSetup = setupTotpSecret != null;
+        setupTotpSecret = null;
+        setupTotpProvisioningUri = null;
+        if (hasPendingSetup && api != null) api.cancelTotpSetup(new ApiClient.Callback<>() {
+            @Override public void onSuccess(Void ignored) { }
+            @Override public void onFailure(ApiClient.ApiFailure failure) { }
+        });
     }
 
     private void returnToProfileDestination(ProfileDestination destination) {
@@ -3474,46 +5887,59 @@ public final class MainActivity extends Activity {
         showProfileDestination(destination);
     }
 
+    private boolean isTotpDestination(ProfileDestination destination) {
+        return destination == ProfileDestination.TOTP_SETUP_INTRO
+                || destination == ProfileDestination.TOTP_SETUP_QR
+                || destination == ProfileDestination.TOTP_SETUP_OTP
+                || destination == ProfileDestination.TOTP_DISABLE;
+    }
+
+    private boolean isDeviceSwitchSourceDestination(ProfileDestination destination) {
+        return destination == ProfileDestination.DEVICE_SYNC || destination == ProfileDestination.DEVICE_SYNC_OTP
+                || destination == ProfileDestination.DEVICE_SYNC_QR || destination == ProfileDestination.DEVICE_SYNC_PREPARING
+                || destination == ProfileDestination.DEVICE_SYNC_PROGRESS;
+    }
+
     private void renderPersonalInformation(LinearLayout content, Models.Profile loaded) {
-        FrameLayout avatar = createProfileAvatar(loaded, 112);
-        LinearLayout hero = Ui.column(this, 8);
+        FrameLayout avatar = createProfileAvatar(loaded, 128);
+        LinearLayout hero = Ui.column(this, 0);
         hero.setBackgroundColor(getColor(R.color.surface));
         hero.setGravity(Gravity.CENTER_HORIZONTAL);
         hero.setPadding(Ui.dp(this, 16), Ui.dp(this, 20), Ui.dp(this, 16), Ui.dp(this, 20));
-        hero.addView(avatar, new LinearLayout.LayoutParams(Ui.dp(this, 112), Ui.dp(this, 112)));
+        hero.addView(avatar, new LinearLayout.LayoutParams(Ui.dp(this, 128), Ui.dp(this, 128)));
         TextView name = Ui.titleSmall(this, loaded.displayName);
         name.setTextSize(24);
         name.setGravity(Gravity.CENTER);
         name.setMaxLines(1);
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        hero.addView(name, Ui.matchWidthWrap());
+        LinearLayout.LayoutParams nameParams = Ui.matchWidthWrap();
+        nameParams.topMargin = Ui.dp(this, 8);
+        hero.addView(name, nameParams);
         content.addView(hero, Ui.matchWidthWrap());
 
         LinearLayout details = Ui.column(this, 0);
         details.setBackgroundColor(getColor(R.color.surface));
         LinearLayout.LayoutParams detailsParams = Ui.matchWidthWrap();
-        detailsParams.topMargin = Ui.dp(this, 12);
+        detailsParams.topMargin = Ui.dp(this, 16);
         content.addView(details, detailsParams);
-        details.addView(personalInfoRow("Tên hiển thị", loaded.displayName, true,
+        details.addView(personalInfoRow("Tên hiển thị", loaded.displayName, true, 1,
                 () -> navigateToProfileDestination(ProfileDestination.EDIT_DISPLAY_NAME)), Ui.matchWidthWrap());
-        details.addView(personalInfoRow("Username", "@" + loaded.handle, true, null), Ui.matchWidthWrap());
-        details.addView(personalInfoRow("Email", loaded.email, true, null), Ui.matchWidthWrap());
-        String phoneValue = !loaded.pendingPhoneE164.isBlank()
-                ? "Đang chờ xác thực: " + loaded.pendingPhoneE164
-                : loaded.phoneE164.isBlank() ? "Chưa cập nhật" : loaded.phoneE164;
-        details.addView(personalInfoRow("Số điện thoại", phoneValue, true, () -> {
-            phoneVerificationReturnDestination = ProfileDestination.PERSONAL_INFO;
+        details.addView(personalInfoRow("Username", "@" + loaded.handle, true, 1, null), Ui.matchWidthWrap());
+        details.addView(personalInfoRow("Email", loaded.email, true, 1, null), Ui.matchWidthWrap());
+        String phoneValue = loaded.phoneE164.isBlank() ? "Chưa cập nhật" : loaded.phoneE164;
+        details.addView(personalInfoRow("Số điện thoại", phoneValue, true, 1, () -> {
+            phoneUpdateReturnDestination = ProfileDestination.PERSONAL_INFO;
             navigateToProfileDestination(ProfileDestination.UPDATE_PHONE);
         }), Ui.matchWidthWrap());
-        details.addView(personalInfoRow("Ngày sinh", profileBirthDateLabel(loaded.birthDate), true,
+        details.addView(personalInfoRow("Ngày sinh", profileBirthDateLabel(loaded.birthDate), true, 1,
                 () -> navigateToProfileDestination(ProfileDestination.EDIT_BIRTH_DATE)), Ui.matchWidthWrap());
-        details.addView(personalInfoRow("Giới tính", genderLabel(loaded.gender), true,
+        details.addView(personalInfoRow("Giới tính", genderLabel(loaded.gender), true, 1,
                 () -> navigateToProfileDestination(ProfileDestination.EDIT_GENDER)), Ui.matchWidthWrap());
         details.addView(personalInfoBioRow(loaded.bio,
                 () -> navigateToProfileDestination(ProfileDestination.EDIT_BIO)), Ui.matchWidthWrap());
     }
 
-    private View personalInfoRow(String label, String value, boolean showDivider, Runnable action) {
+    private View personalInfoRow(String label, String value, boolean showDivider, int maxValueLines, Runnable action) {
         LinearLayout column = Ui.column(this, 0);
         LinearLayout row = Ui.row(this, 12);
         if (action != null) {
@@ -3527,13 +5953,14 @@ public final class MainActivity extends Activity {
             row.setOnClickListener(view -> action.run());
         }
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(Ui.dp(this, 20), Ui.dp(this, 16), Ui.dp(this, 20), Ui.dp(this, 16));
-        row.setMinimumHeight(Ui.dp(this, 60));
+        row.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
+        row.setMinimumHeight(Ui.dp(this, 64));
         TextView labelView = Ui.muted(this, label);
-        row.addView(labelView, new LinearLayout.LayoutParams(Ui.dp(this, 112), ViewGroup.LayoutParams.WRAP_CONTENT));
+        labelView.setTextSize(16);
+        row.addView(labelView, new LinearLayout.LayoutParams(Ui.dp(this, 128), ViewGroup.LayoutParams.WRAP_CONTENT));
         TextView valueView = Ui.body(this, value == null || value.isBlank() ? "Chưa cập nhật" : value);
         valueView.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        valueView.setMaxLines(2);
+        valueView.setMaxLines(maxValueLines);
         valueView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         row.addView(valueView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         column.addView(row, Ui.matchWidthWrap());
@@ -3542,42 +5969,64 @@ public final class MainActivity extends Activity {
     }
 
     private View personalInfoBioRow(String bio, Runnable action) {
-        LinearLayout column = Ui.column(this, 0);
-        android.util.TypedValue selectableBackground = new android.util.TypedValue();
-        if (getTheme().resolveAttribute(android.R.attr.selectableItemBackground,
-                selectableBackground, true)) {
-            column.setBackgroundResource(selectableBackground.resourceId);
+        LinearLayout section = Ui.column(this, 0);
+        section.setBackgroundColor(getColor(R.color.surface));
+        section.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
+        section.setMinimumHeight(Ui.dp(this, 64));
+        if (action != null) {
+            android.util.TypedValue selectableBackground = new android.util.TypedValue();
+            if (getTheme().resolveAttribute(android.R.attr.selectableItemBackground,
+                    selectableBackground, true)) {
+                section.setBackgroundResource(selectableBackground.resourceId);
+            }
+            section.setClickable(true);
+            section.setFocusable(true);
+            section.setOnClickListener(view -> action.run());
         }
-        column.setClickable(true);
-        column.setFocusable(true);
-        column.setOnClickListener(view -> action.run());
-        column.setPadding(Ui.dp(this, 20), Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16));
-        TextView label = Ui.muted(this, "Giới thiệu");
-        label.setOnClickListener(view -> action.run());
-        column.addView(label, Ui.matchWidthWrap());
 
-        ScrollView bioScroll = new ScrollView(this);
-        hideScrollbars(bioScroll);
-        bioScroll.setFillViewport(false);
-        bioScroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
-        TextView value = Ui.body(this, bio == null || bio.isBlank() ? "Chưa có" : bio);
-        value.setGravity(Gravity.START | Gravity.TOP);
-        value.setOnClickListener(view -> action.run());
-        bioScroll.addView(value, Ui.matchWidthWrap());
-        bioScroll.setOnClickListener(view -> action.run());
-        LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 88));
-        scrollParams.topMargin = Ui.dp(this, 8);
-        column.addView(bioScroll, scrollParams);
-        addProfileDivider(column);
-        return column;
+        TextView label = Ui.body(this, "Giới thiệu");
+        label.setTextColor(getColor(R.color.muted_ink));
+        section.addView(label, Ui.matchWidthWrap());
+
+        TextView value = Ui.body(this, bio == null || bio.isBlank() ? "Chưa cập nhật" : bio);
+        value.setGravity(Gravity.TOP | Gravity.START);
+        value.setMinLines(4);
+        value.setMaxLines(4);
+        value.setMovementMethod(android.text.method.ScrollingMovementMethod.getInstance());
+        value.setVerticalScrollBarEnabled(false);
+        value.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+        LinearLayout.LayoutParams valueParams = Ui.matchWidthWrap();
+        valueParams.topMargin = Ui.dp(this, 8);
+        section.addView(value, valueParams);
+        if (action != null) value.setOnClickListener(view -> action.run());
+        value.setOnTouchListener((view, event) -> {
+            int actionMasked = event.getActionMasked();
+            if (actionMasked == android.view.MotionEvent.ACTION_DOWN
+                    && (view.canScrollVertically(-1) || view.canScrollVertically(1))) {
+                requestProfileBioDisallowIntercept(view, true);
+            } else if (actionMasked == android.view.MotionEvent.ACTION_UP
+                    || actionMasked == android.view.MotionEvent.ACTION_CANCEL) {
+                requestProfileBioDisallowIntercept(view, false);
+            }
+            return false;
+        });
+        return section;
+    }
+
+    private void requestProfileBioDisallowIntercept(View view, boolean disallow) {
+        android.view.ViewParent parent = view.getParent();
+        while (parent != null) {
+            parent.requestDisallowInterceptTouchEvent(disallow);
+            if (parent instanceof View parentView) parent = parentView.getParent();
+            else break;
+        }
     }
 
     private void renderProfileFieldEditor(
             LinearLayout content,
             Models.Profile loaded,
             ProfileDestination destination,
-            Button saveButton,
+            ProfileSaveControl saveButton,
             Runnable[] saveAction) {
         switch (destination) {
             case EDIT_DISPLAY_NAME -> {
@@ -3636,6 +6085,11 @@ public final class MainActivity extends Activity {
                 String[] values = {"MALE", "FEMALE"};
                 String[] labels = {"Nam", "Nữ"};
                 String[] selectedGender = {loaded.gender};
+                int selectedOptionColor = getColor(R.color.primary_soft);
+                int defaultOptionColor = getColor(R.color.surface);
+                int[] optionBackgroundColors = new int[values.length];
+                android.animation.ValueAnimator[] optionBackgroundAnimators =
+                        new android.animation.ValueAnimator[values.length];
                 RadioGroup group = new RadioGroup(this);
                 group.setOrientation(LinearLayout.VERTICAL);
                 group.setBackgroundColor(getColor(R.color.surface));
@@ -3650,7 +6104,8 @@ public final class MainActivity extends Activity {
                     option.setCompoundDrawablePadding(Ui.dp(this, 12));
                     option.setId(View.generateViewId());
                     boolean isSelected = values[index].equals(selectedGender[0]);
-                    option.setBackgroundColor(getColor(isSelected ? R.color.primary_soft : R.color.surface));
+                    optionBackgroundColors[index] = isSelected ? selectedOptionColor : defaultOptionColor;
+                    option.setBackgroundColor(optionBackgroundColors[index]);
                     option.setCompoundDrawablesRelativeWithIntrinsicBounds(
                             0, 0, isSelected ? R.drawable.ic_check_mark : 0, 0);
                     option.setChecked(isSelected);
@@ -3662,14 +6117,39 @@ public final class MainActivity extends Activity {
                 group.setOnCheckedChangeListener((radioGroup, checkedId) -> {
                     RadioButton selected = radioGroup.findViewById(checkedId);
                     if (selected != null) selectedGender[0] = (String) selected.getTag();
+                    int optionIndex = 0;
                     for (int index = 0; index < radioGroup.getChildCount(); index++) {
                         View child = radioGroup.getChildAt(index);
                         if (child instanceof RadioButton option) {
+                            int animationIndex = optionIndex++;
                             boolean isSelected = option.getId() == checkedId;
-                            option.setBackgroundColor(getColor(isSelected
-                                    ? R.color.primary_soft : R.color.surface));
+                            int targetColor = isSelected ? selectedOptionColor : defaultOptionColor;
+                            if (optionBackgroundAnimators[animationIndex] != null) {
+                                optionBackgroundAnimators[animationIndex].cancel();
+                            }
+                            android.animation.ValueAnimator backgroundAnimator =
+                                    android.animation.ValueAnimator.ofObject(
+                                            new android.animation.ArgbEvaluator(),
+                                            optionBackgroundColors[animationIndex], targetColor);
+                            backgroundAnimator.setDuration(180);
+                            backgroundAnimator.setInterpolator(
+                                    new android.view.animation.DecelerateInterpolator());
+                            backgroundAnimator.addUpdateListener(animation -> {
+                                int color = (int) animation.getAnimatedValue();
+                                optionBackgroundColors[animationIndex] = color;
+                                option.setBackgroundColor(color);
+                            });
+                            optionBackgroundAnimators[animationIndex] = backgroundAnimator;
+                            backgroundAnimator.start();
                             option.setCompoundDrawablesRelativeWithIntrinsicBounds(
                                     0, 0, isSelected ? R.drawable.ic_check_mark : 0, 0);
+                            option.animate().cancel();
+                            option.setAlpha(isSelected ? 0.84f : 1f);
+                            if (isSelected) {
+                                option.animate().alpha(1f).setDuration(180)
+                                        .setInterpolator(new android.view.animation.DecelerateInterpolator())
+                                        .start();
+                            }
                         }
                     }
                 });
@@ -3697,7 +6177,7 @@ public final class MainActivity extends Activity {
                 bioViewport.setBackgroundColor(getColor(R.color.surface));
                 bioViewport.addView(bio, new ScrollView.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-                TextView characterCount = Ui.muted(this, bio.length() + "/280");
+                TextView characterCount = Ui.muted(this, profileBioCharacterCount(bio.getText()));
                 characterCount.setGravity(Gravity.END);
                 characterCount.setBackgroundColor(getColor(R.color.surface));
                 characterCount.setPadding(Ui.dp(this, 20), Ui.dp(this, 4),
@@ -3709,7 +6189,7 @@ public final class MainActivity extends Activity {
                 bio.addTextChangedListener(new TextWatcher() {
                     @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
                     @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
-                        characterCount.setText(bio.length() + "/280");
+                        characterCount.setText(profileBioCharacterCount(s));
                     }
                     @Override public void afterTextChanged(Editable editable) { }
                 });
@@ -3718,7 +6198,11 @@ public final class MainActivity extends Activity {
             }
             default -> { }
         }
-        saveButton.setEnabled(saveAction[0] != null);
+        saveButton.setReady(saveAction[0] != null);
+    }
+
+    private String profileBioCharacterCount(CharSequence text) {
+        return text.length() + "/280";
     }
 
     private EditText createFlatProfileInput(String hint, int inputType) {
@@ -3746,14 +6230,66 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 72));
     }
 
+    private LinearLayout.LayoutParams profilePasswordInputParams() {
+        return new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 64));
+    }
+
+    private FrameLayout createProfilePasswordField(EditText input) {
+        input.setPadding(Ui.dp(this, 20), Ui.dp(this, 8), Ui.dp(this, 60), Ui.dp(this, 8));
+
+        FrameLayout container = new FrameLayout(this);
+        container.addView(input, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        ImageButton toggle = new ImageButton(this);
+        toggle.setImageResource(R.drawable.ic_visibility);
+        toggle.setContentDescription("Hiện mật khẩu");
+        toggle.setBackgroundResource(R.drawable.bg_auth_toggle);
+        toggle.setBackgroundTintList(null);
+        toggle.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        toggle.setFocusable(true);
+        toggle.setFocusableInTouchMode(false);
+        FrameLayout.LayoutParams toggleParams = new FrameLayout.LayoutParams(
+                Ui.dp(this, 48), Ui.dp(this, 48), Gravity.END | Gravity.CENTER_VERTICAL);
+        toggleParams.setMarginEnd(Ui.dp(this, 4));
+        container.addView(toggle, toggleParams);
+
+        boolean[] passwordVisible = {false};
+        toggle.setOnClickListener(view -> {
+            boolean showPassword = !passwordVisible[0];
+            int selectionStart = input.getSelectionStart();
+            int selectionEnd = input.getSelectionEnd();
+            input.setTransformationMethod(showPassword
+                    ? HideReturnsTransformationMethod.getInstance()
+                    : PasswordTransformationMethod.getInstance());
+            int textLength = input.length();
+            if (selectionStart >= 0 && selectionEnd >= 0) {
+                input.setSelection(Math.min(selectionStart, textLength), Math.min(selectionEnd, textLength));
+            }
+            passwordVisible[0] = showPassword;
+            toggle.setImageResource(showPassword
+                    ? R.drawable.ic_visibility_off : R.drawable.ic_visibility);
+            toggle.setContentDescription(showPassword ? "Ẩn mật khẩu" : "Hiện mật khẩu");
+            toggle.setSelected(showPassword);
+            input.requestFocus();
+            InputMethodManager inputMethodManager =
+                    (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (inputMethodManager != null) {
+                inputMethodManager.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT);
+            }
+        });
+        return container;
+    }
+
     private void saveProfileField(
             ProfileDestination destination,
             String value,
             String successMessage,
-            Button saveButton) {
+            ProfileSaveControl saveButton) {
         String accountId = currentAccountId();
         long generation = accountId == null ? -1 : chatRepository.generationForAccount(accountId);
-        setLoading(saveButton, true, "Đang lưu…");
+        saveButton.setLoading(true);
         api.updateProfile(profileApiField(destination), value, new ApiClient.Callback<>() {
             @Override
             public void onSuccess(Models.Profile updated) {
@@ -3768,7 +6304,7 @@ public final class MainActivity extends Activity {
             public void onFailure(ApiClient.ApiFailure failure) {
                 if (profileDestination != destination || accountId == null
                         || !accountId.equals(currentAccountId())) return;
-                setLoading(saveButton, false, "LƯU");
+                saveButton.setLoading(false);
                 showProfileSaveFailure(failure);
                 handleAuthFailure(failure);
             }
@@ -3806,318 +6342,694 @@ public final class MainActivity extends Activity {
     }
 
     private void renderAccountSecurity(LinearLayout content, Models.Profile loaded) {
-        content.addView(profileSectionHeading("Phương thức đăng nhập"), Ui.matchWidthWrap());
+        content.addView(listSectionHeading("Phương thức đăng nhập"), Ui.matchWidthWrap());
         LinearLayout loginMethods = Ui.column(this, 0);
         loginMethods.setBackgroundColor(getColor(R.color.surface));
         loginMethods.addView(profileSecurityStatusRow("Email",
                 loaded.email),
                 Ui.matchWidthWrap());
         addProfileDivider(loginMethods);
-        String phoneStatus = !loaded.pendingPhoneE164.isBlank()
-                ? "Đang chờ xác thực: " + loaded.pendingPhoneE164
-                : loaded.phoneE164.isBlank() ? "Chưa cập nhật"
-                : loaded.phoneVerified ? loaded.phoneE164 : "Chưa xác thực: " + loaded.phoneE164;
+        String phoneStatus = loaded.phoneE164.isBlank() ? "Chưa cập nhật" : loaded.phoneE164;
         loginMethods.addView(profileSecurityStatusActionRow("Điện thoại", phoneStatus, () -> {
-            phoneVerificationReturnDestination = ProfileDestination.ACCOUNT_SECURITY;
+            phoneUpdateReturnDestination = ProfileDestination.ACCOUNT_SECURITY;
             navigateToProfileDestination(ProfileDestination.UPDATE_PHONE);
         }), Ui.matchWidthWrap());
         content.addView(loginMethods, Ui.matchWidthWrap());
 
-        content.addView(profileSectionHeading("Mật khẩu và thiết bị"), Ui.matchWidthWrap());
+        content.addView(listSectionHeading("Mật khẩu và thiết bị"), Ui.matchWidthWrap());
         LinearLayout securityActions = Ui.column(this, 0);
         securityActions.setBackgroundColor(getColor(R.color.surface));
         View changePasswordRow = profileActionRow(R.drawable.ic_security, "Đổi mật khẩu",
-                "", () -> navigateToProfileDestination(ProfileDestination.CHANGE_PASSWORD));
-        changePasswordRow.setMinimumHeight(Ui.dp(this, 72));
+                "", this::beginPasswordChange, 64);
         securityActions.addView(changePasswordRow, Ui.matchWidthWrap());
         addProfileDivider(securityActions);
-        View activeDevicesRow = profileActionRow(R.drawable.ic_devices, "Thiết bị đang đăng nhập",
-                "", () -> navigateToProfileDestination(ProfileDestination.DEVICE_SESSIONS));
-        activeDevicesRow.setMinimumHeight(Ui.dp(this, 72));
-        securityActions.addView(activeDevicesRow, Ui.matchWidthWrap());
+        View totpRow = createTotpStatusActionRow();
+        securityActions.addView(totpRow, Ui.matchWidthWrap());
         addProfileDivider(securityActions);
-        TextView pendingSyncCount = Ui.titleSmall(this, "");
-        pendingSyncCount.setVisibility(View.GONE);
-        View syncRow = profileCountActionRow(R.drawable.ic_sync, "Đồng bộ", pendingSyncCount,
-                () -> navigateToProfileDestination(ProfileDestination.DEVICE_SYNC));
+        View syncRow = profileActionRow(R.drawable.ic_sync, "Chuyển đổi thiết bị", "",
+                this::beginDeviceSwitchQrChallenge, 64);
         securityActions.addView(syncRow, Ui.matchWidthWrap());
+        addProfileDivider(securityActions);
+        securityActions.addView(profileLogoutActionRow(), Ui.matchWidthWrap());
         content.addView(securityActions, Ui.matchWidthWrap());
 
-        api.pendingDeviceSyncRequests(new ApiClient.Callback<>() {
+    }
+
+    private View createTotpStatusActionRow() {
+        LinearLayout row = Ui.row(this, 0);
+        android.util.TypedValue selectableBackground = new android.util.TypedValue();
+        if (getTheme().resolveAttribute(android.R.attr.selectableItemBackground,
+                selectableBackground, true)) {
+            row.setBackgroundResource(selectableBackground.resourceId);
+        }
+        row.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
+        row.setMinimumHeight(Ui.dp(this, 64));
+        row.setClickable(false);
+        row.setFocusable(false);
+
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(R.drawable.ic_totp_status);
+        icon.setColorFilter(getColor(R.color.primary));
+        icon.setContentDescription(null);
+        icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        row.addView(icon, new LinearLayout.LayoutParams(Ui.dp(this, 28), Ui.dp(this, 28)));
+
+        LinearLayout labels = Ui.column(this, 4);
+        TextView title = Ui.titleSmall(this, "Xác thực 2 bước");
+        title.setTextSize(16);
+        labels.addView(title, Ui.matchWidthWrap());
+        LinearLayout.LayoutParams labelsParams = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        labelsParams.leftMargin = Ui.dp(this, 20);
+        row.addView(labels, labelsParams);
+        TextView arrow = Ui.muted(this, "›");
+        arrow.setTextSize(28);
+        arrow.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        row.addView(arrow, Ui.wrap());
+        row.setContentDescription("Xác thực 2 bước, đang tải trạng thái");
+        loadTotpStatus(row);
+        return row;
+    }
+
+    private void loadTotpStatus(LinearLayout row) {
+        row.setClickable(false);
+        row.setFocusable(false);
+        row.setOnClickListener(null);
+        api.totpEnabled(new ApiClient.Callback<>() {
             @Override
-            public void onSuccess(List<Models.PendingDeviceSync> requests) {
-                if (profileDestination != ProfileDestination.ACCOUNT_SECURITY) return;
-                int count = requests.size();
-                pendingSyncCount.setText(count == 0 ? "" : Integer.toString(count));
-                pendingSyncCount.setVisibility(count == 0 ? View.GONE : View.VISIBLE);
-                syncRow.setContentDescription(count == 0 ? "Đồng bộ"
-                        : "Đồng bộ, " + count + " yêu cầu đang chờ");
+            public void onSuccess(Boolean enabled) {
+                if (profileDestination != ProfileDestination.ACCOUNT_SECURITY || isFinishing()) return;
+                row.setClickable(true);
+                row.setFocusable(true);
+                row.setContentDescription("Xác thực 2 bước, "
+                        + (Boolean.TRUE.equals(enabled) ? "đã bật" : "chưa bật"));
+                row.setOnClickListener(view -> navigateToProfileDestination(Boolean.TRUE.equals(enabled)
+                        ? ProfileDestination.TOTP_DISABLE : ProfileDestination.TOTP_SETUP_INTRO));
             }
 
             @Override
             public void onFailure(ApiClient.ApiFailure failure) {
+                if (profileDestination != ProfileDestination.ACCOUNT_SECURITY || isFinishing()) return;
+                row.setClickable(true);
+                row.setFocusable(true);
+                row.setOnClickListener(view -> loadTotpStatus(row));
+                row.setContentDescription("Xác thực 2 bước, chạm để tải lại trạng thái");
+                showFailureToast(failure);
+                handleAuthFailure(failure);
+            }
+        });
+    }
+
+    private void renderTotpSetupIntro(LinearLayout content) {
+        content.setGravity(Gravity.CENTER_HORIZONTAL);
+        content.setBackgroundColor(getColor(R.color.surface));
+        content.setPadding(Ui.dp(this, 20), Ui.dp(this, 20), Ui.dp(this, 20), Ui.dp(this, 20));
+
+        FrameLayout panel = new FrameLayout(this);
+        content.addView(panel, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+
+        LinearLayout introduction = Ui.column(this, 0);
+        introduction.setGravity(Gravity.CENTER_HORIZONTAL);
+        FrameLayout.LayoutParams introductionParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        panel.addView(introduction, introductionParams);
+
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.ic_totp_setup_logo);
+        logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        logo.setContentDescription("Biểu tượng khóa bảo mật tài khoản");
+        introduction.addView(logo,
+                new LinearLayout.LayoutParams(Ui.dp(this, 256), Ui.dp(this, 256)));
+
+        TextView description = Ui.body(this,
+                "Dùng Google Authenticator hoặc ứng dụng TOTP\ntương ứng để tạo mã OTP.");
+        description.setGravity(Gravity.CENTER);
+        introduction.addView(description, Ui.marginTop(this, Ui.matchWidthWrap(), 20));
+
+        Button continueButton = Ui.primaryButton(this, "Bước tiếp theo");
+        FrameLayout.LayoutParams continueParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+        panel.addView(continueButton, continueParams);
+        continueButton.setOnClickListener(view -> showTotpReauthenticationDialog());
+    }
+
+    private void showTotpReauthenticationDialog() {
+        AuthPasswordField passwordField = createAuthPasswordField("Nhập mật khẩu hiện tại");
+        EditText currentPassword = passwordField.input;
+        currentPassword.setAutofillHints(View.AUTOFILL_HINT_PASSWORD);
+
+        LinearLayout dialogContent = Ui.column(this, 0);
+        dialogContent.setPadding(Ui.dp(this, 24), Ui.dp(this, 24),
+                Ui.dp(this, 24), Ui.dp(this, 20));
+        TextView dialogTitle = Ui.titleSmall(this, "Xác nhận mật khẩu");
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            dialogTitle.setAccessibilityHeading(true);
+        }
+        dialogContent.addView(dialogTitle, Ui.matchWidthWrap());
+        dialogContent.addView(passwordField.container,
+                Ui.marginTop(this, Ui.matchWidthWrap(), 16));
+
+        LinearLayout actions = Ui.row(this, 12);
+        Button cancelButton = Ui.authSecondaryButton(this, "Huỷ");
+        Button continueButton = Ui.authPrimaryButton(this, "Tiếp tục");
+        cancelButton.setMinHeight(Ui.dp(this, 56));
+        continueButton.setMinHeight(Ui.dp(this, 56));
+        continueButton.setTextSize(16);
+        LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(0,
+                Ui.dp(this, 56), 1f);
+        LinearLayout.LayoutParams continueParams = new LinearLayout.LayoutParams(0,
+                Ui.dp(this, 56), 1f);
+        continueParams.leftMargin = Ui.dp(this, 12);
+        actions.addView(cancelButton, cancelParams);
+        actions.addView(continueButton, continueParams);
+        dialogContent.addView(actions, Ui.marginTop(this, Ui.matchWidthWrap(), 20));
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setView(dialogContent)
+                .create();
+        cancelButton.setOnClickListener(view -> dialog.dismiss());
+        continueButton.setOnClickListener(view -> {
+            String password = currentPassword.getText().toString();
+            if (password.isBlank()) {
+                showToast("Nhập mật khẩu hiện tại.");
+                return;
+            }
+            setLoading(continueButton, true, "Đang xác minh…");
+            cancelButton.setEnabled(false);
+            currentPassword.setEnabled(false);
+            dialog.setCancelable(false);
+            dialog.setCanceledOnTouchOutside(false);
+            api.beginTotpSetup(password, new ApiClient.Callback<>() {
+                @Override
+                public void onSuccess(ApiClient.TotpSetup setup) {
+                    if (!dialog.isShowing()
+                            || profileDestination != ProfileDestination.TOTP_SETUP_INTRO
+                            || isFinishing()) return;
+                    dialog.dismiss();
+                    setupTotpSecret = setup.secret();
+                    setupTotpProvisioningUri = setup.provisioningUri();
+                    navigateToProfileDestination(ProfileDestination.TOTP_SETUP_QR);
+                }
+
+                @Override
+                public void onFailure(ApiClient.ApiFailure failure) {
+                    if (!dialog.isShowing()) return;
+                    setLoading(continueButton, false, "Tiếp tục");
+                    cancelButton.setEnabled(true);
+                    currentPassword.setEnabled(true);
+                    dialog.setCancelable(true);
+                    dialog.setCanceledOnTouchOutside(true);
+                    if ("CURRENT_PASSWORD_INCORRECT".equals(failure.code())) {
+                        showToast("Mật khẩu hiện tại chưa đúng.");
+                    } else {
+                        showFailureToast(failure);
+                        handleAuthFailure(failure);
+                    }
+                }
+            });
+        });
+        dialog.setOnShowListener(ignored -> {
+            if (dialog.getWindow() != null) {
+                dialog.getWindow().setBackgroundDrawableResource(R.drawable.bg_auth_card);
+            }
+        });
+        dialog.show();
+    }
+
+    private void renderTotpSetupQr(LinearLayout content) {
+        content.setBackgroundColor(getColor(R.color.surface));
+        content.setGravity(Gravity.CENTER_HORIZONTAL);
+        content.setPadding(Ui.dp(this, 16), Ui.dp(this, 16), Ui.dp(this, 16), Ui.dp(this, 16));
+        if (setupTotpSecret == null || setupTotpProvisioningUri == null) {
+            content.addView(Ui.body(this, "Mã thiết lập đã hết hạn. Hãy bắt đầu lại."), Ui.matchWidthWrap());
+            Button restart = Ui.primaryButton(this, "Thiết lập lại");
+            content.addView(restart, Ui.marginTop(this, Ui.matchWidthWrap(), 16));
+            restart.setOnClickListener(view -> returnToProfileDestination(ProfileDestination.TOTP_SETUP_INTRO));
+            return;
+        }
+        ImageView qr = new ImageView(this);
+        qr.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        qr.setContentDescription("Mã QR để thiết lập ứng dụng xác thực");
+        try {
+            EnumMap<EncodeHintType, Object> hints = new EnumMap<>(EncodeHintType.class);
+            hints.put(EncodeHintType.MARGIN, 1);
+            hints.put(EncodeHintType.ERROR_CORRECTION, ErrorCorrectionLevel.M);
+            BitMatrix matrix = new QRCodeWriter().encode(setupTotpProvisioningUri,
+                    BarcodeFormat.QR_CODE, 560, 560, hints);
+            Bitmap bitmap = Bitmap.createBitmap(matrix.getWidth(), matrix.getHeight(), Bitmap.Config.ARGB_8888);
+            for (int x = 0; x < matrix.getWidth(); x++) {
+                for (int y = 0; y < matrix.getHeight(); y++) {
+                    bitmap.setPixel(x, y, matrix.get(x, y) ? Color.BLACK : Color.WHITE);
+                }
+            }
+            qr.setImageBitmap(bitmap);
+        } catch (WriterException | RuntimeException exception) {
+            showToast("Không thể tạo mã QR. Hãy thử lại.");
+        }
+
+        RelativeLayout qrStage = new RelativeLayout(this);
+        qrStage.setBackgroundColor(getColor(R.color.surface));
+        qrStage.setMinimumHeight(Ui.dp(this, 520));
+
+        FrameLayout qrFrame = new FrameLayout(this);
+        qrFrame.setId(View.generateViewId());
+        qrFrame.setBackgroundResource(R.drawable.bg_auth_setup_surface);
+        qrFrame.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
+        qrFrame.addView(qr, new FrameLayout.LayoutParams(
+                Ui.dp(this, 256), Ui.dp(this, 256), Gravity.CENTER));
+        RelativeLayout.LayoutParams qrFrameParams = new RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        qrFrameParams.addRule(RelativeLayout.CENTER_IN_PARENT);
+        qrStage.addView(qrFrame, qrFrameParams);
+
+        TextView instructions = Ui.body(this, "Quét mã bằng ứng dụng xác thực");
+        instructions.setTextSize(20);
+        instructions.setGravity(Gravity.CENTER);
+        RelativeLayout.LayoutParams instructionsParams = new RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        instructionsParams.addRule(RelativeLayout.ABOVE, qrFrame.getId());
+        instructionsParams.addRule(RelativeLayout.CENTER_HORIZONTAL);
+        instructionsParams.leftMargin = Ui.dp(this, 20);
+        instructionsParams.rightMargin = Ui.dp(this, 20);
+        instructionsParams.bottomMargin = Ui.dp(this, 16);
+        qrStage.addView(instructions, instructionsParams);
+
+        TextView manualKeyInstructions = Ui.body(this, "Hoặc nhập khóa thiết lập");
+        manualKeyInstructions.setTextColor(getColor(R.color.muted_ink));
+        manualKeyInstructions.setTextSize(16);
+        manualKeyInstructions.setGravity(Gravity.CENTER);
+        manualKeyInstructions.setId(View.generateViewId());
+        RelativeLayout.LayoutParams manualKeyInstructionsParams = new RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        manualKeyInstructionsParams.addRule(RelativeLayout.BELOW, qrFrame.getId());
+        manualKeyInstructionsParams.addRule(RelativeLayout.CENTER_HORIZONTAL);
+        manualKeyInstructionsParams.topMargin = Ui.dp(this, 16);
+        qrStage.addView(manualKeyInstructions, manualKeyInstructionsParams);
+
+        LinearLayout keyPanel = Ui.row(this, 0);
+        keyPanel.setGravity(Gravity.CENTER_VERTICAL);
+        keyPanel.setBackgroundResource(R.drawable.bg_auth_setup_surface);
+        keyPanel.setPadding(Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 8));
+        TextView key = Ui.titleSmall(this, formatTotpSecret(setupTotpSecret));
+        key.setTypeface(android.graphics.Typeface.MONOSPACE);
+        key.setTextSize(12);
+        key.setGravity(Gravity.CENTER);
+        key.setContentDescription("Khóa thiết lập TOTP");
+        keyPanel.addView(key, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        ImageButton copy = new ImageButton(this);
+        copy.setImageResource(R.drawable.ic_copy);
+        copy.setColorFilter(getColor(R.color.primary));
+        copy.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        copy.setBackgroundResource(R.drawable.bg_auth_copy_button);
+        copy.setPadding(0, 0, 0, 0);
+        copy.setContentDescription("Sao chép khóa thiết lập");
+        LinearLayout.LayoutParams copyParams = new LinearLayout.LayoutParams(
+                Ui.dp(this, 48), Ui.dp(this, 48));
+        keyPanel.addView(copy, copyParams);
+        copy.setOnClickListener(view -> {
+            if (copySensitiveText("Khóa thiết lập", setupTotpSecret)) {
+                showToast("Đã sao chép khóa thiết lập.");
+            }
+        });
+        RelativeLayout.LayoutParams keyParams = new RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        keyParams.addRule(RelativeLayout.BELOW, manualKeyInstructions.getId());
+        keyParams.addRule(RelativeLayout.CENTER_HORIZONTAL);
+        keyParams.topMargin = Ui.dp(this, 16);
+        qrStage.addView(keyPanel, keyParams);
+
+        FrameLayout panel = new FrameLayout(this);
+        content.addView(panel, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        ScrollView qrScroll = new ScrollView(this);
+        hideScrollbars(qrScroll);
+        qrScroll.setFillViewport(true);
+        FrameLayout.LayoutParams qrContentParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        qrContentParams.bottomMargin = Ui.dp(this, 56);
+        panel.addView(qrScroll, qrContentParams);
+        qrScroll.addView(qrStage, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        Button next = Ui.primaryButton(this, "Tiếp tục");
+        FrameLayout.LayoutParams nextParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+        panel.addView(next, nextParams);
+        next.setOnClickListener(view -> navigateToProfileDestination(ProfileDestination.TOTP_SETUP_OTP));
+    }
+
+    private String formatTotpSecret(String secret) {
+        StringBuilder formatted = new StringBuilder(secret.length() + secret.length() / 4);
+        for (int index = 0; index < secret.length(); index++) {
+            if (index > 0 && index % 4 == 0) formatted.append(' ');
+            formatted.append(secret.charAt(index));
+        }
+        return formatted.toString();
+    }
+
+    private void renderTotpSetupOtp(LinearLayout content) {
+        content.setGravity(Gravity.CENTER_HORIZONTAL);
+        content.setPadding(Ui.dp(this, 24), Ui.dp(this, 32), Ui.dp(this, 24), Ui.dp(this, 24));
+        if (setupTotpSecret == null) {
+            content.addView(Ui.body(this, "Mã thiết lập đã hết hạn. Hãy bắt đầu lại."), Ui.matchWidthWrap());
+            return;
+        }
+        TextView instructions = Ui.body(this, "Nhập mã đang hiển thị trong ứng dụng xác thực.");
+        instructions.setGravity(Gravity.CENTER);
+        content.addView(instructions, Ui.matchWidthWrap());
+        FrameLayout field = new FrameLayout(this);
+        EditText code = createEmailOtpCodeInput(field);
+        code.setContentDescription("Mã xác thực gồm 6 chữ số");
+        content.addView(field, Ui.marginTop(this, Ui.matchWidthWrap(), 24));
+        Button confirm = Ui.primaryButton(this, "Xác nhận và bật");
+        content.addView(confirm, Ui.marginTop(this, Ui.matchWidthWrap(), 20));
+        confirm.setOnClickListener(view -> {
+            String value = code.getText().toString().trim();
+            if (!value.matches("[0-9]{6}")) {
+                showToast("Nhập mã xác thực gồm 6 chữ số.");
+                return;
+            }
+            setLoading(confirm, true, "Đang xác minh…");
+            api.confirmTotpSetup(value, new ApiClient.Callback<>() {
+                @Override
+                public void onSuccess(Void ignored) {
+                    if (profileDestination != ProfileDestination.TOTP_SETUP_OTP || isFinishing()) return;
+                    setupTotpSecret = null;
+                    setupTotpProvisioningUri = null;
+                    returnToProfileDestination(ProfileDestination.ACCOUNT_SECURITY);
+                    showToast("Xác thực 2 bước đã bật");
+                }
+
+                @Override
+                public void onFailure(ApiClient.ApiFailure failure) {
+                    if (profileDestination != ProfileDestination.TOTP_SETUP_OTP) return;
+                    setLoading(confirm, false, "Xác nhận và bật");
+                    if ("TOTP_CODE_INVALID".equals(failure.code())) {
+                        showToast("Mã chưa đúng hoặc đã hết hạn. Hãy thử mã mới nhất.");
+                    } else {
+                        showFailureToast(failure);
+                        handleAuthFailure(failure);
+                    }
+                }
+            });
+        });
+    }
+
+    private void renderTotpDisable(LinearLayout content) {
+        TextView explanation = Ui.body(this,
+                "Nhập mật khẩu và mã xác thực để tắt lớp bảo vệ này.");
+        explanation.setPadding(Ui.dp(this, 20), Ui.dp(this, 20), Ui.dp(this, 20), Ui.dp(this, 12));
+        content.addView(explanation, Ui.matchWidthWrap());
+        EditText password = createFlatProfileInput("Mật khẩu hiện tại",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        EditText code = createFlatProfileInput("Mã 6 số trong ứng dụng", InputType.TYPE_CLASS_NUMBER);
+        code.setFilters(new InputFilter[]{new InputFilter.LengthFilter(6)});
+        content.addView(password, profileTallInputParams());
+        addProfileDivider(content);
+        content.addView(code, profileTallInputParams());
+        Button disable = Ui.primaryButton(this, "Tắt xác minh 2 bước");
+        LinearLayout.LayoutParams disableParams = Ui.matchWidthWrap();
+        disableParams.setMargins(Ui.dp(this, 20), Ui.dp(this, 20), Ui.dp(this, 20), 0);
+        content.addView(disable, disableParams);
+        disable.setOnClickListener(view -> {
+            String passwordValue = password.getText().toString();
+            String codeValue = code.getText().toString().trim();
+            if (passwordValue.isBlank()) {
+                showToast("Nhập mật khẩu hiện tại.");
+                return;
+            }
+            if (!codeValue.matches("[0-9]{6}")) {
+                showToast("Nhập mã xác thực gồm 6 chữ số.");
+                return;
+            }
+            new AlertDialog.Builder(this)
+                    .setTitle("Tắt xác minh 2 bước?")
+                    .setMessage("Thiết bị mới sẽ không cần mã từ ứng dụng xác thực.")
+                    .setNegativeButton("Hủy", null)
+                    .setPositiveButton("Tắt", (dialog, which) -> {
+                        setLoading(disable, true, "Đang tắt…");
+                        api.disableTotp(passwordValue, codeValue, new ApiClient.Callback<>() {
+                            @Override
+                            public void onSuccess(Void ignored) {
+                                if (profileDestination != ProfileDestination.TOTP_DISABLE) return;
+                                returnToProfileDestination(ProfileDestination.ACCOUNT_SECURITY);
+                                showToast("Đã tắt xác minh 2 bước.");
+                            }
+
+                            @Override
+                            public void onFailure(ApiClient.ApiFailure failure) {
+                                if (profileDestination != ProfileDestination.TOTP_DISABLE) return;
+                                setLoading(disable, false, "Tắt xác minh 2 bước");
+                                if ("TOTP_CODE_INVALID".equals(failure.code())) {
+                                    showToast("Mã chưa đúng hoặc đã hết hạn. Hãy thử mã mới nhất.");
+                                } else if ("TOTP_VERIFICATION_RATE_LIMITED".equals(failure.code())) {
+                                    showToast("Bạn đã nhập sai quá nhiều lần. Hãy thử lại sau 15 phút.");
+                                } else if ("CURRENT_PASSWORD_INCORRECT".equals(failure.code())) {
+                                    showToast("Mật khẩu hiện tại chưa đúng.");
+                                } else {
+                                    showFailureToast(failure);
+                                    handleAuthFailure(failure);
+                                }
+                            }
+                        });
+                    }).show();
+        });
+    }
+
+    private boolean copySensitiveText(String label, String text) {
+        ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (clipboard == null) {
+            showToast("Không thể sao chép lúc này.");
+            return false;
+        }
+        ClipData clip = ClipData.newPlainText(label, text);
+        if (Build.VERSION.SDK_INT >= 33) {
+            PersistableBundle extras = new PersistableBundle();
+            extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true);
+            clip.getDescription().setExtras(extras);
+        }
+        clipboard.setPrimaryClip(clip);
+        return true;
+    }
+
+    private void beginPasswordChange() {
+        String accountId = currentAccountId();
+        if (accountId == null || passwordChangeStartInFlight || passwordChangeSubmitInFlight) return;
+        String originScreen = currentScreenIdentity;
+        passwordChangeStartInFlight = true;
+        api.startPasswordChange(new ApiClient.Callback<>() {
+            @Override public void onSuccess(ApiClient.PasswordChangeChallenge challenge) {
+                passwordChangeStartInFlight = false;
+                if (!accountId.equals(currentAccountId()) || !java.util.Objects.equals(originScreen, currentScreenIdentity)) {
+                    if (accountId.equals(currentAccountId())) cancelPasswordChangeChallenge(challenge);
+                    return;
+                }
+                clearPasswordChangeChallenge(true);
+                passwordChangeChallenge = challenge;
+                passwordChangeVerified = false;
+                navigateToProfileDestination(ProfileDestination.CHANGE_PASSWORD);
+            }
+
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                passwordChangeStartInFlight = false;
+                if (!accountId.equals(currentAccountId()) || !java.util.Objects.equals(originScreen, currentScreenIdentity)) return;
+                showFailureToast(failure, "Không thể bắt đầu đổi mật khẩu.");
                 handleAuthFailure(failure);
             }
         });
     }
 
     private void renderChangePasswordPage(LinearLayout content) {
-        EditText current = createFlatProfileInput("Mật khẩu hiện tại",
-                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        EditText replacement = createFlatProfileInput("Mật khẩu mới",
-                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        EditText confirmation = createFlatProfileInput("Xác nhận mật khẩu",
-                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        Button save = Ui.primaryButton(this, "Đổi mật khẩu");
-        current.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-        replacement.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-        confirmation.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-        content.addView(current, profileTallInputParams());
-        addProfileDivider(content);
-        content.addView(replacement, profileTallInputParams());
-        addProfileDivider(content);
-        content.addView(confirmation, profileTallInputParams());
-        addProfileDivider(content);
-        LinearLayout.LayoutParams saveParams = Ui.matchWidthWrap();
-        saveParams.setMargins(Ui.dp(this, 20), Ui.dp(this, 16), Ui.dp(this, 20), 0);
-        content.addView(save, saveParams);
-        save.setOnClickListener(view -> {
-            if (current.getText().length() == 0 || replacement.getText().length() < 12) {
-                showToast("Nhập mật khẩu hiện tại và mật khẩu mới ít nhất 12 ký tự.");
-                return;
-            }
-            if (!replacement.getText().toString().equals(confirmation.getText().toString())) {
-                showToast("Mật khẩu xác nhận không khớp.");
-                return;
-            }
-            setLoading(save, true, "Đang đổi mật khẩu…");
-            api.changePassword(current.getText().toString(), replacement.getText().toString(), new ApiClient.Callback<>() {
-                @Override
-                public void onSuccess(Session updated) {
-                    try {
-                        api.saveSession(updated);
-                        session = updated;
-                        showToast("Đã đổi mật khẩu.");
-                        returnToProfileDestination(ProfileDestination.ACCOUNT_SECURITY);
-                        connectRealtime();
-                        syncCurrentAccount();
-                    } catch (Exception exception) {
-                        showToast("Đã đổi mật khẩu. Hãy đăng nhập lại.");
-                        clearLocalSession();
-                    }
-                }
-
-                @Override
-                public void onFailure(ApiClient.ApiFailure failure) {
-                    setLoading(save, false, "Đổi mật khẩu");
-                    showFailureToast(failure);
-                    handleAuthFailure(failure);
-                }
-            });
-        });
-    }
-
-    private void renderPendingPhoneVerification(LinearLayout content, String pendingPhoneE164) {
-        LinearLayout verificationPanel = Ui.column(this, 8);
-        verificationPanel.setBackgroundColor(getColor(R.color.surface));
-        verificationPanel.setPadding(Ui.dp(this, 20), Ui.dp(this, 16), Ui.dp(this, 20), Ui.dp(this, 16));
-        verificationPanel.addView(Ui.muted(this,
-                "Nhập mã 6 chữ số gửi đến " + pendingPhoneE164 + "."),
-                Ui.matchWidthWrap());
-        EditText[] codeFields = createPhoneOtpFields();
-        LinearLayout codeRow = Ui.row(this, 0);
-        codeRow.setGravity(Gravity.CENTER);
-        for (int index = 0; index < codeFields.length; index++) {
-            LinearLayout.LayoutParams fieldParams = new LinearLayout.LayoutParams(
-                    0, Ui.dp(this, 60), 1);
-            fieldParams.setMargins(Ui.dp(this, 4), 0, Ui.dp(this, 4), 0);
-            codeRow.addView(codeFields[index], fieldParams);
+        ApiClient.PasswordChangeChallenge challenge = passwordChangeChallenge;
+        if (challenge == null) {
+            returnToProfileDestination(ProfileDestination.ACCOUNT_SECURITY);
+            return;
         }
+        boolean totp = "TOTP".equals(challenge.method());
+        content.setGravity(Gravity.CENTER_HORIZONTAL);
+        content.setPadding(Ui.dp(this, 24), Ui.dp(this, 32), Ui.dp(this, 24), Ui.dp(this, 24));
+        TextView instructions = Ui.body(this, totp
+                ? "Nhập mã đang hiển thị trong ứng dụng xác thực."
+                : "Nhập mã OTP gửi đến email của bạn.");
+        instructions.setGravity(Gravity.CENTER);
+        content.addView(instructions, Ui.matchWidthWrap());
+        FrameLayout field = new FrameLayout(this);
+        EditText code = createEmailOtpCodeInput(field);
+        code.setContentDescription(totp ? "Mã xác thực gồm 6 chữ số" : "Mã OTP email gồm 6 chữ số");
+        code.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        content.addView(field, Ui.marginTop(this, Ui.matchWidthWrap(), 24));
         Button confirm = Ui.primaryButton(this, "Xác nhận");
-        Button fillLocalCode = Ui.textButton(this, "Điền mã SMS demo local");
-        verificationPanel.addView(codeRow, Ui.marginTop(this, Ui.matchWidthWrap(), 6));
-        verificationPanel.addView(confirm, Ui.matchWidthWrap());
-        verificationPanel.addView(fillLocalCode, Ui.matchWidthWrap());
-        content.addView(verificationPanel, Ui.matchWidthWrap());
-        if (profileDestination == ProfileDestination.VERIFY_PHONE) {
-            codeFields[0].post(() -> Ui.requestSoftKeyboard(this, codeFields[0]));
-        }
+        content.addView(confirm, Ui.marginTop(this, Ui.matchWidthWrap(), 20));
+        code.setOnEditorActionListener((view, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                confirm.performClick();
+                return true;
+            }
+            return false;
+        });
         confirm.setOnClickListener(view -> {
-            String codeValue = readPhoneOtpCode(codeFields);
-            if (!codeValue.matches("[0-9]{6}")) {
-                showToast("Nhập mã SMS gồm 6 chữ số.");
+            String value = code.getText().toString().trim();
+            if (!value.matches("[0-9]{6}")) {
+                showToast("Nhập mã xác thực gồm 6 chữ số.");
                 return;
             }
-            setLoading(confirm, true, "Đang xác thực…");
-            String accountId = currentAccountId();
-            api.confirmPhoneVerification(codeValue, new ApiClient.Callback<>() {
-                @Override
-                public void onSuccess(Void ignored) {
-                    if (accountId == null || !accountId.equals(currentAccountId())) return;
-                    showToast("Đã cập nhật số điện thoại.");
-                    refreshProfileCache();
-                    if (profileDestination == ProfileDestination.VERIFY_PHONE
-                            || profileDestination == ProfileDestination.ACCOUNT_SECURITY) {
-                        ProfileDestination returnTo = phoneVerificationReturnDestination;
-                        returnToProfileDestination(returnTo);
-                        phoneVerificationReturnDestination = ProfileDestination.PERSONAL_INFO;
+            code.setEnabled(false);
+            confirm.setEnabled(false);
+            api.verifyPasswordChange(challenge.id(), value, new ApiClient.Callback<>() {
+                @Override public void onSuccess(Void ignored) {
+                    if (passwordChangeChallenge != challenge || profileDestination != ProfileDestination.CHANGE_PASSWORD) return;
+                    passwordChangeVerified = true;
+                    showAuth(AuthScreen.CHANGE_PASSWORD_NEW, ScreenDirection.FORWARD);
+                }
+
+                @Override public void onFailure(ApiClient.ApiFailure failure) {
+                    if (passwordChangeChallenge != challenge || profileDestination != ProfileDestination.CHANGE_PASSWORD) return;
+                    code.setEnabled(true);
+                    confirm.setEnabled(true);
+                    if ("PASSWORD_CHANGE_OTP_INVALID".equals(failure.code()) && totp) {
+                        clearPasswordChangeChallenge(true);
+                        returnToProfileDestination(ProfileDestination.ACCOUNT_SECURITY);
+                        showToast("Mã TOTP không đúng!");
+                    } else if ("PASSWORD_CHANGE_OTP_INVALID".equals(failure.code())) {
+                        showToast("Mã OTP không đúng hoặc đã hết hạn.");
+                    } else if ("PASSWORD_CHANGE_OTP_EXPIRED".equals(failure.code())) {
+                        clearPasswordChangeChallenge(true);
+                        returnToProfileDestination(ProfileDestination.ACCOUNT_SECURITY);
+                        showToast("Mã xác thực đã hết hạn. Hãy bắt đầu lại.");
+                    } else {
+                        showFailureToast(failure, "Không thể xác thực đổi mật khẩu.");
+                        handleAuthFailure(failure);
                     }
-                }
-
-                @Override
-                public void onFailure(ApiClient.ApiFailure failure) {
-                    if (profileDestination != ProfileDestination.VERIFY_PHONE
-                            && profileDestination != ProfileDestination.ACCOUNT_SECURITY) return;
-                    setLoading(confirm, false, "Xác nhận");
-                    showFailureToast(failure);
-                    handleAuthFailure(failure);
-                }
-            });
-        });
-        fillLocalCode.setOnClickListener(view -> {
-            setLoading(fillLocalCode, true, "Đang lấy SMS demo…");
-            api.localDemoPhoneCode(pendingPhoneE164, new ApiClient.Callback<>() {
-                @Override
-                public void onSuccess(Models.LocalDemoSmsCode message) {
-                    setLoading(fillLocalCode, false, "Điền mã SMS demo local");
-                    fillPhoneOtpCode(codeFields, message.code);
-                    showToast("Đã điền mã SMS demo.");
-                }
-
-                @Override
-                public void onFailure(ApiClient.ApiFailure failure) {
-                    setLoading(fillLocalCode, false, "Điền mã SMS demo local");
-                    showFailureToast(failure);
-                    handleAuthFailure(failure);
                 }
             });
         });
     }
 
-    private void renderPhoneUpdatePage(LinearLayout content, Models.Profile loaded) {
-        if (loaded.phoneVerified && !loaded.phoneE164.isBlank()) {
+    private void submitVerifiedPasswordChange(Button confirm, String newPassword) {
+        ApiClient.PasswordChangeChallenge challenge = passwordChangeChallenge;
+        String accountId = currentAccountId();
+        if (challenge == null || !passwordChangeVerified || accountId == null) {
+            clearPasswordChangeChallenge(true);
+            authScreen = null;
+            returnToProfileDestination(ProfileDestination.ACCOUNT_SECURITY);
+            showToast("Phiên xác thực đã hết. Hãy bắt đầu lại.");
+            return;
+        }
+        if (passwordChangeSubmitInFlight) return;
+        passwordChangeSubmitInFlight = true;
+        confirm.setEnabled(false);
+        api.changePassword(challenge.id(), newPassword, new ApiClient.Callback<>() {
+            @Override public void onSuccess(Session updated) {
+                passwordChangeSubmitInFlight = false;
+                if (!accountId.equals(currentAccountId())) return;
+                try {
+                    session = updated;
+                    clearPasswordChangeChallenge(false);
+                    if (authScreen == AuthScreen.CHANGE_PASSWORD_NEW) {
+                        authScreen = null;
+                        returnToProfileDestination(ProfileDestination.ACCOUNT_SECURITY);
+                    }
+                    showToast("Đổi mật khẩu thành công.");
+                    connectRealtime();
+                    syncCurrentAccount();
+                } catch (Exception exception) {
+                    clearPasswordChangeChallenge(false);
+                    showToast("Đã đổi mật khẩu. Hãy đăng nhập lại.");
+                    clearLocalSession();
+                }
+            }
+
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                passwordChangeSubmitInFlight = false;
+                if (passwordChangeChallenge != challenge || !accountId.equals(currentAccountId())) return;
+                confirm.setEnabled(true);
+                if ("PASSWORD_CHANGE_SESSION_SAVE_FAILED".equals(failure.code())) {
+                    clearPasswordChangeChallenge(false);
+                    clearLocalSession();
+                    showToast("Đã đổi mật khẩu. Hãy đăng nhập lại.");
+                } else if ("PASSWORD_CHANGE_OTP_EXPIRED".equals(failure.code())) {
+                    clearPasswordChangeChallenge(true);
+                    if (authScreen == AuthScreen.CHANGE_PASSWORD_NEW) {
+                        authScreen = null;
+                        returnToProfileDestination(ProfileDestination.ACCOUNT_SECURITY);
+                    }
+                    showToast("Phiên xác thực đã hết. Hãy bắt đầu lại.");
+                } else {
+                    showFailureToast(failure, "Không thể đổi mật khẩu.");
+                    handleAuthFailure(failure);
+                }
+            }
+        });
+    }
+
+    private void clearPasswordChangeChallenge(boolean notifyServer) {
+        ApiClient.PasswordChangeChallenge challenge = passwordChangeChallenge;
+        passwordChangeChallenge = null;
+        passwordChangeVerified = false;
+        if (notifyServer && challenge != null && session != null) cancelPasswordChangeChallenge(challenge);
+    }
+
+    private void cancelPasswordChangeChallenge(ApiClient.PasswordChangeChallenge challenge) {
+        api.cancelPasswordChange(challenge.id(), new ApiClient.Callback<>() {
+            @Override public void onSuccess(Void ignored) { }
+            @Override public void onFailure(ApiClient.ApiFailure failure) { }
+        });
+    }
+
+    private void renderPhoneUpdatePage(LinearLayout content, Models.Profile loaded,
+            ProfileSaveControl saveButton, Runnable[] saveAction) {
+        if (!loaded.phoneE164.isBlank()) {
             TextView phoneDescription = Ui.muted(this, "Số điện thoại hiện tại: " + loaded.phoneE164);
             phoneDescription.setPadding(Ui.dp(this, 20), Ui.dp(this, 16), Ui.dp(this, 20), Ui.dp(this, 8));
             content.addView(phoneDescription, Ui.matchWidthWrap());
         }
-        EditText phone = createFlatProfileInput("Nhập số điện thoại", InputType.TYPE_CLASS_PHONE);
-        Button sendCode = Ui.primaryButton(this, "Gửi mã xác thực SMS");
+        EditText phone = createFlatProfileInput("Nhập số điện thoại 10 chữ số", InputType.TYPE_CLASS_NUMBER);
+        phone.setFilters(new InputFilter[] {new InputFilter.LengthFilter(10)});
+        phone.setText(phoneNumberForEditor(loaded.phoneE164));
+        phone.setSelection(phone.length());
         content.addView(phone, profileSingleLineInputParams());
         addProfileDivider(content);
-        LinearLayout.LayoutParams sendCodeParams = Ui.matchWidthWrap();
-        sendCodeParams.setMargins(Ui.dp(this, 20), Ui.dp(this, 16), Ui.dp(this, 20), 0);
-        content.addView(sendCode, sendCodeParams);
-        sendCode.setOnClickListener(view -> {
+        saveAction[0] = () -> {
             String phoneValue = phone.getText().toString().trim();
-            if (phoneValue.isEmpty()) {
-                showToast("Nhập số điện thoại trước khi yêu cầu mã.");
+            if (!phoneValue.matches("[0-9]{10}")) {
+                showToast("Nhập đúng 10 chữ số.");
                 return;
             }
-            setLoading(sendCode, true, "Đang gửi SMS…");
             String accountId = currentAccountId();
-            api.requestPhoneVerification(phoneValue, new ApiClient.Callback<>() {
+            long generation = accountId == null ? -1 : chatRepository.generationForAccount(accountId);
+            saveButton.setLoading(true);
+            api.updatePhone(phoneValue, new ApiClient.Callback<>() {
                 @Override
-                public void onSuccess(Models.PhoneVerificationRequest result) {
+                public void onSuccess(Models.Profile updated) {
                     if (accountId == null || !accountId.equals(currentAccountId())) return;
-                    refreshProfileCache();
-                    if (result.alreadyVerified) {
-                        if (profileDestination == ProfileDestination.UPDATE_PHONE) {
-                            setLoading(sendCode, false, "Gửi mã xác thực SMS");
-                        }
-                        showToast("Số điện thoại này đã được xác thực.");
-                        return;
-                    }
-                    showToast("Đã gửi mã SMS demo.");
+                    saveProfileSnapshot(accountId, generation, updated);
+                    profile = updated;
+                    showToast("Cập nhật số điện thoại thành công");
                     if (profileDestination == ProfileDestination.UPDATE_PHONE) {
-                        navigateToProfileDestination(ProfileDestination.VERIFY_PHONE);
+                        ProfileDestination returnTo = phoneUpdateReturnDestination;
+                        phoneUpdateReturnDestination = ProfileDestination.PERSONAL_INFO;
+                        returnToProfileDestination(returnTo);
                     }
                 }
 
                 @Override
                 public void onFailure(ApiClient.ApiFailure failure) {
                     if (profileDestination != ProfileDestination.UPDATE_PHONE) return;
-                    setLoading(sendCode, false, "Gửi mã xác thực SMS");
+                    saveButton.setLoading(false);
                     showFailureToast(failure);
                     handleAuthFailure(failure);
                 }
             });
-        });
+        };
+        saveButton.setReady(true);
     }
 
-    private EditText[] createPhoneOtpFields() {
-        EditText[] fields = new EditText[6];
-        for (int index = 0; index < fields.length; index++) {
-            final int fieldIndex = index;
-            EditText field = new EditText(this);
-            field.setInputType(InputType.TYPE_CLASS_NUMBER);
-            field.setSingleLine(true);
-            field.setTextSize(20);
-            field.setGravity(Gravity.CENTER);
-            field.setHint("•");
-            field.setHintTextColor(getColor(R.color.muted_ink));
-            field.setTextColor(getColor(R.color.ink));
-            field.setContentDescription("Chữ số " + (index + 1) + " trong mã xác thực");
-            field.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
-            field.setBackground(createOtpFieldBackground());
-            field.setFilters(new InputFilter[] {(source, start, end, dest, dstart, dend) -> {
-                String inserted = source.subSequence(start, end).toString();
-                if (inserted.isEmpty()) return null;
-                if (inserted.length() > 1 && inserted.matches("[0-9]+")) {
-                    field.post(() -> fillPhoneOtpCode(fields, inserted, fieldIndex));
-                    return inserted.substring(0, 1);
-                }
-                if (!inserted.isEmpty() && !inserted.matches("[0-9]+")) return "";
-                return inserted;
-            }});
-            field.addTextChangedListener(new TextWatcher() {
-                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
-                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
-                    if (count > 0 && fieldIndex < fields.length - 1) fields[fieldIndex + 1].requestFocus();
-                }
-                @Override public void afterTextChanged(Editable editable) { }
-            });
-            field.setOnKeyListener((view, keyCode, event) -> {
-                if (keyCode == android.view.KeyEvent.KEYCODE_DEL
-                        && event.getAction() == android.view.KeyEvent.ACTION_DOWN
-                        && field.length() == 0 && fieldIndex > 0) {
-                    fields[fieldIndex - 1].requestFocus();
-                    fields[fieldIndex - 1].setSelection(fields[fieldIndex - 1].length());
-                    return true;
-                }
-                return false;
-            });
-            fields[index] = field;
-        }
-        return fields;
-    }
-
-    private GradientDrawable createOtpFieldBackground() {
-        GradientDrawable background = new GradientDrawable();
-        background.setColor(getColor(R.color.surface));
-        background.setCornerRadius(0);
-        background.setStroke(Ui.dp(this, 4), getColor(R.color.outline));
-        return background;
-    }
-
-    private String readPhoneOtpCode(EditText[] fields) {
-        StringBuilder code = new StringBuilder(fields.length);
-        for (EditText field : fields) code.append(field.getText());
-        return code.toString();
-    }
-
-    private void fillPhoneOtpCode(EditText[] fields, String code) {
-        fillPhoneOtpCode(fields, code, 0);
-    }
-
-    private void fillPhoneOtpCode(EditText[] fields, String code, int startAt) {
-        String digits = code == null ? "" : code.replaceAll("[^0-9]", "");
-        for (int index = Math.max(0, startAt); index < fields.length; index++) {
-            int digitIndex = index - Math.max(0, startAt);
-            fields[index].setText(digitIndex < digits.length()
-                    ? digits.substring(digitIndex, digitIndex + 1) : "");
-        }
-        int next = Math.min(fields.length - 1, Math.max(0, startAt) + digits.length());
-        fields[next].requestFocus();
+    private String phoneNumberForEditor(String phoneE164) {
+        if (phoneE164 == null || phoneE164.isBlank()) return "";
+        if (phoneE164.startsWith("+84")) return "0" + phoneE164.substring(3);
+        if (phoneE164.startsWith("84")) return "0" + phoneE164.substring(2);
+        return phoneE164;
     }
 
     private void loadOwnAvatar(Models.Profile loaded, ImageView avatarImage, View placeholder) {
@@ -4339,10 +7251,12 @@ public final class MainActivity extends Activity {
         String[] labels = {"Ngày", "Tháng", "Năm"};
         LinearLayout pickerRow = Ui.row(this, 0);
         pickerRow.setGravity(Gravity.CENTER);
-        pickerRow.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
+        pickerRow.setPadding(Ui.dp(this, 20), Ui.dp(this, 20), Ui.dp(this, 20), Ui.dp(this, 20));
         for (int index = 0; index < pickers.length; index++) {
             LinearLayout column = Ui.column(this, 0);
+            column.setPadding(Ui.dp(this, 4), 0, Ui.dp(this, 4), 0);
             TextView label = Ui.muted(this, labels[index]);
+            label.setTextSize(16);
             label.setGravity(Gravity.CENTER);
             NumberPicker picker = pickers[index];
             picker.setId(View.generateViewId());
@@ -4420,18 +7334,333 @@ public final class MainActivity extends Activity {
                 .show();
     }
 
+    private void beginDeviceSwitchQrChallenge() {
+        String accountId = currentAccountId();
+        if (accountId == null || sourceQrStartInFlight) return;
+        if (sourceQrWaitingInBackground) clearSourceDeviceSwitchQr();
+        String originScreen = currentScreenIdentity;
+        ProfileDestination returnDestination = profileDestination == null
+                ? ProfileDestination.OVERVIEW : profileDestination;
+        sourceQrStartInFlight = true;
+        api.startDeviceSwitchQr(new ApiClient.Callback<>() {
+            @Override public void onSuccess(ApiClient.DeviceSwitchQrChallenge challenge) {
+                sourceQrStartInFlight = false;
+                if (!accountId.equals(currentAccountId()) || !java.util.Objects.equals(originScreen, currentScreenIdentity)) {
+                    api.cancelDeviceSwitchQr(challenge.id(), new ApiClient.Callback<>() {
+                        @Override public void onSuccess(Void ignored) { }
+                        @Override public void onFailure(ApiClient.ApiFailure failure) { }
+                    });
+                    return;
+                }
+                sourceQrChallenge = challenge;
+                sourceQrReturnDestination = returnDestination;
+                navigateToProfileDestination(ProfileDestination.DEVICE_SYNC_OTP);
+            }
+
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                sourceQrStartInFlight = false;
+                if (!accountId.equals(currentAccountId())) return;
+                showFailureToast(failure, "Không thể bắt đầu chuyển thiết bị.");
+                handleAuthFailure(failure);
+            }
+        });
+    }
+
+    private void renderDeviceSwitchOtp(LinearLayout content) {
+        ApiClient.DeviceSwitchQrChallenge challenge = sourceQrChallenge;
+        if (challenge == null) {
+            returnToProfileDestination(sourceQrReturnDestination);
+            return;
+        }
+        boolean totp = "TOTP".equals(challenge.method());
+        content.setGravity(Gravity.CENTER_HORIZONTAL);
+        content.setPadding(Ui.dp(this, 24), Ui.dp(this, 32), Ui.dp(this, 24), Ui.dp(this, 24));
+        TextView instructions = Ui.body(this, totp
+                ? "Nhập mã đang hiển thị trong ứng dụng xác thực."
+                : "Nhập mã OTP đã gửi đến email của bạn.");
+        instructions.setGravity(Gravity.CENTER);
+        content.addView(instructions, Ui.matchWidthWrap());
+        FrameLayout field = new FrameLayout(this);
+        EditText code = createEmailOtpCodeInput(field);
+        code.setContentDescription(totp ? "Mã xác thực gồm 6 chữ số" : "Mã OTP email gồm 6 chữ số");
+        content.addView(field, Ui.marginTop(this, Ui.matchWidthWrap(), 24));
+        Button confirm = Ui.primaryButton(this, "Xác nhận");
+        content.addView(confirm, Ui.marginTop(this, Ui.matchWidthWrap(), 20));
+        confirm.setOnClickListener(view -> {
+            String value = code.getText().toString().trim();
+            if (!value.matches("[0-9]{6}")) {
+                showToast("Nhập mã xác thực gồm 6 chữ số.");
+                return;
+            }
+            setLoading(confirm, true, "Đang xác minh…");
+            api.verifyDeviceSwitchQr(challenge.id(), value, new ApiClient.Callback<>() {
+                @Override public void onSuccess(Void ignored) {
+                    if (sourceQrChallenge != challenge || profileDestination != ProfileDestination.DEVICE_SYNC_OTP) return;
+                    showSourceDeviceSwitchLoading(ProfileDestination.DEVICE_SYNC_PREPARING, "Đang chuẩn bị mã QR");
+                    prepareSourceDeviceSwitchQr(challenge);
+                }
+
+                @Override public void onFailure(ApiClient.ApiFailure failure) {
+                    if (sourceQrChallenge != challenge || profileDestination != ProfileDestination.DEVICE_SYNC_OTP) return;
+                    setLoading(confirm, false, "Xác nhận");
+                    if ("DEVICE_SWITCH_OTP_INVALID".equals(failure.code()) && totp) {
+                        returnToProfileDestination(sourceQrReturnDestination);
+                        showToast("Mã TOTP không đúng!");
+                    } else if ("DEVICE_SWITCH_OTP_INVALID".equals(failure.code())) {
+                        showToast("Mã OTP không đúng hoặc đã hết hạn.");
+                    } else {
+                        showFailureToast(failure, "Không thể xác thực chuyển thiết bị.");
+                        handleAuthFailure(failure);
+                    }
+                }
+            });
+        });
+    }
+
+    private void showSourceDeviceSwitchLoading(ProfileDestination destination, String description) {
+        View focused = getCurrentFocus();
+        if (focused != null) hideSoftKeyboard(focused);
+        if (profileDestination == ProfileDestination.DEVICE_SYNC_QR) discardDeviceSwitchQrBitmap();
+        ScreenSwap swap = beginScreenSwap("profile:" + destination.name(), ScreenDirection.FORWARD);
+        profileDestination = destination;
+        LinearLayout content = Ui.column(this, 0);
+        content.setBackgroundColor(getColor(R.color.canvas));
+        int inset = Ui.dp(this, KEY_SETUP_LOADING_PADDING_DP);
+        content.setPadding(inset, inset, inset, inset);
+        sourceQrProgressLabel = showDeviceSwitchLoading(content, description);
+        root.addView(content, Ui.match());
+        finishScreenSwap(swap);
+    }
+
+    private void prepareSourceDeviceSwitchQr(ApiClient.DeviceSwitchQrChallenge challenge) {
+        Session source = session;
+        DeviceIdentityManager.DeviceIdentity sourceIdentity = identity;
+        if (source == null || sourceIdentity == null) {
+            returnToProfileDestination(sourceQrReturnDestination);
+            showToast("Phiên đăng nhập đã hết. Hãy đăng nhập lại.");
+            return;
+        }
+        ensureAccountEcdhKeyRegistered(source, failure -> {
+            if (sourceQrChallenge != challenge || profileDestination != ProfileDestination.DEVICE_SYNC_PREPARING) return;
+            if (failure != null) {
+                returnToProfileDestination(sourceQrReturnDestination);
+                showToast("Không thể chuẩn bị khóa tài khoản.");
+                return;
+            }
+            String token = DeviceSwitchKeyTransfer.newPairingToken();
+            api.registerDeviceSwitchQr(challenge.id(), token, new ApiClient.Callback<>() {
+                @Override public void onSuccess(Instant expiresAt) {
+                    if (sourceQrChallenge != challenge || profileDestination != ProfileDestination.DEVICE_SYNC_PREPARING) return;
+                    cryptoIo.execute(() -> {
+                        DeviceSwitchKeyTransfer.QrOffer offer = null;
+                        try {
+                            offer = DeviceSwitchKeyTransfer.createQrOffer(source.userId(), token, expiresAt.toEpochMilli(),
+                                    sourceIdentity, identities, accountIdentities);
+                            Bitmap qr = createQrBitmap(offer.qrValue, 560);
+                            DeviceSwitchKeyTransfer.QrOffer completed = offer;
+                            mainHandler.post(() -> {
+                                if (sourceQrChallenge != challenge || profileDestination != ProfileDestination.DEVICE_SYNC_PREPARING
+                                        || session == null || !source.userId().equals(session.userId())) {
+                                    completed.close();
+                                    qr.recycle();
+                                    return;
+                                }
+                                sourceQrOffer = completed;
+                                showDeviceSwitchQrPage(qr);
+                                mainHandler.post(sourceQrPoll);
+                            });
+                        } catch (Exception exception) {
+                            if (offer != null) offer.close();
+                            mainHandler.post(() -> {
+                                if (sourceQrChallenge == challenge) {
+                                    returnToProfileDestination(sourceQrReturnDestination);
+                                    showToast("Không thể tạo mã QR an toàn. Hãy thử lại.");
+                                }
+                            });
+                        }
+                    });
+                }
+
+                @Override public void onFailure(ApiClient.ApiFailure failure) {
+                    if (sourceQrChallenge != challenge) return;
+                    returnToProfileDestination(sourceQrReturnDestination);
+                    showFailureToast(failure, "Không thể tạo mã QR chuyển thiết bị.");
+                    handleAuthFailure(failure);
+                }
+            });
+        });
+    }
+
+    private void pollSourceDeviceSwitchQr() {
+        ApiClient.DeviceSwitchQrChallenge challenge = sourceQrChallenge;
+        DeviceSwitchKeyTransfer.QrOffer offer = sourceQrOffer;
+        if (challenge == null || offer == null || (!sourceQrWaitingInBackground
+                && profileDestination != ProfileDestination.DEVICE_SYNC_QR
+                && profileDestination != ProfileDestination.DEVICE_SYNC_PROGRESS)
+                || sourceQrPollInFlight || sourceQrTransferInFlight) return;
+        if (handleSourceQrFinalizationWait(android.os.SystemClock.elapsedRealtime())) return;
+        if (!networkAvailable) {
+            mainHandler.postDelayed(sourceQrPoll,
+                    sourceQrWaitingInBackground ? DEVICE_SWITCH_BACKGROUND_POLL_MS : 5000);
+            return;
+        }
+        sourceQrPollInFlight = true;
+        api.sourceDeviceSwitchQrStatus(challenge.id(), new ApiClient.Callback<>() {
+            @Override public void onSuccess(ApiClient.DeviceSwitchQrSourceStatus status) {
+                sourceQrPollInFlight = false;
+                if (sourceQrChallenge != challenge || sourceQrOffer != offer) return;
+                if (status.targetUnavailable()) {
+                    if (sourceQrWaitingInBackground) clearSourceDeviceSwitchQr();
+                    else returnToProfileDestination(sourceQrReturnDestination);
+                    showToast("Thiết bị mới đã hủy chuyển đổi.");
+                    return;
+                }
+                if (sourceQrTransferCompleted) {
+                    mainHandler.postDelayed(sourceQrPoll,
+                            sourceQrWaitingInBackground ? DEVICE_SWITCH_BACKGROUND_POLL_MS : 2500);
+                    return;
+                }
+                if (status.requestId() == null) {
+                    mainHandler.postDelayed(sourceQrPoll, 2500);
+                    return;
+                }
+                api.pendingDeviceSyncRequests(new ApiClient.Callback<>() {
+                    @Override public void onSuccess(List<Models.PendingDeviceSync> requests) {
+                        if (sourceQrChallenge != challenge || sourceQrOffer != offer) return;
+                        Models.PendingDeviceSync target = null;
+                        for (Models.PendingDeviceSync item : requests) {
+                            if (status.requestId().equals(item.requestId)) { target = item; break; }
+                        }
+                        if (target == null) {
+                            mainHandler.postDelayed(sourceQrPoll, 2500);
+                            return;
+                        }
+                        if (!syncingPendingDevices.add(target.deviceId)) return;
+                        sourceQrTransferInFlight = true;
+                        sourceQrTargetRequestId = target.requestId;
+                        if (profileDestination != ProfileDestination.DEVICE_SYNC_PROGRESS) {
+                            showSourceDeviceSwitchLoading(ProfileDestination.DEVICE_SYNC_PROGRESS,
+                                    "Đang chuyển khóa thiết bị");
+                        }
+                        if (status.envelopeReady()) {
+                            startWrappingConversationKeysForDevice(target, false);
+                        } else {
+                            submitSourceQrEnvelope(challenge, offer, target);
+                        }
+                    }
+
+                    @Override public void onFailure(ApiClient.ApiFailure failure) {
+                        if (sourceQrChallenge == challenge) mainHandler.postDelayed(sourceQrPoll, 5000);
+                        handleAuthFailure(failure);
+                    }
+                });
+            }
+
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                sourceQrPollInFlight = false;
+                if (sourceQrChallenge != challenge) return;
+                if ("DEVICE_SWITCH_QR_EXPIRED".equals(failure.code())) {
+                    if (sourceQrWaitingInBackground) clearSourceDeviceSwitchQr();
+                    else returnToProfileDestination(sourceQrReturnDestination);
+                    showToast("Mã QR đã hết hạn. Hãy bắt đầu lại.");
+                } else {
+                    handleAuthFailure(failure);
+                    mainHandler.postDelayed(sourceQrPoll,
+                            sourceQrWaitingInBackground ? DEVICE_SWITCH_BACKGROUND_POLL_MS : 5000);
+                }
+            }
+        });
+    }
+
+    private boolean handleSourceQrFinalizationWait(long nowElapsed) {
+        if (!sourceQrTransferCompleted) return false;
+        long waited = Math.max(0L, nowElapsed - sourceQrFinalizationStartedAt);
+        if (!sourceQrWaitingInBackground && waited >= DEVICE_SWITCH_SOURCE_WAIT_LIMIT_MS) {
+            sourceQrWaitingInBackground = true;
+            sourceQrFinalizationNoticeShown = true;
+            returnToProfileDestination(sourceQrReturnDestination);
+            showToast("Chưa hoàn tất chuyển đổi. Hãy kiểm tra thiết bị mới.");
+            mainHandler.postDelayed(sourceQrPoll, DEVICE_SWITCH_BACKGROUND_POLL_MS);
+            return true;
+        }
+        if (!sourceQrFinalizationNoticeShown && waited >= DEVICE_SWITCH_SOURCE_NOTICE_MS) {
+            sourceQrFinalizationNoticeShown = true;
+            showToast("Thiết bị mới chưa hoàn tất. Hãy kiểm tra thiết bị mới.");
+        }
+        return false;
+    }
+
+    private void submitSourceQrEnvelope(ApiClient.DeviceSwitchQrChallenge challenge,
+            DeviceSwitchKeyTransfer.QrOffer offer, Models.PendingDeviceSync target) {
+        Session source = session;
+        DeviceIdentityManager.DeviceIdentity sourceIdentity = identity;
+        if (source == null || sourceIdentity == null) return;
+        cryptoIo.execute(() -> {
+            try {
+                String envelope = DeviceSwitchKeyTransfer.wrapQrOfferKey(
+                        offer, source.userId(), target, sourceIdentity, identities);
+                mainHandler.post(() -> {
+                    if (sourceQrChallenge != challenge || sourceQrOffer != offer) {
+                        syncingPendingDevices.remove(target.deviceId);
+                        return;
+                    }
+                    api.submitDeviceSwitchQrEnvelope(challenge.id(), envelope, new ApiClient.Callback<>() {
+                        @Override public void onSuccess(Void ignored) {
+                            if (sourceQrChallenge == challenge && sourceQrOffer == offer) {
+                                startWrappingConversationKeysForDevice(target, false);
+                            }
+                        }
+
+                        @Override public void onFailure(ApiClient.ApiFailure failure) {
+                            if (sourceQrChallenge == challenge) {
+                                failDeviceSync(target, failure, "Không thể chuyển khóa đến thiết bị mới.");
+                            } else syncingPendingDevices.remove(target.deviceId);
+                        }
+                    });
+                });
+            } catch (Exception exception) {
+                mainHandler.post(() -> {
+                    if (sourceQrChallenge == challenge) {
+                        failDeviceSyncLocally(target, "Không thể chuyển khóa an toàn.");
+                    } else syncingPendingDevices.remove(target.deviceId);
+                });
+            }
+        });
+    }
+
+    private void clearSourceDeviceSwitchQr() {
+        clearSourceDeviceSwitchQr(true);
+    }
+
+    private void clearSourceDeviceSwitchQr(boolean cancelPending) {
+        mainHandler.removeCallbacks(sourceQrPoll);
+        ApiClient.DeviceSwitchQrChallenge challenge = sourceQrChallenge;
+        sourceQrChallenge = null;
+        DeviceSwitchKeyTransfer.QrOffer offer = sourceQrOffer;
+        sourceQrOffer = null;
+        if (offer != null) offer.close();
+        sourceQrPollInFlight = false;
+        sourceQrTransferInFlight = false;
+        sourceQrTransferCompleted = false;
+        sourceQrFinalizationStartedAt = 0L;
+        sourceQrFinalizationNoticeShown = false;
+        sourceQrWaitingInBackground = false;
+        sourceQrRetryCount = 0;
+        sourceQrTargetRequestId = null;
+        sourceQrProgressLabel = null;
+        if (cancelPending && challenge != null && session != null) api.cancelDeviceSwitchQr(challenge.id(), new ApiClient.Callback<>() {
+            @Override public void onSuccess(Void ignored) { }
+            @Override public void onFailure(ApiClient.ApiFailure failure) { }
+        });
+    }
+
     private void renderPendingDeviceSyncRequests(LinearLayout content) {
         LinearLayout section = Ui.column(this, 0);
         content.addView(section, Ui.matchWidthWrap());
-        section.addView(profileSectionHeading("Yêu cầu đồng bộ thiết bị"),
-                Ui.marginTop(this, Ui.matchWidthWrap(), 20));
-        TextView loading = Ui.muted(this, "Đang kiểm tra yêu cầu…");
-        loading.setPadding(Ui.dp(this, 20), Ui.dp(this, 16), Ui.dp(this, 20), Ui.dp(this, 16));
-        section.addView(loading, Ui.matchWidthWrap());
+        section.addView(listSectionHeading("Yêu cầu chuyển đổi thiết bị"), Ui.matchWidthWrap());
         api.pendingDeviceSyncRequests(new ApiClient.Callback<>() {
             @Override
             public void onSuccess(List<Models.PendingDeviceSync> requests) {
-                section.removeView(loading);
                 if (requests.isEmpty()) {
                     section.addView(emptyDeviceSyncRow(), Ui.matchWidthWrap());
                     return;
@@ -4446,9 +7675,7 @@ public final class MainActivity extends Activity {
 
             @Override
             public void onFailure(ApiClient.ApiFailure failure) {
-                section.removeView(loading);
-                section.addView(Ui.muted(MainActivity.this,
-                        "Danh sách thiết bị cần kết nối mạng để tải."), Ui.matchWidthWrap());
+                showFailureToast(failure);
                 Button reload = Ui.secondaryButton(MainActivity.this, "Tải lại danh sách");
                 section.addView(reload, Ui.matchWidthWrap());
                 reload.setOnClickListener(view -> refreshCurrentProfileNetworkPage());
@@ -4458,22 +7685,9 @@ public final class MainActivity extends Activity {
     }
 
     private View emptyDeviceSyncRow() {
-        LinearLayout row = Ui.row(this, 14);
-        row.setBackgroundColor(getColor(R.color.surface));
-        row.setPadding(Ui.dp(this, 20), Ui.dp(this, 12), Ui.dp(this, 20), Ui.dp(this, 12));
-        row.setMinimumHeight(Ui.dp(this, 72));
-        ImageView icon = new ImageView(this);
-        icon.setImageResource(R.drawable.ic_sync);
-        icon.setColorFilter(getColor(R.color.primary));
-        icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        LinearLayout.LayoutParams iconParams = new LinearLayout.LayoutParams(Ui.dp(this, 24), Ui.dp(this, 24));
-        iconParams.rightMargin = Ui.dp(this, 16);
-        row.addView(icon, iconParams);
-        LinearLayout copy = Ui.column(this, 3);
-        copy.addView(Ui.titleSmall(this, "Chưa có yêu cầu mới"), Ui.matchWidthWrap());
-        copy.addView(Ui.muted(this, "Không có thiết bị mới đang chờ đồng bộ."), Ui.matchWidthWrap());
-        row.addView(copy, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        return row;
+        TextView empty = homeListState("Không có yêu cầu chuyển đổi nào.");
+        empty.setMinimumHeight(Ui.dp(this, 84));
+        return empty;
     }
 
     private void refreshCurrentProfileNetworkPage() {
@@ -4484,83 +7698,371 @@ public final class MainActivity extends Activity {
         if (profileDestination != null) showProfileDestination(profileDestination);
     }
 
-    private void checkPendingDeviceSyncRequests() {
-        if (session == null || !networkAvailable || pendingSyncCheckInFlight
-                || isFinishing() || isDestroyed()) return;
-        pendingSyncCheckInFlight = true;
-        api.pendingDeviceSyncRequests(new ApiClient.Callback<>() {
-            @Override
-            public void onSuccess(List<Models.PendingDeviceSync> requests) {
-                pendingSyncCheckInFlight = false;
-                if (session == null || isFinishing() || isDestroyed()) return;
-                for (Models.PendingDeviceSync request : requests) {
-                    if (!promptedPendingSyncDevices.add(request.deviceId)) continue;
-                    new AlertDialog.Builder(MainActivity.this)
-                            .setTitle("Yêu cầu đồng bộ thiết bị")
-                            .setMessage("Thiết bị “" + (request.label.isBlank() ? "Thiết bị mới" : request.label)
-                                    + "” muốn đăng nhập và nhận khóa để đọc lịch sử trò chuyện. Chỉ duyệt nếu bạn nhận ra thiết bị này.\n\nFingerprint:\n"
-                                    + request.fingerprint)
-                            .setNegativeButton("Để sau", null)
-                            .setPositiveButton("Duyệt đồng bộ", (dialog, which) -> approveDeviceSync(request, false))
-                            .show();
-                    break;
-                }
-            }
+    private View pendingDeviceSyncCard(Models.PendingDeviceSync request) {
+        LinearLayout row = Ui.row(this, 0);
+        row.setBackgroundColor(getColor(R.color.surface));
+        row.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
+        row.setMinimumHeight(Ui.dp(this, 84));
+        android.util.TypedValue selectableBackground = new android.util.TypedValue();
+        if (getTheme().resolveAttribute(android.R.attr.selectableItemBackground,
+                selectableBackground, true)) {
+            row.setForeground(getDrawable(selectableBackground.resourceId));
+        }
+        row.setClickable(true);
+        row.setFocusable(true);
 
-            @Override
-            public void onFailure(ApiClient.ApiFailure failure) {
-                pendingSyncCheckInFlight = false;
-            }
+        String label = request.label == null || request.label.isBlank() ? "Thiết bị mới" : request.label;
+        String location = deviceLocationLabel(request.locationCity, request.locationCountry);
+        LinearLayout details = Ui.column(this, 2);
+        TextView name = Ui.titleSmall(this, label);
+        name.setTextSize(16);
+        name.setMaxLines(1);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        TextView locationText = Ui.muted(this, location);
+        locationText.setTextSize(12);
+        locationText.setMaxLines(1);
+        locationText.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        details.addView(name, Ui.matchWidthWrap());
+        details.addView(locationText, Ui.matchWidthWrap());
+        row.addView(details, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        row.setContentDescription(label + ", " + location + ". Mở xác nhận chuyển đổi thiết bị.");
+        row.setOnClickListener(view -> {
+            selectedPendingDeviceSync = request;
+            navigateToProfileDestination(ProfileDestination.DEVICE_SYNC_CONFIRMATION);
+        });
+        return row;
+    }
+
+    private void renderDeviceSyncConfirmation(LinearLayout content) {
+        content.setGravity(Gravity.CENTER_HORIZONTAL);
+
+        FrameLayout panel = new FrameLayout(this);
+        content.addView(panel, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        android.widget.RelativeLayout deviceContent = new android.widget.RelativeLayout(this);
+        panel.addView(deviceContent, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        Models.PendingDeviceSync request = selectedPendingDeviceSync;
+        TextView deviceName = Ui.titleSmall(this,
+                request == null || request.label == null || request.label.isBlank()
+                        ? "Thiết bị mới" : request.label);
+        deviceName.setId(View.generateViewId());
+        deviceName.setGravity(Gravity.CENTER);
+        deviceName.setMaxLines(2);
+        deviceName.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        android.widget.RelativeLayout.LayoutParams nameParams = new android.widget.RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        nameParams.addRule(android.widget.RelativeLayout.CENTER_IN_PARENT);
+        deviceContent.addView(deviceName, nameParams);
+
+        ImageView confirmationPhone = new ImageView(this);
+        confirmationPhone.setImageResource(R.drawable.ic_device_switch_confirm);
+        confirmationPhone.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        confirmationPhone.setContentDescription("Điện thoại xác nhận thiết bị");
+        android.widget.RelativeLayout.LayoutParams phoneParams = new android.widget.RelativeLayout.LayoutParams(
+                Ui.dp(this, 256), Ui.dp(this, 256));
+        phoneParams.addRule(android.widget.RelativeLayout.CENTER_HORIZONTAL);
+        phoneParams.addRule(android.widget.RelativeLayout.ABOVE, deviceName.getId());
+        phoneParams.bottomMargin = Ui.dp(this, 8);
+        deviceContent.addView(confirmationPhone, phoneParams);
+
+        LinearLayout deviceDetails = Ui.column(this, 0);
+        deviceDetails.setId(View.generateViewId());
+        android.widget.RelativeLayout.LayoutParams detailsParams = new android.widget.RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        detailsParams.addRule(android.widget.RelativeLayout.BELOW, deviceName.getId());
+        detailsParams.topMargin = Ui.dp(this, 32);
+        deviceContent.addView(deviceDetails, detailsParams);
+
+        if (request != null) {
+            addPendingDeviceDetailRow(deviceDetails, "Yêu cầu lúc", formatDeviceTime(request.requestedAt));
+            addProfileDivider(deviceDetails);
+            addPendingDeviceDetailRow(deviceDetails, "Hoạt động gần nhất", formatDeviceTime(request.lastActiveAt));
+            addProfileDivider(deviceDetails);
+            addPendingDeviceDetailRow(deviceDetails, "Vị trí",
+                    deviceLocationLabel(request.locationCity, request.locationCountry));
+            addProfileDivider(deviceDetails);
+            addPendingDeviceDetailRow(deviceDetails, "Fingerprint", request.fingerprint);
+        }
+
+        LinearLayout actions = Ui.column(this, 0);
+        FrameLayout.LayoutParams actionsParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+        panel.addView(actions, actionsParams);
+
+        Button approve = Ui.primaryButton(this, "Đúng, là thiết bị của tôi");
+        approve.setTextColor(getColor(R.color.on_primary));
+        approve.setBackgroundResource(R.drawable.bg_device_sync_approve);
+        approve.setMinHeight(Ui.dp(this, 44));
+        actions.addView(approve, Ui.matchWidthWrap());
+
+        Button reject = Ui.primaryButton(this, "Không, huỷ yêu cầu");
+        reject.setTextColor(getColor(R.color.on_primary));
+        reject.setBackgroundResource(R.drawable.bg_device_sync_reject);
+        reject.setMinHeight(Ui.dp(this, 44));
+        actions.addView(reject, Ui.marginTop(this, Ui.matchWidthWrap(), 8));
+
+        if (request == null) {
+            approve.setEnabled(false);
+            reject.setEnabled(false);
+            return;
+        }
+
+        approve.setOnClickListener(view -> approveDeviceSync(request, true));
+        reject.setOnClickListener(view -> {
+            approve.setEnabled(false);
+            reject.setEnabled(false);
+            api.rejectDeviceSync(request.deviceId, new ApiClient.Callback<>() {
+                @Override public void onSuccess(Void ignored) {
+                    showToast("Đã từ chối yêu cầu chuyển đổi.");
+                    if (profileDestination == ProfileDestination.DEVICE_SYNC_CONFIRMATION) {
+                        selectedPendingDeviceSync = null;
+                        navigateBackFromProfileDestination();
+                    }
+                }
+
+                @Override public void onFailure(ApiClient.ApiFailure failure) {
+                    if (profileDestination == ProfileDestination.DEVICE_SYNC_CONFIRMATION) {
+                        approve.setEnabled(true);
+                        reject.setEnabled(true);
+                    }
+                    showFailureToast(failure, "Không thể từ chối yêu cầu chuyển đổi.");
+                    handleAuthFailure(failure);
+                }
+            });
         });
     }
 
-    private View pendingDeviceSyncCard(Models.PendingDeviceSync request) {
-        LinearLayout card = Ui.column(this, 8);
-        card.setBackgroundColor(getColor(R.color.surface));
-        card.setPadding(Ui.dp(this, 20), Ui.dp(this, 16), Ui.dp(this, 20), Ui.dp(this, 16));
-        card.setMinimumHeight(Ui.dp(this, 72));
-        card.addView(Ui.titleSmall(this, request.label.isBlank() ? "Thiết bị mới" : request.label), Ui.matchWidthWrap());
-        card.addView(Ui.muted(this, "Fingerprint: " + request.fingerprint), Ui.matchWidthWrap());
-        LinearLayout actions = Ui.row(this, 8);
-        Button approve = Ui.compactButton(this, "Duyệt đồng bộ");
-        Button reject = Ui.textButton(this, "Từ chối");
-        actions.addView(approve, Ui.wrap());
-        actions.addView(reject, Ui.wrap());
-        card.addView(actions, Ui.marginTop(this, Ui.matchWidthWrap(), 6));
-        approve.setOnClickListener(view -> new AlertDialog.Builder(this)
-                .setTitle("Cho phép đồng bộ khóa?")
-                .setMessage("Chỉ tiếp tục nếu bạn nhận ra thiết bị này. Khi đồng ý, các khóa cuộc trò chuyện mà tài khoản có quyền truy cập sẽ được mã hóa cho thiết bị mới để đọc lịch sử.\n\nFingerprint:\n" + request.fingerprint)
-                .setNegativeButton("Huỷ", null)
-                .setPositiveButton("Đồng ý", (dialog, which) -> approveDeviceSync(request, true))
-                .show());
-        reject.setOnClickListener(view -> new AlertDialog.Builder(this)
-                .setTitle("Từ chối thiết bị này?")
-                .setMessage("Thiết bị sẽ không được đăng nhập hoặc nhận khóa cuộc trò chuyện.")
-                .setNegativeButton("Huỷ", null)
-                .setPositiveButton("Từ chối", (dialog, which) -> api.rejectDeviceSync(request.deviceId,
-                        new ApiClient.Callback<>() {
-                            @Override
-                            public void onSuccess(Void ignored) {
-                                showToast("Đã từ chối yêu cầu đồng bộ.");
-                                if (profileDestination == ProfileDestination.DEVICES
-                                        || profileDestination == ProfileDestination.DEVICE_SYNC) {
-                                    showProfileDestination(profileDestination);
-                                }
-                            }
-
-                            @Override
-                            public void onFailure(ApiClient.ApiFailure failure) {
-                                showFailureToast(failure);
-                                handleAuthFailure(failure);
-                            }
-                        }))
-                .show());
-        return card;
+    private void addPendingDeviceDetailRow(LinearLayout container, String label, String value) {
+        LinearLayout row = Ui.row(this, 8);
+        row.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
+        TextView labelView = Ui.muted(this, label);
+        labelView.setTextSize(16);
+        row.addView(labelView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
+        TextView valueView = Ui.body(this, value == null || value.isBlank() ? "không rõ" : value);
+        valueView.setTextSize(16);
+        valueView.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        valueView.setMaxLines(2);
+        valueView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        row.addView(valueView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f));
+        container.addView(row, Ui.matchWidthWrap());
     }
 
     private void approveDeviceSync(Models.PendingDeviceSync request, boolean refreshProfile) {
         if (!syncingPendingDevices.add(request.deviceId)) return;
-        showToast("Đang chuyển khóa an toàn cho thiết bị mới.");
+        showDeviceSwitchPasswordDialog(request, refreshProfile);
+    }
+
+    private void showDeviceSwitchPasswordDialog(Models.PendingDeviceSync request, boolean refreshProfile) {
+        AuthPasswordField passwordField = createAuthPasswordField("Nhập mật khẩu hiện tại");
+        EditText currentPassword = passwordField.input;
+        currentPassword.setAutofillHints(View.AUTOFILL_HINT_PASSWORD);
+        LinearLayout dialogContent = Ui.column(this, 0);
+        dialogContent.setPadding(Ui.dp(this, 24), Ui.dp(this, 24),
+                Ui.dp(this, 24), Ui.dp(this, 20));
+        TextView dialogTitle = Ui.titleSmall(this, "Xác nhận mật khẩu");
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            dialogTitle.setAccessibilityHeading(true);
+        }
+        dialogContent.addView(dialogTitle, Ui.matchWidthWrap());
+        dialogContent.addView(passwordField.container, Ui.marginTop(this, Ui.matchWidthWrap(), 16));
+        LinearLayout actions = Ui.row(this, 12);
+        Button cancel = Ui.authSecondaryButton(this, "Huỷ");
+        Button confirm = Ui.authPrimaryButton(this, "Tiếp tục");
+        cancel.setMinHeight(Ui.dp(this, 56));
+        confirm.setMinHeight(Ui.dp(this, 56));
+        confirm.setTextSize(16);
+        LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(0, Ui.dp(this, 56), 1f);
+        LinearLayout.LayoutParams confirmParams = new LinearLayout.LayoutParams(0, Ui.dp(this, 56), 1f);
+        confirmParams.leftMargin = Ui.dp(this, 12);
+        actions.addView(cancel, cancelParams);
+        actions.addView(confirm, confirmParams);
+        dialogContent.addView(actions, Ui.marginTop(this, Ui.matchWidthWrap(), 20));
+        AlertDialog dialog = new AlertDialog.Builder(this).setView(dialogContent).create();
+        cancel.setOnClickListener(view -> {
+            syncingPendingDevices.remove(request.deviceId);
+            dialog.dismiss();
+        });
+        confirm.setOnClickListener(view -> {
+            String password = currentPassword.getText().toString();
+            if (password.isBlank()) {
+                showToast("Nhập mật khẩu hiện tại.");
+                return;
+            }
+            setLoading(confirm, true, "Đang xác minh…");
+            cancel.setEnabled(false);
+            currentPassword.setEnabled(false);
+            dialog.setCancelable(false);
+            dialog.setCanceledOnTouchOutside(false);
+            api.reauthenticateDeviceSwitch(request.deviceId, password, new ApiClient.Callback<>() {
+                @Override public void onSuccess(UUID requestId) {
+                    if (!dialog.isShowing() || session == null) return;
+                    if (!request.requestId.equals(requestId)) {
+                        syncingPendingDevices.remove(request.deviceId);
+                        dialog.dismiss();
+                        showToast("Yêu cầu chuyển đổi đã thay đổi. Hãy tải lại danh sách thiết bị.");
+                        return;
+                    }
+                    dialog.dismiss();
+                    createAndShowDeviceSwitchQr(request, refreshProfile);
+                }
+
+                @Override public void onFailure(ApiClient.ApiFailure failure) {
+                    if (!dialog.isShowing()) return;
+                    setLoading(confirm, false, "Tiếp tục");
+                    cancel.setEnabled(true);
+                    currentPassword.setEnabled(true);
+                    dialog.setCancelable(true);
+                    dialog.setCanceledOnTouchOutside(true);
+                    if ("CURRENT_PASSWORD_INCORRECT".equals(failure.code())) {
+                        showToast("Mật khẩu hiện tại chưa đúng.");
+                    } else if ("DEVICE_SWITCH_PASSWORD_RATE_LIMITED".equals(failure.code())) {
+                        showToast("Bạn đã thử quá nhiều lần. Hãy thử lại sau 15 phút.");
+                    } else {
+                        showFailureToast(failure, "Không thể xác nhận mật khẩu.");
+                        handleAuthFailure(failure);
+                    }
+                }
+            });
+        });
+        dialog.setOnCancelListener(ignored -> syncingPendingDevices.remove(request.deviceId));
+        dialog.setOnShowListener(ignored -> {
+            if (dialog.getWindow() != null) {
+                dialog.getWindow().setBackgroundDrawableResource(R.drawable.bg_auth_card);
+            }
+        });
+        dialog.show();
+    }
+
+    private void createAndShowDeviceSwitchQr(Models.PendingDeviceSync request, boolean refreshProfile) {
+        if (session == null || identity == null) {
+            syncingPendingDevices.remove(request.deviceId);
+            showToast("Phiên đăng nhập đã hết. Hãy đăng nhập lại.");
+            return;
+        }
+        showToast("Đang tạo mã QR bảo vệ khóa tài khoản.");
+        Session sourceSession = session;
+        UUID userId = sourceSession.userId();
+        ensureAccountEcdhKeyRegistered(sourceSession, registrationFailure -> {
+            if (session == null || !session.userId().equals(userId)) return;
+            if (registrationFailure != null) {
+                syncingPendingDevices.remove(request.deviceId);
+                showToast("Không thể chuẩn bị khóa tài khoản cho chuyển đổi.");
+                return;
+            }
+            createDeviceSwitchQrAfterRegistration(request, refreshProfile, userId);
+        });
+    }
+
+    private void createDeviceSwitchQrAfterRegistration(
+            Models.PendingDeviceSync request, boolean refreshProfile, UUID userId) {
+        cryptoIo.execute(() -> {
+            try {
+                String payload = DeviceSwitchKeyTransfer.createCapsule(
+                        userId, request, identity, identities, accountIdentities);
+                Bitmap qr = createQrBitmap(payload, 560);
+                mainHandler.post(() -> {
+                    if (session == null || !session.userId().equals(userId) || isFinishing()) {
+                        qr.recycle();
+                        syncingPendingDevices.remove(request.deviceId);
+                        return;
+                    }
+                    showDeviceSwitchQrPage(qr);
+                    startWrappingConversationKeysForDevice(request, refreshProfile);
+                });
+            } catch (Exception exception) {
+                mainHandler.post(() -> {
+                    syncingPendingDevices.remove(request.deviceId);
+                    showToast("Không thể tạo mã QR an toàn. Hãy thử lại.");
+                });
+            }
+        });
+    }
+
+    private void showDeviceSwitchQrPage(Bitmap qrBitmap) {
+        if (deviceSwitchQrBitmap != null && deviceSwitchQrBitmap != qrBitmap) {
+            Bitmap previous = deviceSwitchQrBitmap;
+            mainHandler.postDelayed(() -> {
+                if (!previous.isRecycled()) previous.recycle();
+            }, SCREEN_TRANSITION_DURATION_MS + 50L);
+        }
+        deviceSwitchQrBitmap = qrBitmap;
+        navigateToProfileDestination(ProfileDestination.DEVICE_SYNC_QR);
+    }
+
+    private void renderDeviceSwitchQr(LinearLayout content) {
+        content.setGravity(Gravity.CENTER_HORIZONTAL);
+        RelativeLayout qrStage = new RelativeLayout(this);
+        qrStage.setBackgroundColor(getColor(R.color.surface));
+        qrStage.setMinimumHeight(Ui.dp(this, 520));
+        content.addView(qrStage, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        Bitmap qrBitmap = deviceSwitchQrBitmap;
+        if (qrBitmap == null || qrBitmap.isRecycled()) {
+            TextView unavailable = Ui.body(this, "Mã QR không còn khả dụng. Hãy bắt đầu lại yêu cầu chuyển đổi.");
+            unavailable.setGravity(Gravity.CENTER);
+            RelativeLayout.LayoutParams unavailableParams = new RelativeLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            unavailableParams.addRule(RelativeLayout.CENTER_IN_PARENT);
+            unavailableParams.leftMargin = Ui.dp(this, 20);
+            unavailableParams.rightMargin = Ui.dp(this, 20);
+            qrStage.addView(unavailable, unavailableParams);
+            return;
+        }
+
+        ImageView qrImage = new ImageView(this);
+        qrImage.setImageBitmap(qrBitmap);
+        qrImage.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        qrImage.setContentDescription("Mã QR mã hóa khóa tài khoản cho thiết bị mới");
+        FrameLayout qrFrame = new FrameLayout(this);
+        qrFrame.setId(View.generateViewId());
+        qrFrame.setBackgroundResource(R.drawable.bg_auth_setup_surface);
+        qrFrame.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
+        qrFrame.addView(qrImage, new FrameLayout.LayoutParams(Ui.dp(this, 256), Ui.dp(this, 256), Gravity.CENTER));
+        RelativeLayout.LayoutParams qrParams = new RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        qrParams.addRule(RelativeLayout.CENTER_IN_PARENT);
+        qrStage.addView(qrFrame, qrParams);
+
+        TextView instructions = Ui.body(this, "Quét mã QR trên thiết bị mới");
+        instructions.setTextSize(20);
+        instructions.setGravity(Gravity.CENTER);
+        RelativeLayout.LayoutParams instructionsParams = new RelativeLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        instructionsParams.addRule(RelativeLayout.ABOVE, qrFrame.getId());
+        instructionsParams.addRule(RelativeLayout.CENTER_HORIZONTAL);
+        instructionsParams.leftMargin = Ui.dp(this, 20);
+        instructionsParams.rightMargin = Ui.dp(this, 20);
+        instructionsParams.bottomMargin = Ui.dp(this, 16);
+        qrStage.addView(instructions, instructionsParams);
+    }
+
+    private void discardDeviceSwitchQrBitmap() {
+        Bitmap previous = deviceSwitchQrBitmap;
+        deviceSwitchQrBitmap = null;
+        if (previous == null) return;
+        mainHandler.postDelayed(() -> {
+            if (!previous.isRecycled()) previous.recycle();
+        }, SCREEN_TRANSITION_DURATION_MS + 50L);
+    }
+
+    private Bitmap createQrBitmap(String value, int size) throws WriterException {
+        EnumMap<EncodeHintType, Object> hints = new EnumMap<>(EncodeHintType.class);
+        hints.put(EncodeHintType.MARGIN, 1);
+        hints.put(EncodeHintType.ERROR_CORRECTION, ErrorCorrectionLevel.M);
+        BitMatrix matrix = new QRCodeWriter().encode(value, BarcodeFormat.QR_CODE, size, size, hints);
+        Bitmap bitmap = Bitmap.createBitmap(matrix.getWidth(), matrix.getHeight(), Bitmap.Config.ARGB_8888);
+        for (int x = 0; x < matrix.getWidth(); x++) {
+            for (int y = 0; y < matrix.getHeight(); y++) {
+                bitmap.setPixel(x, y, matrix.get(x, y) ? Color.BLACK : Color.WHITE);
+            }
+        }
+        return bitmap;
+    }
+
+    private void startWrappingConversationKeysForDevice(Models.PendingDeviceSync request, boolean refreshProfile) {
         api.conversationKeyVersions(new ApiClient.Callback<>() {
             @Override
             public void onSuccess(List<Models.ConversationKeyVersion> versions) {
@@ -4612,8 +8114,7 @@ public final class MainActivity extends Activity {
                             } catch (Exception exception) {
                                 java.util.Arrays.fill(rootKey, (byte) 0);
                                 mainHandler.post(() -> {
-                                    syncingPendingDevices.remove(request.deviceId);
-                                    showToast("Không thể chuyển khóa an toàn cho thiết bị mới.");
+                                    failDeviceSyncLocally(request, "Không thể chuyển khóa an toàn cho thiết bị mới.");
                                 });
                             }
                         });
@@ -4661,8 +8162,7 @@ public final class MainActivity extends Activity {
                                 }));
                     } catch (Exception exception) {
                         mainHandler.post(() -> {
-                            syncingPendingDevices.remove(request.deviceId);
-                            showToast("Không thể bọc lại khóa của tin nhắn cũ.");
+                            failDeviceSyncLocally(request, "Không thể bọc lại khóa của tin nhắn cũ.");
                         });
                     }
                 });
@@ -4685,7 +8185,18 @@ public final class MainActivity extends Activity {
                         @Override
                         public void onSuccess(Void ignored) {
                             syncingPendingDevices.remove(request.deviceId);
-                            showToast("Đã đồng bộ khóa lịch sử. Đăng nhập lại trên thiết bị mới để hoàn tất.");
+                            if (request.requestId.equals(sourceQrTargetRequestId)) {
+                                sourceQrTransferInFlight = false;
+                                sourceQrTransferCompleted = true;
+                                sourceQrFinalizationStartedAt = android.os.SystemClock.elapsedRealtime();
+                                sourceQrFinalizationNoticeShown = false;
+                                if (sourceQrProgressLabel != null) {
+                                    sourceQrProgressLabel.setText("Đang hoàn tất chuyển đổi thiết bị");
+                                }
+                                mainHandler.postDelayed(sourceQrPoll, 2500);
+                            } else {
+                                showToast("Đang chờ thiết bị mới tải khóa và lịch sử.");
+                            }
                             if (refreshProfile && (profileDestination == ProfileDestination.DEVICES
                                     || profileDestination == ProfileDestination.DEVICE_SYNC)) {
                                 showProfileDestination(profileDestination);
@@ -4724,8 +8235,7 @@ public final class MainActivity extends Activity {
                                 }));
                     } catch (Exception exception) {
                         mainHandler.post(() -> {
-                            syncingPendingDevices.remove(request.deviceId);
-                            showToast("Không thể bọc lại khóa của tệp cũ.");
+                            failDeviceSyncLocally(request, "Không thể bọc lại khóa của tệp cũ.");
                         });
                     }
                 });
@@ -4740,8 +8250,31 @@ public final class MainActivity extends Activity {
 
     private void failDeviceSync(Models.PendingDeviceSync request, ApiClient.ApiFailure failure, String fallback) {
         syncingPendingDevices.remove(request.deviceId);
-        showFailureToast(failure, fallback);
+        boolean sourceQr = request.requestId.equals(sourceQrTargetRequestId) && sourceQrChallenge != null;
+        if (sourceQr) sourceQrTransferInFlight = false;
+        boolean canRetry = sourceQr && !failure.requiresSignIn() &&
+                (failure.httpStatus() == 0 || failure.httpStatus() == 408 || failure.httpStatus() >= 500);
+        if (canRetry && sourceQrRetryCount++ < 3) {
+            if (sourceQrRetryCount == 1) showToast("Kết nối gián đoạn. Đang thử lại.");
+            mainHandler.postDelayed(sourceQrPoll, 5000);
+            return;
+        }
+        if (sourceQr && !failure.requiresSignIn()) returnToProfileDestination(sourceQrReturnDestination);
+        if ("DEVICE_SYNC_SOURCE_KEYS_INCOMPLETE".equals(failure.code())) {
+            showToast("Máy này thiếu khóa lịch sử. Hãy dùng máy đang giữ các khóa còn thiếu.");
+        } else {
+            showFailureToast(failure, fallback);
+        }
         handleAuthFailure(failure);
+    }
+
+    private void failDeviceSyncLocally(Models.PendingDeviceSync request, String message) {
+        syncingPendingDevices.remove(request.deviceId);
+        if (request.requestId.equals(sourceQrTargetRequestId) && sourceQrChallenge != null) {
+            sourceQrTransferInFlight = false;
+            returnToProfileDestination(sourceQrReturnDestination);
+        }
+        showToast(message);
     }
 
     private void renderDeviceSessions(LinearLayout content, boolean showHeading) {
@@ -4749,15 +8282,11 @@ public final class MainActivity extends Activity {
         content.addView(section, showHeading
                 ? Ui.marginTop(this, Ui.matchWidthWrap(), 20) : Ui.matchWidthWrap());
         if (showHeading) {
-            section.addView(profileSectionHeading("Thiết bị đang đăng nhập"), Ui.matchWidthWrap());
+            section.addView(listSectionHeading("Thiết bị đang đăng nhập"), Ui.matchWidthWrap());
         }
-        TextView loading = Ui.muted(this, "Đang tải phiên thiết bị…");
-        loading.setPadding(Ui.dp(this, 20), Ui.dp(this, 16), Ui.dp(this, 20), Ui.dp(this, 16));
-        section.addView(loading, Ui.matchWidthWrap());
         api.activeDevices(new ApiClient.Callback<>() {
             @Override
             public void onSuccess(List<Models.ActiveDevice> devices) {
-                section.removeView(loading);
                 if (devices.isEmpty()) {
                     section.addView(emptyDeviceSessionsRow(), Ui.matchWidthWrap());
                     return;
@@ -4772,9 +8301,7 @@ public final class MainActivity extends Activity {
 
             @Override
             public void onFailure(ApiClient.ApiFailure failure) {
-                section.removeView(loading);
-                section.addView(Ui.muted(MainActivity.this,
-                        "Danh sách thiết bị cần kết nối mạng để tải."), Ui.matchWidthWrap());
+                showFailureToast(failure);
                 Button reload = Ui.secondaryButton(MainActivity.this, "Tải lại danh sách");
                 section.addView(reload, Ui.matchWidthWrap());
                 reload.setOnClickListener(view -> refreshCurrentProfileNetworkPage());
@@ -4832,22 +8359,18 @@ public final class MainActivity extends Activity {
         location.setEllipsize(android.text.TextUtils.TruncateAt.END);
         copy.addView(location, Ui.matchWidthWrap());
         row.addView(copy, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        TextView chevron = Ui.body(this, "›");
-        chevron.setTextSize(24);
-        chevron.setTextColor(getColor(R.color.muted_ink));
-        chevron.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        LinearLayout.LayoutParams chevronParams = new LinearLayout.LayoutParams(
-                Ui.dp(this, 20), ViewGroup.LayoutParams.WRAP_CONTENT);
-        chevronParams.leftMargin = Ui.dp(this, 8);
-        row.addView(chevron, chevronParams);
         row.setContentDescription(label + ", " + deviceLocationLabel(device));
         row.setOnClickListener(view -> showDeviceDetails(device));
         return row;
     }
 
     private String deviceLocationLabel(Models.ActiveDevice device) {
-        String city = device.city == null ? "" : device.city.trim();
-        String country = device.country == null ? "" : device.country.trim();
+        return deviceLocationLabel(device.city, device.country);
+    }
+
+    private String deviceLocationLabel(String rawCity, String rawCountry) {
+        String city = rawCity == null ? "" : rawCity.trim();
+        String country = rawCountry == null ? "" : rawCountry.trim();
         if (!city.isBlank() && !country.isBlank()) return city + ", " + country;
         if (!city.isBlank()) return city;
         if (!country.isBlank()) return country;
@@ -4890,7 +8413,7 @@ public final class MainActivity extends Activity {
         String label = device.label.isBlank() ? "Thiết bị không tên" : device.label;
         TextView title = Ui.titleSmall(this, label);
         title.setGravity(Gravity.CENTER);
-        title.setMaxLines(2);
+        title.setMaxLines(1);
         title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         title.setPadding(Ui.dp(this, 24), 0, Ui.dp(this, 24), 0);
         sheet.addView(title, Ui.marginTop(this, Ui.matchWidthWrap(), 12));
@@ -4954,7 +8477,7 @@ public final class MainActivity extends Activity {
         row.addView(labelView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f));
         TextView valueView = Ui.body(this, value);
         valueView.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        valueView.setMaxLines(2);
+        valueView.setMaxLines(1);
         valueView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         row.addView(valueView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f));
         sheet.addView(row, Ui.matchWidthWrap());
@@ -5050,6 +8573,20 @@ public final class MainActivity extends Activity {
     }
 
     private void showConversation(Models.Conversation conversation) {
+        if (conversation != null && "GROUP".equals(conversation.type) && !isClosedGroup(conversation)
+                && conversation.membershipVersion == 1
+                && !conversation.keyReady
+                && (session == null || !session.userId().equals(conversation.ownerUserId))) {
+            showToast("Khóa nhóm đang được thiết lập. Hãy thử lại sau.");
+            return;
+        }
+        boolean draftConversation = isPendingDirectConversation(conversation.id);
+        groupMembersReturnConversation = null;
+        if (!draftConversation && pendingDirectConversationId != null) {
+            pendingDirectConversationId = null;
+            pendingDirectFriend = null;
+            pendingDirectCreationInProgress = false;
+        }
         removeHomeDataObservers();
         removeGlobalSearchCacheObservers();
         removeConversationMessagesObserver();
@@ -5063,6 +8600,7 @@ public final class MainActivity extends Activity {
         profileDestination = null;
         selectedConversation = conversation;
         conversationHistoryContextMode = false;
+        conversationReadinessErrorNotified = false;
         conversationHistoryHasMore = true;
         conversationOlderAttemptedBefore = 0;
         pendingConversationHighlightSequence = 0;
@@ -5070,10 +8608,9 @@ public final class MainActivity extends Activity {
         lastRenderedFirstSequence = 0;
         lastRenderedLastSequence = 0;
         lastRenderedPendingCount = 0;
+        conversationInitialScrollPending = true;
         conversationSearchGeneration++;
         conversationSearchActive = false;
-        conversationSearchHistoryLoading = false;
-        conversationSearchHistoryLoaded = false;
         conversationSearchQuery = "";
         conversationMessages.clear();
         conversationSearchMessages.clear();
@@ -5104,6 +8641,7 @@ public final class MainActivity extends Activity {
         conversationSearchField.setHint("Tìm tin nhắn");
         conversationSearchField.setSingleLine(true);
         conversationSearchField.setTextSize(16);
+        conversationSearchField.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
         conversationSearchField.setTextColor(Color.WHITE);
         conversationSearchField.setHintTextColor(getColor(R.color.chat_toolbar_hint));
         conversationSearchField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_FILTER);
@@ -5141,15 +8679,23 @@ public final class MainActivity extends Activity {
         conversationSearchButton.setBackgroundColor(Color.TRANSPARENT);
         conversationSearchButton.setPadding(Ui.dp(this, 12), Ui.dp(this, 12), Ui.dp(this, 12), Ui.dp(this, 12));
         conversationSearchButton.setContentDescription("Tìm tin nhắn trong cuộc trò chuyện");
+        if (draftConversation) conversationSearchButton.setVisibility(View.GONE);
         header.addView(conversationSearchButton, new LinearLayout.LayoutParams(Ui.dp(this, 44), Ui.dp(this, 48)));
+        if ("GROUP".equals(conversation.type) && !draftConversation) {
+            ImageButton groupMenuButton = new ImageButton(this);
+            groupMenuButton.setImageResource(R.drawable.ic_more_vertical);
+            groupMenuButton.setColorFilter(Color.WHITE);
+            groupMenuButton.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            groupMenuButton.setBackgroundColor(Color.TRANSPARENT);
+            groupMenuButton.setContentDescription("Tuỳ chọn nhóm");
+            groupMenuButton.setOnClickListener(view -> showGroupManagement(selectedConversation));
+            header.addView(groupMenuButton, new LinearLayout.LayoutParams(Ui.dp(this, 44), Ui.dp(this, 48)));
+        }
         shell.addView(header, Ui.matchWidthWrap());
 
         chatStatus = Ui.status(this, "");
         chatStatus.setVisibility(View.GONE);
         chatStatus.setPadding(Ui.dp(this, 16), 0, Ui.dp(this, 16), Ui.dp(this, 4));
-        if (!networkAvailable) {
-            setChatStatus("○ Mất mạng · đang dùng tin nhắn đã lưu trên thiết bị");
-        }
         shell.addView(chatStatus, Ui.matchWidthWrap());
 
         conversationTimelineView = new ListView(this);
@@ -5179,18 +8725,43 @@ public final class MainActivity extends Activity {
             }
         });
 
-        conversationSearchScroll = new ScrollView(this);
-        hideScrollbars(conversationSearchScroll);
-        conversationSearchScroll.setFillViewport(true);
-        conversationSearchScroll.setClipToPadding(false);
-        conversationSearchScroll.setVisibility(View.GONE);
-        messageColumn = Ui.column(this, 8);
-        messageColumn.setPadding(Ui.dp(this, 12), Ui.dp(this, 12), Ui.dp(this, 12), Ui.dp(this, 12));
-        conversationSearchScroll.addView(messageColumn, Ui.matchWidthWrap());
+        conversationSearchResults = new ListView(this);
+        hideScrollbars(conversationSearchResults);
+        conversationSearchResults.setDivider(null);
+        conversationSearchResults.setSelector(android.R.color.transparent);
+        conversationSearchResults.setClipToPadding(false);
+        conversationSearchResults.setPadding(Ui.dp(this, 12), Ui.dp(this, 12),
+                Ui.dp(this, 12), Ui.dp(this, 12));
+        conversationSearchResults.setVisibility(View.GONE);
+        conversationSearchAdapter = new android.widget.BaseAdapter() {
+            @Override public int getCount() { return conversationSearchMessages.size(); }
+            @Override public ConversationHistorySearch.Match getItem(int position) {
+                return conversationSearchMessages.get(position);
+            }
+            @Override public long getItemId(int position) {
+                return getItem(position).message.sequenceNumber;
+            }
+            @Override public View getView(int position, View convertView, ViewGroup parent) {
+                ConversationHistorySearch.Match match = getItem(position);
+                DecryptedMessage message = new DecryptedMessage(match.message, match.plaintext);
+                LinearLayout item = Ui.column(MainActivity.this, 0);
+                item.addView(conversationSearchResultRow(match,
+                        messageSenderName(message, selectedConversation), displayMessageText(message)),
+                        Ui.matchWidthWrap());
+                View divider = new View(MainActivity.this);
+                divider.setBackgroundColor(getColor(R.color.chat_divider));
+                LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(MainActivity.this, 1));
+                params.leftMargin = Ui.dp(MainActivity.this, 72);
+                item.addView(divider, params);
+                return item;
+            }
+        };
+        conversationSearchResults.setAdapter(conversationSearchAdapter);
         FrameLayout historyContainer = new FrameLayout(this);
         historyContainer.addView(conversationTimelineView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        historyContainer.addView(conversationSearchScroll, new FrameLayout.LayoutParams(
+        historyContainer.addView(conversationSearchResults, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         shell.addView(historyContainer,
                 new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
@@ -5200,6 +8771,8 @@ public final class MainActivity extends Activity {
         composer.setPadding(Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 8));
         ImageButton attach = composerIconButton(R.drawable.ic_attach, "Đính kèm tệp, ảnh hoặc chụp ảnh");
         ImageButton image = composerIconButton(R.drawable.ic_composer_image, "Chọn ảnh từ thiết bị");
+        conversationAttachButton = attach;
+        conversationImageButton = image;
         EditText text = Ui.input(this, "Nhập tin nhắn...",
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         text.setBackgroundColor(Color.TRANSPARENT);
@@ -5209,20 +8782,26 @@ public final class MainActivity extends Activity {
         text.setImeOptions(EditorInfo.IME_ACTION_SEND | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
         text.setContentDescription("Nhập tin nhắn đã mã hóa");
         ImageButton send = composerIconButton(R.drawable.ic_send, "Gửi tin nhắn");
-        send.setEnabled(false);
-        attach.setEnabled(false);
-        image.setEnabled(false);
+        conversationSendButton = send;
+        send.setEnabled(!networkAvailable);
+        attach.setEnabled(!networkAvailable);
+        image.setEnabled(!networkAvailable);
         composer.addView(attach, new LinearLayout.LayoutParams(Ui.dp(this, 44), Ui.dp(this, 44)));
         composer.addView(image, new LinearLayout.LayoutParams(Ui.dp(this, 44), Ui.dp(this, 44)));
         composer.addView(text, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         composer.addView(send, new LinearLayout.LayoutParams(Ui.dp(this, 44), Ui.dp(this, 44)));
         conversationComposer = composer;
+        if (isClosedGroup(conversation)) composer.setVisibility(View.GONE);
         shell.addView(composer, Ui.matchWidthWrap());
         root.addView(shell, Ui.match());
         finishScreenSwap(swap);
-        observeConversationMessages(conversation);
-        observeConversationOutbox(conversation);
-        loadMessages(conversation, false);
+        if (!draftConversation) {
+            observeConversationMessages(conversation);
+            observeConversationOutbox(conversation);
+            loadMessages(conversation, false);
+        } else {
+            send.setEnabled(true);
+        }
 
         back.setOnClickListener(view -> {
             if (conversationSearchActive) closeConversationSearch();
@@ -5245,27 +8824,28 @@ public final class MainActivity extends Activity {
         conversationSearchField.setOnEditorActionListener((view, actionId, event) -> {
             if (actionId == EditorInfo.IME_ACTION_SEARCH) {
                 hideSoftKeyboard(conversationSearchField);
-                startConversationHistorySearchNow();
                 return true;
             }
             return false;
         });
         send.setOnClickListener(view -> {
             Models.Conversation active = selectedConversation;
-            if (active != null && active.id.equals(conversation.id)) sendTextMessage(active, text, send);
+            if (active != null) sendTextMessage(active, text, send);
         });
         text.setOnEditorActionListener((view, actionId, event) -> {
             if (actionId == EditorInfo.IME_ACTION_SEND) {
                 Models.Conversation active = selectedConversation;
-                if (active != null && active.id.equals(conversation.id)) sendTextMessage(active, text, send);
+                if (active != null) sendTextMessage(active, text, send);
                 return true;
             }
             return false;
         });
         attach.setOnClickListener(view -> showChatAttachmentChoices());
-        image.setOnClickListener(view -> openDocument("image/*", PICK_IMAGE));
-        setChatStatus("Hiển thị tin nhắn đã lưu trên thiết bị…");
-        if ("GROUP".equals(conversation.type)) {
+        image.setOnClickListener(view -> {
+            if (requireNetworkForAction()) openDocument("image/*", PICK_IMAGE);
+        });
+        if (!draftConversation) setChatStatus("Hiển thị tin nhắn đã lưu trên thiết bị…");
+        if (!draftConversation && "GROUP".equals(conversation.type)) {
             api.recipientDevices(conversation.id, new ApiClient.Callback<>() {
                 @Override
                 public void onSuccess(List<Models.RemoteDevice> devices) {
@@ -5286,30 +8866,60 @@ public final class MainActivity extends Activity {
                 }
             });
         }
-        conversationKeys.ensureCurrent(conversation, identity, new ConversationKeyManager.Callback() {
-            @Override
-            public void onSuccess(byte[] rootKey) {
-                java.util.Arrays.fill(rootKey, (byte) 0);
-                refreshConversationReadiness(conversation, send, attach, image);
-            }
+        if (!draftConversation && !isClosedGroup(conversation)) {
+            prepareConversationActions(conversation, send, attach, image);
+        }
+    }
 
-            @Override
-            public void onFailure(ApiClient.ApiFailure failure) {
-                runOnUiThread(() -> {
-                    if (selectedConversation != null && selectedConversation.id.equals(conversation.id)) {
-                        if ("NO_NETWORK".equals(failure.code())) {
-                            send.setEnabled(true);
-                            attach.setEnabled(true);
-                            image.setEnabled(true);
-                            setChatStatus("○ Mất mạng · tin nhắn có khóa đã lưu có thể chờ gửi");
-                        } else {
-                            setChatStatus("Chưa sẵn sàng: cần hoàn tất thiết lập khóa trên các thiết bị thành viên.");
+    private void prepareConversationActions(Models.Conversation conversation, View send, View attach, View image) {
+        if (!networkAvailable || session == null || identity == null) return;
+        if ("DIRECT".equals(conversation.type)) {
+            friendshipKeys.ensureDirectConversationKey(conversation, session.userId(), identity,
+                    new FriendshipKeyManager.Callback() {
+                        @Override public void onSuccess(byte[] rootKey) {
+                            java.util.Arrays.fill(rootKey, (byte) 0);
+                            if (selectedConversation != null && selectedConversation.id.equals(conversation.id)) {
+                                send.setEnabled(true);
+                                attach.setEnabled(true);
+                                image.setEnabled(true);
+                            }
                         }
-                    }
-                    handleAuthFailure(failure);
-                });
-            }
-        });
+
+                        @Override public void onFailure(ApiClient.ApiFailure failure) {
+                            runOnUiThread(() -> {
+                                if (selectedConversation != null && selectedConversation.id.equals(conversation.id)) {
+                                    setChatStatus("Chưa thiết lập được khóa chat. Hãy kết nối mạng để thử lại.");
+                                    send.setEnabled(true);
+                                    attach.setEnabled(!networkAvailable);
+                                    image.setEnabled(!networkAvailable);
+                                }
+                                handleAuthFailure(failure);
+                            });
+                        }
+                    });
+        } else {
+            conversationKeys.ensureCurrent(conversation, session.userId(), identity, new ConversationKeyManager.Callback() {
+                @Override public void onSuccess(byte[] rootKey) {
+                    java.util.Arrays.fill(rootKey, (byte) 0);
+                    refreshConversationReadiness(conversation, send, attach, image);
+                }
+
+                @Override public void onFailure(ApiClient.ApiFailure failure) {
+                    runOnUiThread(() -> {
+                        if (selectedConversation != null && selectedConversation.id.equals(conversation.id)) {
+                            if (!networkAvailable || "NO_NETWORK".equals(failure.code())) {
+                                send.setEnabled(true);
+                                attach.setEnabled(true);
+                                image.setEnabled(true);
+                            } else {
+                                setChatStatus("Chưa sẵn sàng: cần hoàn tất thiết lập khóa trên các thiết bị thành viên.");
+                            }
+                        }
+                        handleAuthFailure(failure);
+                    });
+                }
+            });
+        }
     }
 
     private Button toolbarTextButton(String label) {
@@ -5335,8 +8945,10 @@ public final class MainActivity extends Activity {
     }
 
     private void showChatAttachmentChoices() {
+        if (!requireNetworkForAction()) return;
         new AlertDialog.Builder(this)
                 .setItems(new CharSequence[] {"Chọn tệp", "Chọn ảnh", "Chụp ảnh"}, (dialog, which) -> {
+                    if (!requireNetworkForAction()) return;
                     if (which == 0) openDocument("*/*", PICK_FILE);
                     else if (which == 1) openDocument("image/*", PICK_IMAGE);
                     else requestCamera();
@@ -5346,7 +8958,8 @@ public final class MainActivity extends Activity {
 
     private void refreshConversationReadiness(Models.Conversation conversation, View send,
             View attach, View image) {
-        if (selectedConversation == null || !selectedConversation.id.equals(conversation.id)) return;
+        if (selectedConversation == null || !selectedConversation.id.equals(conversation.id)
+                || isClosedGroup(selectedConversation)) return;
         if (!networkAvailable) {
             send.setEnabled(true);
             attach.setEnabled(true);
@@ -5364,9 +8977,15 @@ public final class MainActivity extends Activity {
                         break;
                     }
                 }
+                if (isClosedGroup(latest)) {
+                    selectedConversation = latest;
+                    showClosedGroupHistory();
+                    return;
+                }
                 if (latest != null && latest.keyReady) {
                     runOnUiThread(() -> {
                         if (selectedConversation == null || !selectedConversation.id.equals(conversation.id)) return;
+                        conversationReadinessErrorNotified = false;
                         send.setEnabled(true);
                         attach.setEnabled(true);
                         image.setEnabled(true);
@@ -5375,7 +8994,9 @@ public final class MainActivity extends Activity {
                 } else {
                     runOnUiThread(() -> {
                         if (selectedConversation != null && selectedConversation.id.equals(conversation.id)) {
-                            setChatStatus("Đang chờ thiết bị thành viên lưu khóa mã hóa…");
+                            conversationReadinessErrorNotified = false;
+                            setChatStatus(conversation.latestSequence > 0
+                                    ? "Đang chờ thiết bị thành viên lưu khóa mã hóa…" : "");
                             mainHandler.postDelayed(() -> refreshConversationReadiness(
                                     conversation, send, attach, image), 4000);
                         }
@@ -5387,7 +9008,17 @@ public final class MainActivity extends Activity {
             public void onFailure(ApiClient.ApiFailure failure) {
                 runOnUiThread(() -> {
                     if (selectedConversation != null && selectedConversation.id.equals(conversation.id)) {
-                        setChatStatus("Chưa kiểm tra được trạng thái khóa. Đang thử lại…");
+                        if (!networkAvailable) {
+                            send.setEnabled(true);
+                            attach.setEnabled(true);
+                            image.setEnabled(true);
+                            return;
+                        }
+                        setChatStatus("");
+                        if (!conversationReadinessErrorNotified) {
+                            conversationReadinessErrorNotified = true;
+                            showToast("Chưa kiểm tra được trạng thái khóa.");
+                        }
                         mainHandler.postDelayed(() -> refreshConversationReadiness(
                                 conversation, send, attach, image), 5000);
                     }
@@ -5398,6 +9029,8 @@ public final class MainActivity extends Activity {
     }
 
     private void sendTextMessage(Models.Conversation conversation, EditText text, View send) {
+        if (isClosedGroup(conversation)) return;
+        if (!requireNetworkForAction()) return;
         String plaintext = text.getText().toString().trim();
         if (plaintext.isEmpty()) {
             return;
@@ -5409,41 +9042,48 @@ public final class MainActivity extends Activity {
             showToast("Vui lòng đăng nhập lại để gửi tin nhắn.");
             return;
         }
+        if (isPendingDirectConversation(conversation.id)) {
+            createDirectConversationForFirstMessage(
+                    conversation, text, send, conversationAttachButton, conversationImageButton,
+                    plaintext, sendingAccountId);
+            return;
+        }
         UUID sendingUserId = sendingSession.userId();
         UUID sendingDeviceId = sendingIdentity.deviceId();
+        boolean directV3 = "DIRECT".equals(conversation.type);
         send.setEnabled(false);
         setChatStatus("Đang mã hóa bằng khóa cuộc trò chuyện…");
         if (!networkAvailable) {
-            cryptoIo.execute(() -> {
-                byte[] key = null;
-                try {
-                    key = conversationKeys.loadAcknowledgedKeyForOffline(
-                            conversation.id, conversation.membershipVersion);
-                    if (key == null) {
-                        runOnUiThread(() -> {
-                            send.setEnabled(true);
-                            setChatStatus("○ Mất mạng · cần tải khóa trước khi gửi tin nhắn");
-                            showToast("Không có kết nối mạng.");
-                        });
-                        return;
-                    }
-                    enqueueEncryptedTextMessage(conversation, text, send, plaintext, key, true,
-                            sendingAccountId, sendingUserId, sendingDeviceId);
-                } catch (Exception exception) {
-                    runOnUiThread(() -> {
-                        send.setEnabled(true);
-                        setChatStatus("○ Mất mạng · chưa thể tạo tin nhắn chờ gửi");
-                        showToast("Không có kết nối mạng.");
-                    });
-                }
-            });
+            send.setEnabled(true);
+            showToast("Không có kết nối mạng");
             return;
         }
-        conversationKeys.ensureCurrent(conversation, sendingIdentity, new ConversationKeyManager.Callback() {
+        if (directV3) friendshipKeys.ensureDirectConversationKey(conversation, sendingUserId, sendingIdentity,
+                new FriendshipKeyManager.Callback() {
+                    @Override public void onSuccess(byte[] conversationKey) {
+                        runOnUiThread(() -> {
+                            if (selectedConversation != null && selectedConversation.id.equals(conversation.id)) {
+                                if (conversationAttachButton != null) conversationAttachButton.setEnabled(true);
+                                if (conversationImageButton != null) conversationImageButton.setEnabled(true);
+                            }
+                        });
+                        enqueueEncryptedTextMessage(conversation, text, send, plaintext, conversationKey,
+                                sendingAccountId, sendingUserId, sendingDeviceId, true);
+                    }
+
+                    @Override public void onFailure(ApiClient.ApiFailure failure) {
+                        send.setEnabled(true);
+                        setChatStatus("");
+                        showFailureToast(failure);
+                        handleAuthFailure(failure);
+                    }
+                });
+        else conversationKeys.ensureCurrent(conversation, sendingUserId, sendingIdentity,
+                new ConversationKeyManager.Callback() {
             @Override
             public void onSuccess(byte[] conversationKey) {
-                enqueueEncryptedTextMessage(conversation, text, send, plaintext, conversationKey, false,
-                        sendingAccountId, sendingUserId, sendingDeviceId);
+                enqueueEncryptedTextMessage(conversation, text, send, plaintext, conversationKey,
+                        sendingAccountId, sendingUserId, sendingDeviceId, false);
             }
 
             @Override
@@ -5456,30 +9096,144 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private boolean isPendingDirectConversation(UUID conversationId) {
+        return conversationId != null && conversationId.equals(pendingDirectConversationId)
+                && pendingDirectFriend != null;
+    }
+
+    private void createDirectConversationForFirstMessage(Models.Conversation draft, EditText text,
+            View send, View attach, View image, String plaintext, String accountId) {
+        if (pendingDirectCreationInProgress) return;
+        if (!networkAvailable) {
+            send.setEnabled(true);
+            showToast("Không có kết nối mạng");
+            return;
+        }
+        Models.Friend friend = pendingDirectFriend;
+        if (friend == null || !isPendingDirectConversation(draft.id)) return;
+        Session sendingSession = session;
+        DeviceIdentityManager.DeviceIdentity sendingIdentity = identity;
+        if (sendingSession == null || sendingIdentity == null) {
+            send.setEnabled(true);
+            showToast("Vui lòng đăng nhập lại để gửi tin nhắn.");
+            return;
+        }
+        pendingDirectCreationInProgress = true;
+        send.setEnabled(false);
+        api.createConversation("DIRECT", null, List.of(friend.userId), new ApiClient.Callback<>() {
+            @Override
+            public void onSuccess(Models.Conversation conversation) {
+                runOnUiThread(() -> {
+                    if (!draft.id.equals(pendingDirectConversationId)) return;
+                    if (!accountId.equals(currentAccountId()) || selectedConversation == null
+                            || !draft.id.equals(selectedConversation.id)) {
+                        pendingDirectConversationId = null;
+                        pendingDirectFriend = null;
+                        pendingDirectCreationInProgress = false;
+                        return;
+                    }
+
+                    // Promote the open draft in place. Calling showConversation here would rebuild
+                    // the entire chat shell and animate a second screen transition on first send.
+                    pendingDirectConversationId = null;
+                    pendingDirectFriend = null;
+                    pendingDirectCreationInProgress = false;
+                    selectedConversation = conversation;
+                    refreshConversationCache();
+                    if (conversationTitle != null) {
+                        conversationTitle.setText(conversationRowTitle(conversation));
+                    }
+                    if (conversationSearchButton != null) {
+                        conversationSearchButton.setVisibility(View.VISIBLE);
+                    }
+                    if (attach != null) attach.setEnabled(!networkAvailable);
+                    if (image != null) image.setEnabled(!networkAvailable);
+                    text.setText(plaintext);
+                    observeConversationMessages(conversation);
+                    observeConversationOutbox(conversation);
+                    conversationHistoryHasMore = true;
+                    conversationOlderAttemptedBefore = 0;
+                    conversationInitialScrollPending = true;
+                    loadMessages(conversation, false);
+
+                    friendshipKeys.ensureDirectConversationKey(conversation, sendingSession.userId(), sendingIdentity,
+                            new FriendshipKeyManager.Callback() {
+                                @Override public void onSuccess(byte[] conversationKey) {
+                                    if (!accountId.equals(currentAccountId())) {
+                                        java.util.Arrays.fill(conversationKey, (byte) 0);
+                                        return;
+                                    }
+                                    runOnUiThread(() -> {
+                                        if (selectedConversation != null
+                                                && selectedConversation.id.equals(conversation.id)) {
+                                            if (attach != null) attach.setEnabled(true);
+                                            if (image != null) image.setEnabled(true);
+                                            setChatStatus(realtimeConnected
+                                                    ? "● realtime · khóa đã sẵn sàng"
+                                                    : "○ REST · khóa đã sẵn sàng");
+                                        }
+                                        enqueueEncryptedTextMessage(conversation, text, send, plaintext,
+                                                conversationKey, accountId, sendingSession.userId(),
+                                                sendingIdentity.deviceId(), true);
+                                    });
+                                }
+
+                                @Override public void onFailure(ApiClient.ApiFailure failure) {
+                                    runOnUiThread(() -> {
+                                        if (selectedConversation != null
+                                                && selectedConversation.id.equals(conversation.id)) {
+                                            send.setEnabled(true);
+                                            setChatStatus("Chưa thiết lập được khóa chat. Hãy thử gửi lại khi có mạng.");
+                                        }
+                                        showFailureToast(failure);
+                                        handleAuthFailure(failure);
+                                    });
+                                }
+                            });
+                });
+            }
+
+            @Override
+            public void onFailure(ApiClient.ApiFailure failure) {
+                runOnUiThread(() -> {
+                    if (selectedConversation != null && draft.id.equals(selectedConversation.id)) {
+                        pendingDirectCreationInProgress = false;
+                        send.setEnabled(true);
+                    }
+                    showFailureToast(failure);
+                    handleAuthFailure(failure);
+                });
+            }
+        });
+    }
+
     private void enqueueEncryptedTextMessage(Models.Conversation conversation, EditText text, View send,
-            String plaintext, byte[] conversationKey, boolean queuedOffline, String accountId,
-            UUID senderUserId, UUID senderDeviceId) {
+            String plaintext, byte[] conversationKey, String accountId,
+            UUID senderUserId, UUID senderDeviceId, boolean directV3) {
         cryptoIo.execute(() -> {
             try {
-                MessageCrypto.EncryptedPacket packet = MessageCrypto.encryptConversationPayload(
-                        senderDeviceId, conversation.id, conversation.membershipVersion,
-                        "TEXT", plaintext, conversationKey);
+                MessageCrypto.EncryptedPacket packet = directV3
+                        ? MessageCrypto.encryptDirectConversationPayload(senderDeviceId, conversation.id,
+                                conversation.membershipVersion, "TEXT", plaintext, conversationKey)
+                        : MessageCrypto.encryptConversationPayload(senderDeviceId, conversation.id,
+                                conversation.membershipVersion, "TEXT", plaintext, conversationKey);
                 java.util.Arrays.fill(conversationKey, (byte) 0);
-                chatRepository.enqueueTextMessage(accountId, conversation.id, senderDeviceId,
+                runOnUiThread(() -> {
+                    if (!requireNetworkForAction()) {
+                        send.setEnabled(true);
+                        return;
+                    }
+                    chatRepository.enqueueTextMessage(accountId, conversation.id, senderDeviceId,
                         senderUserId, packet, new ChatRepository.Callback<>() {
                             @Override public void onSuccess(Void ignored) {
                                 text.setText("");
                                 send.setEnabled(true);
                                 if (selectedConversation != null
                                         && selectedConversation.id.equals(conversation.id)) {
-                                    setChatStatus(queuedOffline
-                                            ? "○ Mất mạng · tin nhắn đang chờ gửi"
-                                            : "Đang gửi tin nhắn…");
+                                    setChatStatus("Đang gửi tin nhắn…");
                                 }
-                                if (queuedOffline) {
-                                    showToast("Tin nhắn sẽ gửi khi có mạng.");
-                                } else {
-                                    chatRepository.flushOutbox(accountId, new ChatRepository.Callback<>() {
+                                chatRepository.sendOutboxMessage(accountId, packet.clientMessageId(),
+                                        new ChatRepository.Callback<>() {
                                         @Override public void onSuccess(Void sent) {
                                             if (selectedConversation != null
                                                     && selectedConversation.id.equals(conversation.id)) {
@@ -5493,18 +9247,14 @@ public final class MainActivity extends Activity {
                                         @Override public void onFailure(Exception failure) {
                                             if (failure instanceof ApiClient.ApiFailure apiFailure) {
                                                 handleAuthFailure(apiFailure);
-                                                if ("NO_NETWORK".equals(apiFailure.code())
-                                                        || "NETWORK_OR_PROTOCOL_ERROR".equals(apiFailure.code())) {
-                                                    showToast("Tin nhắn sẽ gửi khi có mạng.");
-                                                } else if ("OUTBOX_RETRY_DEFERRED".equals(apiFailure.code())) {
-                                                    showToast("Tin nhắn đang chờ thử lại.");
-                                                } else if ("OUTBOX_RETRY_LIMIT_REACHED".equals(apiFailure.code())) {
-                                                    showToast("Tin nhắn tạm dừng sau nhiều lần thử. Chạm tin để gửi lại.");
+                                                if (!networkAvailable || "NO_NETWORK".equals(apiFailure.code())) {
+                                                    showToast("Không có kết nối mạng");
+                                                } else if ("NETWORK_OR_PROTOCOL_ERROR".equals(apiFailure.code())) {
+                                                    showToast("Không thể gửi tin nhắn. Hãy kiểm tra kết nối.");
                                                 } else showFailureToast(apiFailure);
-                                            } else showToast("Tin nhắn đang chờ gửi lại.");
+                                            } else showToast("Không thể gửi tin nhắn. Hãy thử lại.");
                                         }
                                     });
-                                }
                             }
 
                             @Override public void onFailure(Exception failure) {
@@ -5513,6 +9263,7 @@ public final class MainActivity extends Activity {
                                 showToast("Không thể lưu tin nhắn để gửi.");
                             }
                         });
+                });
             } catch (Exception exception) {
                 java.util.Arrays.fill(conversationKey, (byte) 0);
                 runOnUiThread(() -> {
@@ -5532,7 +9283,7 @@ public final class MainActivity extends Activity {
         conversationTitle.setVisibility(View.GONE);
         conversationSearchField.setVisibility(View.VISIBLE);
         conversationTimelineView.setVisibility(View.GONE);
-        conversationSearchScroll.setVisibility(View.VISIBLE);
+        conversationSearchResults.setVisibility(View.VISIBLE);
         conversationSearchField.setText("");
         conversationSearchField.requestFocus();
         renderConversationSearchResults(true);
@@ -5547,18 +9298,15 @@ public final class MainActivity extends Activity {
         conversationSearchField.clearFocus();
         conversationSearchActive = false;
         conversationSearchButton.setContentDescription("Tìm tin nhắn trong cuộc trò chuyện");
-        conversationComposer.setVisibility(View.VISIBLE);
+        conversationComposer.setVisibility(isClosedGroup(selectedConversation) ? View.GONE : View.VISIBLE);
         conversationSearchQuery = "";
         conversationSearchField.setText("");
         conversationSearchField.setVisibility(View.GONE);
         conversationTitle.setVisibility(View.VISIBLE);
         conversationSearchButton.setVisibility(View.VISIBLE);
-        conversationSearchScroll.setVisibility(View.GONE);
+        conversationSearchResults.setVisibility(View.GONE);
         conversationTimelineView.setVisibility(View.VISIBLE);
         conversationSearchMessages.clear();
-        conversationSearchHistoryLoading = false;
-        conversationSearchHistoryLoaded = false;
-        conversationSearchHistoryPartial = false;
         renderConversationTimeline();
     }
 
@@ -5567,26 +9315,12 @@ public final class MainActivity extends Activity {
         cancelConversationHistorySearch();
         int generation = ++conversationSearchGeneration;
         conversationSearchMessages.clear();
-        conversationSearchPageIndex = 0;
-        conversationSearchScannedMessages = 0;
-        conversationSearchUnreadableMessages = 0;
-        conversationSearchHistoryLoading = false;
-        conversationSearchHistoryLoaded = false;
-        conversationSearchHistoryPartial = false;
         renderConversationSearchResults(true);
         if (!conversationSearchActive || query == null || query.trim().isEmpty()) return;
         Models.Conversation conversation = selectedConversation;
         if (conversation == null) return;
         pendingConversationSearch = () -> startConversationHistorySearch(conversation, generation, query);
-        mainHandler.postDelayed(pendingConversationSearch, 300L);
-    }
-
-    private void startConversationHistorySearchNow() {
-        if (pendingConversationSearch == null) return;
-        mainHandler.removeCallbacks(pendingConversationSearch);
-        Runnable start = pendingConversationSearch;
-        pendingConversationSearch = null;
-        start.run();
+        mainHandler.postDelayed(pendingConversationSearch, GLOBAL_SEARCH_DEBOUNCE_MS);
     }
 
     private void startConversationHistorySearch(
@@ -5594,8 +9328,6 @@ public final class MainActivity extends Activity {
         pendingConversationSearch = null;
         String accountId = currentAccountId();
         if (accountId == null || !isCurrentConversationSearch(conversation, generation)) return;
-        conversationSearchHistoryLoading = true;
-        renderConversationSearchResults(true);
         ConversationHistorySearch.Source source = new ConversationHistorySearch.Source() {
             @Override public boolean remoteAvailable() {
                 return networkAvailable;
@@ -5613,6 +9345,7 @@ public final class MainActivity extends Activity {
                     }
 
                     @Override public void onFailure(Exception failure) {
+                        if (!isCurrentConversationSearch(conversation, generation)) return;
                         handleConversationAccessFailure(failure);
                         callback.onFailure(failure);
                     }
@@ -5623,11 +9356,13 @@ public final class MainActivity extends Activity {
                 chatRepository.loadOlderMessages(accountId, conversation.id, beforeSequence,
                         new ChatRepository.Callback<>() {
                             @Override public void onSuccess(ChatRepository.HistoryPage page) {
+                                if (!isCurrentConversationSearch(conversation, generation)) return;
                                 if (page != null) handleConversationAccessFailure(page.refreshFailure);
                                 callback.onSuccess(page);
                             }
 
                             @Override public void onFailure(Exception failure) {
+                                if (!isCurrentConversationSearch(conversation, generation)) return;
                                 handleConversationAccessFailure(failure);
                                 callback.onFailure(failure);
                             }
@@ -5639,14 +9374,13 @@ public final class MainActivity extends Activity {
         conversationHistorySearch = new ConversationHistorySearch(query, source, processor, update ->
                 runOnUiThread(() -> {
                     if (!isCurrentConversationSearch(conversation, generation)) return;
+                    if (!update.complete) return;
                     conversationSearchMessages.clear();
                     conversationSearchMessages.addAll(update.matches);
-                    conversationSearchScannedMessages = update.scannedMessages;
-                    conversationSearchUnreadableMessages = update.unreadableMessages;
-                    conversationSearchHistoryLoading = update.loading;
-                    conversationSearchHistoryLoaded = update.complete;
-                    conversationSearchHistoryPartial = update.partial;
                     renderConversationSearchResults(false);
+                    if (update.partial) {
+                        showToast("Một phần lịch sử chưa thể tìm kiếm.");
+                    }
                 }));
         conversationHistorySearch.start();
     }
@@ -5666,7 +9400,7 @@ public final class MainActivity extends Activity {
                         continue;
                     }
                     String searchable = searchMessageText(message);
-                    if (ConversationHistorySearch.containsWholeNormalizedQuery(searchable, normalizedQuery)) {
+                    if (ConversationHistorySearch.containsNormalizedQuery(searchable, normalizedQuery)) {
                         matches.add(new ConversationHistorySearch.Match(message.wire, searchable));
                     }
                 }
@@ -5719,7 +9453,7 @@ public final class MainActivity extends Activity {
 
     private String searchSenderName(Models.WireMessage message, Models.Conversation conversation) {
         if (conversation == null) return "Thành viên";
-        if (identity != null && message.senderDeviceId.equals(identity.deviceId())) return "Bạn";
+        if (isOwnMessage(message)) return "Bạn";
         if (!"GROUP".equals(conversation.type)) return conversationRowTitle(conversation);
         String name = message.senderUserId == null
                 ? null : conversation.memberDisplayNames.get(message.senderUserId);
@@ -5762,92 +9496,10 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void renderConversationSearchResults(boolean resetPage) {
-        if (!conversationSearchActive || messageColumn == null) return;
-        messageColumn.removeAllViews();
-        if (resetPage) conversationSearchPageIndex = 0;
-        String query = conversationSearchQuery == null ? "" : conversationSearchQuery.trim();
-        if (query.isEmpty()) {
-            messageColumn.addView(Ui.muted(this, "Nhập từ khóa để tìm trong lịch sử tin nhắn."), Ui.matchWidthWrap());
-            return;
-        }
-        String progress = conversationSearchHistoryLoading
-                ? "Đang quét lịch sử · đã kiểm tra " + conversationSearchScannedMessages + " tin"
-                : conversationSearchHistoryPartial
-                        ? "Kết quả một phần · " + conversationSearchScannedMessages + " tin đã kiểm tra"
-                        : !networkAvailable
-                                ? "Đã tìm hết lịch sử trên thiết bị · " + conversationSearchScannedMessages + " tin"
-                                : "Đã quét hết lịch sử · " + conversationSearchScannedMessages + " tin";
-        messageColumn.addView(Ui.muted(this, progress), Ui.matchWidthWrap());
-        if (conversationSearchHistoryPartial) {
-            messageColumn.addView(Ui.muted(this,
-                    "Một phần lịch sử chưa thể kiểm tra; kết quả có thể chưa đầy đủ."), Ui.matchWidthWrap());
-        }
-        if (conversationSearchMessages.isEmpty()) {
-            String empty = conversationSearchHistoryLoading
-                    ? "Đang tìm trong các tin đã lưu…"
-                    : conversationSearchHistoryPartial
-                            ? "Không tìm thấy trong phần lịch sử có thể kiểm tra."
-                            : "Không tìm thấy tin nhắn phù hợp.";
-            TextView state = Ui.muted(this, empty);
-            state.setMinHeight(Ui.dp(this, 72));
-            state.setGravity(Gravity.CENTER_VERTICAL);
-            messageColumn.addView(state, Ui.matchWidthWrap());
-            if (conversationSearchHistoryPartial && !conversationSearchHistoryLoading) {
-                Button retry = Ui.secondaryButton(this, "Thử lại tìm kiếm");
-                retry.setOnClickListener(view -> {
-                    scheduleConversationHistorySearch(conversationSearchQuery);
-                    startConversationHistorySearchNow();
-                });
-                messageColumn.addView(retry, Ui.matchWidthWrap());
-            }
-            return;
-        }
-        final int resultPageSize = 50;
-        int pageCount = (conversationSearchMessages.size() + resultPageSize - 1) / resultPageSize;
-        conversationSearchPageIndex = Math.max(0, Math.min(conversationSearchPageIndex, pageCount - 1));
-        int start = conversationSearchPageIndex * resultPageSize;
-        int end = Math.min(conversationSearchMessages.size(), start + resultPageSize);
-        for (int index = start; index < end; index++) {
-            ConversationHistorySearch.Match match = conversationSearchMessages.get(index);
-            DecryptedMessage message = new DecryptedMessage(match.message, match.plaintext);
-            String body = displayMessageText(message);
-            String sender = messageSenderName(message, selectedConversation);
-            messageColumn.addView(conversationSearchResultRow(match, sender, body), Ui.matchWidthWrap());
-            View divider = new View(this);
-            divider.setBackgroundColor(getColor(R.color.chat_divider));
-            LinearLayout.LayoutParams dividerParams = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 4));
-            dividerParams.leftMargin = Ui.dp(this, 72);
-            messageColumn.addView(divider, dividerParams);
-        }
-        LinearLayout navigation = Ui.row(this, 8);
-        Button previous = Ui.secondaryButton(this, "Trước");
-        previous.setEnabled(conversationSearchPageIndex > 0);
-        previous.setOnClickListener(view -> {
-            if (conversationSearchPageIndex > 0) conversationSearchPageIndex--;
-            renderConversationSearchResults(false);
-        });
-        TextView range = Ui.muted(this, (start + 1) + "–" + end + " / " + conversationSearchMessages.size());
-        range.setGravity(Gravity.CENTER);
-        Button next = Ui.secondaryButton(this, "Tiếp");
-        next.setEnabled(conversationSearchPageIndex + 1 < pageCount);
-        next.setOnClickListener(view -> {
-            if (conversationSearchPageIndex + 1 < pageCount) conversationSearchPageIndex++;
-            renderConversationSearchResults(false);
-        });
-        navigation.addView(previous, new LinearLayout.LayoutParams(0, Ui.dp(this, 44), 1));
-        navigation.addView(range, new LinearLayout.LayoutParams(0, Ui.dp(this, 44), 1));
-        navigation.addView(next, new LinearLayout.LayoutParams(0, Ui.dp(this, 44), 1));
-        messageColumn.addView(navigation, Ui.matchWidthWrap());
-        if (conversationSearchHistoryPartial && !conversationSearchHistoryLoading) {
-            Button retry = Ui.secondaryButton(this, "Thử lại tìm kiếm");
-            retry.setOnClickListener(view -> {
-                scheduleConversationHistorySearch(conversationSearchQuery);
-                startConversationHistorySearchNow();
-            });
-            messageColumn.addView(retry, Ui.matchWidthWrap());
-        }
+    private void renderConversationSearchResults(boolean resetPosition) {
+        if (!conversationSearchActive || conversationSearchAdapter == null) return;
+        conversationSearchAdapter.notifyDataSetChanged();
+        if (resetPosition && conversationSearchResults != null) conversationSearchResults.setSelection(0);
     }
 
     private View conversationSearchResultRow(
@@ -5891,9 +9543,9 @@ public final class MainActivity extends Activity {
         conversationSearchField.setText("");
         conversationSearchField.setVisibility(View.GONE);
         conversationTitle.setVisibility(View.VISIBLE);
-        conversationComposer.setVisibility(View.VISIBLE);
+        conversationComposer.setVisibility(isClosedGroup(selectedConversation) ? View.GONE : View.VISIBLE);
         conversationSearchButton.setContentDescription("Tìm tin nhắn trong cuộc trò chuyện");
-        conversationSearchScroll.setVisibility(View.GONE);
+        conversationSearchResults.setVisibility(View.GONE);
         conversationTimelineView.setVisibility(View.VISIBLE);
         conversationSearchMessages.clear();
         conversationHistoryContextMode = true;
@@ -6046,13 +9698,18 @@ public final class MainActivity extends Activity {
                 for (MessageOutboxEntity row : safeRows) {
                     byte[] key = null;
                     try {
-                        key = conversationKeyStore.loadAcknowledged(
-                                conversation.id, row.membershipVersion);
+                        key = row.protocolVersion >= MessageCrypto.DIRECT_PROTOCOL_VERSION
+                                ? conversationKeyStore.load(conversation.id, row.membershipVersion)
+                                : conversationKeyStore.loadAcknowledged(conversation.id, row.membershipVersion);
                         if (key == null) continue;
                         Models.WireMessage wire = row.toPendingWireMessage();
-                        String plaintext = MessageCrypto.decryptConversationPayload(
-                                key, conversation.id, wire.senderDeviceId, wire.clientMessageId,
-                                wire.membershipVersion, wire.packetKind, wire.nonce, wire.ciphertext);
+                        String plaintext = wire.protocolVersion >= MessageCrypto.DIRECT_PROTOCOL_VERSION
+                                ? MessageCrypto.decryptDirectConversationPayload(
+                                        key, conversation.id, wire.senderDeviceId, wire.clientMessageId,
+                                        wire.membershipVersion, wire.packetKind, wire.nonce, wire.ciphertext)
+                                : MessageCrypto.decryptConversationPayload(
+                                        key, conversation.id, wire.senderDeviceId, wire.clientMessageId,
+                                        wire.membershipVersion, wire.packetKind, wire.nonce, wire.ciphertext);
                         decrypted.add(new DecryptedMessage(wire, plaintext, true, row.state));
                     } catch (Exception exception) {
                         // A queued item stays encrypted and visible as unavailable if its local key is gone.
@@ -6130,7 +9787,6 @@ public final class MainActivity extends Activity {
         if (beforeSequence < 1) return;
         if (conversationOlderAttemptedBefore == beforeSequence) return;
         conversationOlderPageLoading = true;
-        setChatStatus("Đang tải tin cũ hơn…");
         chatRepository.loadOlderMessages(accountId, conversation.id, beforeSequence, new ChatRepository.Callback<>() {
             @Override
             public void onSuccess(ChatRepository.HistoryPage page) {
@@ -6260,9 +9916,13 @@ public final class MainActivity extends Activity {
                 if (message.protocolVersion >= 2) {
                     byte[] key = conversationKeyByVersion.get(message.membershipVersion);
                     if (key == null) throw new IllegalStateException("Conversation key is unavailable.");
-                    plaintext = MessageCrypto.decryptConversationPayload(
-                            key, conversation.id, message.senderDeviceId, message.clientMessageId,
-                            message.membershipVersion, message.packetKind, message.nonce, message.ciphertext);
+                    plaintext = message.protocolVersion >= MessageCrypto.DIRECT_PROTOCOL_VERSION
+                            ? MessageCrypto.decryptDirectConversationPayload(
+                                    key, conversation.id, message.senderDeviceId, message.clientMessageId,
+                                    message.membershipVersion, message.packetKind, message.nonce, message.ciphertext)
+                            : MessageCrypto.decryptConversationPayload(
+                                    key, conversation.id, message.senderDeviceId, message.clientMessageId,
+                                    message.membershipVersion, message.packetKind, message.nonce, message.ciphertext);
                 } else {
                     plaintext = MessageCrypto.decryptText(
                             identities, identity, conversation.id, message.senderDeviceId, message.clientMessageId,
@@ -6293,6 +9953,8 @@ public final class MainActivity extends Activity {
         int previousPendingCount = lastRenderedPendingCount;
         boolean wasNearBottom = conversationTimelineView.getCount() == 0
                 || conversationTimelineView.getLastVisiblePosition() >= conversationTimelineView.getCount() - 2;
+        ListView renderedTimelineView = conversationTimelineView;
+        int renderedViewGeneration = conversationViewGeneration;
         long firstSequence = conversationMessages.stream()
                 .mapToLong(message -> message.wire.sequenceNumber).filter(sequence -> sequence > 0)
                 .min().orElse(0);
@@ -6310,7 +9972,6 @@ public final class MainActivity extends Activity {
             lastRenderedFirstSequence = 0;
             lastRenderedLastSequence = 0;
             lastRenderedPendingCount = 0;
-            conversationTimelineRows.add(TimelineRow.empty("Chưa có tin nhắn được lưu trên thiết bị."));
         } else {
             lastRenderedFirstSequence = firstSequence;
             lastRenderedLastSequence = lastSequence;
@@ -6325,26 +9986,61 @@ public final class MainActivity extends Activity {
                 conversationTimelineRows.add(TimelineRow.message(message));
             }
         }
+        if (isClosedGroup(selectedConversation) && !conversationHistoryContextMode) {
+            conversationTimelineRows.add(TimelineRow.groupClosed());
+        }
         conversationTimelineAdapter.notifyDataSetChanged();
-        conversationTimelineView.post(() -> {
-            if (renderedConversationId == null || conversationTimelineView == null || selectedConversation == null
+        renderedTimelineView.post(() -> {
+            if (renderedViewGeneration != conversationViewGeneration
+                    || renderedTimelineView != conversationTimelineView
+                    || renderedConversationId == null || selectedConversation == null
                     || !renderedConversationId.equals(selectedConversation.id)) return;
             if (pendingConversationHighlightSequence > 0) {
                 scrollTimelineToSequence(pendingConversationHighlightSequence, true);
                 pendingConversationHighlightSequence = 0;
                 return;
+            } else if (conversationInitialScrollPending && !conversationTimelineRows.isEmpty()) {
+                conversationInitialScrollPending = false;
+                scrollTimelineToBottom(renderedTimelineView, renderedViewGeneration, renderedConversationId);
+                return;
             }
             if (prependedOlderHistory) {
                 int anchorPosition = indexOfTimelineKey(previousAnchorKey);
-                if (anchorPosition >= 0) conversationTimelineView.setSelectionFromTop(anchorPosition, previousAnchorTop);
+                if (anchorPosition >= 0) renderedTimelineView.setSelectionFromTop(anchorPosition, previousAnchorTop);
             } else if (wasEmpty || (wasNearBottom && (lastSequence > previousLastSequence
                     || renderedPendingCount > previousPendingCount))) {
-                conversationTimelineView.setSelection(Math.max(0, conversationTimelineRows.size() - 1));
+                scrollTimelineToBottom(renderedTimelineView, renderedViewGeneration, renderedConversationId);
             } else if (previousAnchorKey != null) {
                 int anchorPosition = indexOfTimelineKey(previousAnchorKey);
-                if (anchorPosition >= 0) conversationTimelineView.setSelectionFromTop(anchorPosition, previousAnchorTop);
+                if (anchorPosition >= 0) renderedTimelineView.setSelectionFromTop(anchorPosition, previousAnchorTop);
             }
         });
+    }
+
+    private void scrollTimelineToBottom(ListView timelineView, int viewGeneration, UUID conversationId) {
+        if (timelineView == null || conversationTimelineAdapter == null) return;
+        int lastPosition = conversationTimelineAdapter.getCount() - 1;
+        if (lastPosition < 0) return;
+        android.view.ViewTreeObserver.OnGlobalLayoutListener alignLatestMessage = new android.view.ViewTreeObserver.OnGlobalLayoutListener() {
+            @Override public void onGlobalLayout() {
+                android.view.ViewTreeObserver observer = timelineView.getViewTreeObserver();
+                if (observer.isAlive()) observer.removeOnGlobalLayoutListener(this);
+                if (viewGeneration != conversationViewGeneration || timelineView != conversationTimelineView
+                        || selectedConversation == null || !conversationId.equals(selectedConversation.id)) return;
+                int currentLastPosition = conversationTimelineAdapter.getCount() - 1;
+                if (currentLastPosition < 0) return;
+                int childIndex = currentLastPosition - timelineView.getFirstVisiblePosition();
+                if (childIndex < 0 || childIndex >= timelineView.getChildCount()) {
+                    timelineView.smoothScrollToPosition(currentLastPosition);
+                    return;
+                }
+                View lastRow = timelineView.getChildAt(childIndex);
+                int bottomAlignedTop = timelineView.getHeight() - timelineView.getPaddingBottom() - lastRow.getHeight();
+                timelineView.setSelectionFromTop(currentLastPosition, bottomAlignedTop);
+            }
+        };
+        timelineView.getViewTreeObserver().addOnGlobalLayoutListener(alignLatestMessage);
+        timelineView.setSelection(lastPosition);
     }
 
     private int indexOfTimelineKey(String key) {
@@ -6395,6 +10091,24 @@ public final class MainActivity extends Activity {
             if (row.message != null) {
                 return row.dateHeader ? messageDateBadge(row.message) : messageBubble(row.message);
             }
+            if ("group:closed".equals(row.key)) {
+                TextView badge = new TextView(MainActivity.this);
+                badge.setText(row.emptyText);
+                badge.setTextColor(Color.WHITE);
+                badge.setTextSize(12);
+                badge.setGravity(Gravity.CENTER);
+                badge.setPadding(Ui.dp(MainActivity.this, 12), Ui.dp(MainActivity.this, 4),
+                        Ui.dp(MainActivity.this, 12), Ui.dp(MainActivity.this, 4));
+                GradientDrawable background = new GradientDrawable();
+                background.setColor(Color.rgb(164, 173, 169));
+                background.setCornerRadius(Ui.dp(MainActivity.this, 16));
+                badge.setBackground(background);
+                LinearLayout.LayoutParams params = Ui.wrap();
+                params.gravity = Gravity.CENTER_HORIZONTAL;
+                params.topMargin = Ui.dp(MainActivity.this, 8);
+                params.bottomMargin = Ui.dp(MainActivity.this, 8);
+                return badgeWithParams(badge, params);
+            }
             TextView empty = Ui.muted(MainActivity.this, row.emptyText);
             empty.setMinHeight(Ui.dp(MainActivity.this, 72));
             empty.setGravity(Gravity.CENTER_VERTICAL);
@@ -6408,7 +10122,7 @@ public final class MainActivity extends Activity {
         for (DecryptedMessage message : conversationMessages) {
             byClientMessageId.put(message.wire.clientMessageId, message);
         }
-        if (!conversationHistoryContextMode) {
+        if (!conversationHistoryContextMode && !isClosedGroup(selectedConversation)) {
             for (DecryptedMessage message : pendingConversationMessages) {
                 byClientMessageId.putIfAbsent(message.wire.clientMessageId, message);
             }
@@ -6458,7 +10172,7 @@ public final class MainActivity extends Activity {
     }
 
     private View messageBubble(DecryptedMessage message) {
-        boolean own = message.wire.senderDeviceId.equals(identity.deviceId());
+        boolean own = isOwnMessage(message.wire);
         boolean groupChat = selectedConversation != null && "GROUP".equals(selectedConversation.type);
         boolean groupIncoming = groupChat && !own;
         String senderName = messageSenderName(message, selectedConversation);
@@ -6511,15 +10225,13 @@ public final class MainActivity extends Activity {
         time.setTextSize(12);
         content.addView(bubble, Ui.wrap());
         LinearLayout.LayoutParams timeParams = Ui.wrap();
-        timeParams.topMargin = Ui.dp(this, 4);
+        timeParams.topMargin = Ui.dp(this, 2);
         content.addView(time, timeParams);
-        if (message.pending) {
+        if (message.pending && (MessageOutboxEntity.WAITING_FOR_KEY_REFRESH.equals(message.outboxState)
+                || MessageOutboxEntity.FAILED.equals(message.outboxState))) {
             String deliveryState = MessageOutboxEntity.WAITING_FOR_KEY_REFRESH.equals(message.outboxState)
                     ? "Khóa đã thay đổi · chọn nội dung để gửi lại"
-                    : MessageOutboxEntity.FAILED.equals(message.outboxState)
-                    ? "Chưa gửi · chạm để thử lại"
-                    : MessageOutboxEntity.SENDING.equals(message.outboxState)
-                    ? "Đang gửi…" : "Đang chờ gửi";
+                    : "Chưa gửi · chạm để thử lại";
             TextView delivery = Ui.muted(this, deliveryState);
             delivery.setTextSize(12);
             if (MessageOutboxEntity.WAITING_FOR_KEY_REFRESH.equals(message.outboxState)) {
@@ -6583,6 +10295,7 @@ public final class MainActivity extends Activity {
         TextView fileSize = Ui.muted(this, formatAttachmentSize(attachment.originalSize));
         fileSize.setTextSize(12);
         fileSize.setMaxLines(1);
+        fileSize.setEllipsize(android.text.TextUtils.TruncateAt.END);
         fileDetails.addView(fileName, Ui.matchWidthWrap());
         fileDetails.addView(fileSize, Ui.matchWidthWrap());
         fileCard.addView(fileDetails, Ui.wrap());
@@ -6630,7 +10343,7 @@ public final class MainActivity extends Activity {
                 : imagePreviewServerFailures.contains(attachment.attachmentId)
                         ? "Không kết nối được máy chủ · chạm để thử lại"
                         : "Không tải được ảnh · chạm để thử lại";
-        TextView state = Ui.muted(this, failed ? failureMessage : "Đang tải ảnh…");
+        TextView state = Ui.muted(this, failed ? failureMessage : "");
         state.setGravity(Gravity.CENTER);
         state.setMaxWidth(previewWidth);
         state.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
@@ -6768,15 +10481,12 @@ public final class MainActivity extends Activity {
     }
 
     private void retryPendingMessage(UUID clientMessageId) {
-        if (!networkAvailable) {
-            showToast("Không có kết nối mạng.");
-            return;
-        }
+        if (!requireNetworkForAction()) return;
         String accountId = currentAccountId();
         if (accountId == null) return;
         chatRepository.retryOutboxMessage(accountId, clientMessageId, new ChatRepository.Callback<>() {
             @Override public void onSuccess(Void ignored) {
-                chatRepository.flushOutbox(accountId, new ChatRepository.Callback<>() {
+                chatRepository.sendOutboxMessage(accountId, clientMessageId, new ChatRepository.Callback<>() {
                     @Override public void onSuccess(Void sent) { showToast("Đã gửi tin nhắn."); }
                     @Override public void onFailure(Exception failure) {
                         if (failure instanceof ApiClient.ApiFailure apiFailure) {
@@ -6817,7 +10527,7 @@ public final class MainActivity extends Activity {
 
     private String messageSenderName(DecryptedMessage message, Models.Conversation conversation) {
         if (conversation == null) return "Thành viên";
-        boolean own = identity != null && message.wire.senderDeviceId.equals(identity.deviceId());
+        boolean own = isOwnMessage(message.wire);
         if (own) return "Bạn";
         if (!"GROUP".equals(conversation.type)) return conversationRowTitle(conversation);
         UUID senderUserId = message.wire.senderUserId;
@@ -6827,7 +10537,7 @@ public final class MainActivity extends Activity {
     }
 
     private String avatarNameForMessage(DecryptedMessage message, String senderName) {
-        boolean own = identity != null && message.wire.senderDeviceId.equals(identity.deviceId());
+        boolean own = isOwnMessage(message.wire);
         if (own && profile != null && profile.displayName != null && !profile.displayName.isBlank()) {
             return profile.displayName;
         }
@@ -6837,17 +10547,40 @@ public final class MainActivity extends Activity {
     }
 
     private View messageAvatar(DecryptedMessage message, String avatarName) {
-        boolean own = identity != null && message.wire.senderDeviceId.equals(identity.deviceId());
+        boolean own = isOwnMessage(message.wire);
+        HomeListAvatar avatar = homeListAvatar(avatarName);
         if (own && ownAvatarBitmap != null && !ownAvatarBitmap.isRecycled()) {
-            ImageView image = new ImageView(this);
-            image.setImageBitmap(ownAvatarBitmap);
-            image.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            image.setBackgroundResource(R.drawable.bg_avatar_circle);
-            image.setClipToOutline(true);
-            image.setContentDescription("Ảnh đại diện của bạn");
-            return image;
+            avatar.showBitmap(ownAvatarBitmap);
+            return avatar;
         }
-        return homeListAvatar(avatarName);
+        if (!own) {
+            UUID peerUserId = null;
+            if (selectedConversation != null && "GROUP".equals(selectedConversation.type)) {
+                peerUserId = message.wire.senderUserId;
+                if (peerUserId == null) peerUserId = chatSenderUsersByDevice.get(message.wire.senderDeviceId);
+            } else {
+                peerUserId = directConversationPeer(selectedConversation);
+            }
+            if (peerUserId != null) {
+                bindPeerAvatar(avatar, peerUserId, avatarName);
+                if (selectedConversation != null && "GROUP".equals(selectedConversation.type)) {
+                    UUID memberId = peerUserId;
+                    UUID groupId = selectedConversation.id;
+                    avatar.setContentDescription("Xem thông tin " + avatarName);
+                    avatar.setOnClickListener(view -> showPersonProfileDialog(memberId, avatarName, null, groupId));
+                }
+            }
+        }
+        return avatar;
+    }
+
+    private boolean isOwnMessage(Models.WireMessage message) {
+        if (message == null) return false;
+        if (session != null && message.senderUserId != null) {
+            return session.userId().equals(message.senderUserId);
+        }
+        return identity != null && message.senderDeviceId != null
+                && message.senderDeviceId.equals(identity.deviceId());
     }
 
     private String messageDateKey(DecryptedMessage message) {
@@ -6946,6 +10679,7 @@ public final class MainActivity extends Activity {
     }
 
     private void requestCamera() {
+        if (!requireNetworkForAction()) return;
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[] {Manifest.permission.CAMERA}, CAMERA_PERMISSION);
             return;
@@ -6954,6 +10688,7 @@ public final class MainActivity extends Activity {
     }
 
     private void takePhoto() {
+        if (!requireNetworkForAction()) return;
         try {
             ContentValues values = new ContentValues();
             values.put(MediaStore.Images.Media.DISPLAY_NAME, "chatapp-" + System.currentTimeMillis() + ".jpg");
@@ -6974,6 +10709,12 @@ public final class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == PUSH_PERMISSION) {
+            if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                PushTokenRegistrar.registerCurrentToken(this);
+            }
+            return;
+        }
         if (requestCode == CAMERA_PERMISSION) {
             if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
                 takePhoto();
@@ -6987,6 +10728,15 @@ public final class MainActivity extends Activity {
     @SuppressWarnings("deprecation")
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        IntentResult scan = IntentIntegrator.parseActivityResult(requestCode, resultCode, data);
+        if (scan != null) {
+            if (scan.getContents() == null) {
+                showToast("Đã hủy quét mã QR.");
+            } else {
+                handleDeviceSwitchQr(scan.getContents());
+            }
+            return;
+        }
         if (resultCode != RESULT_OK) {
             if (requestCode == TAKE_PHOTO && pendingCameraUri != null) {
                 getContentResolver().delete(pendingCameraUri, null, null);
@@ -7015,12 +10765,14 @@ public final class MainActivity extends Activity {
     }
 
     private void uploadSelectedAttachment(Uri source) {
+        if (!requireNetworkForAction()) return;
         Models.Conversation conversation = selectedConversation;
         if (conversation == null) {
             showToast("Mở một cuộc trò chuyện trước khi chọn tệp.");
             return;
         }
-        attachmentTransfer.uploadAndSend(source, conversation, identity, new AttachmentTransfer.Callback() {
+        attachmentTransfer.uploadAndSend(source, conversation,
+                session == null ? null : session.userId(), identity, new AttachmentTransfer.Callback() {
             @Override
             public void onProgress(String status) {
                 runOnUiThread(() -> setChatStatus(status));
@@ -7047,10 +10799,10 @@ public final class MainActivity extends Activity {
 
     private void showAddChoice() {
         new AlertDialog.Builder(this)
-                .setTitle("Thêm")
                 .setItems(new CharSequence[] {"Thêm bạn", "Thêm nhóm"}, (dialog, which) -> {
                     if (which == 0) {
-                        showHome(Tab.FRIENDS);
+                        dialog.dismiss();
+                        if (globalSearchField != null) Ui.requestSoftKeyboard(this, globalSearchField);
                     } else {
                         chooseGroupMembers();
                     }
@@ -7073,30 +10825,61 @@ public final class MainActivity extends Activity {
                 if (!accountId.equals(currentAccountId()) || conversations == null) return;
                 for (Models.Conversation conversation : conversations) {
                     if ("DIRECT".equals(conversation.type)
-                            && conversation.memberUserIds.contains(friend.userId)) {
+                            && conversation.memberUserIds.contains(friend.userId)
+                            && (conversation.latestSequence > 0 || !conversation.keySetupRequired)) {
                         showConversation(conversation);
                         return;
                     }
                 }
-                if (!networkAvailable) {
-                    showToast("Không có kết nối mạng.");
-                    return;
-                }
-                createChatWithFriendOnline(friend);
+                findExistingConversationOrOpenDraft(friend);
             }
         });
     }
 
-    private void createChatWithFriendOnline(Models.Friend friend) {
-        api.createConversation("DIRECT", null, List.of(friend.userId), new ApiClient.Callback<>() {
+    private void openDraftChatWithFriend(Models.Friend friend) {
+        if (session == null || friend == null) return;
+        UUID draftId = UUID.randomUUID();
+        UUID ownerId = session.userId();
+        String friendName = friend.displayName == null || friend.displayName.isBlank()
+                ? (friend.handle == null || friend.handle.isBlank() ? "Bạn bè" : "@" + friend.handle)
+                : friend.displayName;
+        Map<UUID, String> names = new LinkedHashMap<>();
+        names.put(friend.userId, friendName);
+        pendingDirectConversationId = draftId;
+        pendingDirectFriend = friend;
+        pendingDirectCreationInProgress = false;
+        Models.Conversation draft = new Models.Conversation(
+                draftId, "DIRECT", friendName, ownerId, 1, "ACTIVE", false, true,
+                List.of(ownerId, friend.userId), names, 0, null);
+        showConversation(draft);
+    }
+
+    private void findExistingConversationOrOpenDraft(Models.Friend friend) {
+        if (!networkAvailable) {
+            openDraftChatWithFriend(friend);
+            return;
+        }
+        api.conversations(new ApiClient.Callback<>() {
             @Override
-            public void onSuccess(Models.Conversation conversation) {
-                refreshConversationCache();
-                showConversation(conversation);
+            public void onSuccess(List<Models.Conversation> conversations) {
+                for (Models.Conversation conversation : conversations) {
+                    if ("DIRECT".equals(conversation.type)
+                            && conversation.memberUserIds.contains(friend.userId)
+                            && (conversation.latestSequence > 0 || !conversation.keySetupRequired)) {
+                        refreshConversationCache();
+                        showConversation(conversation);
+                        return;
+                    }
+                }
+                openDraftChatWithFriend(friend);
             }
 
             @Override
             public void onFailure(ApiClient.ApiFailure failure) {
+                if ("NO_NETWORK".equals(failure.code())) {
+                    openDraftChatWithFriend(friend);
+                    return;
+                }
                 showFailureToast(failure);
                 handleAuthFailure(failure);
             }
@@ -7104,7 +10887,417 @@ public final class MainActivity extends Activity {
     }
 
     private void chooseGroupMembers() {
-        observeCachedFriendsOnce(friends -> showGroupCreationDialog(friends, ""));
+        Tab returnTab = currentHomeTab == null ? Tab.CHATS : currentHomeTab;
+        String originScreen = currentScreenIdentity;
+        observeCachedFriendsOnce(friends -> {
+            if (originScreen == null || !originScreen.equals(currentScreenIdentity)) return;
+            showGroupCreationScreen(friends, returnTab);
+        });
+    }
+
+    private void chooseAdditionalGroupMembers(Models.Conversation conversation) {
+        if (!isActiveGroupMember(conversation)) {
+            showToast("Bạn không còn là thành viên nhóm.");
+            return;
+        }
+        if (!conversation.keyReady) {
+            showToast("Khóa nhóm chưa sẵn sàng. Hãy thử lại sau.");
+            return;
+        }
+        if (groupAdditionRequestInFlight) {
+            showToast("Đang thêm thành viên. Vui lòng đợi.");
+            return;
+        }
+        String originScreen = currentScreenIdentity;
+        observeCachedFriendsOnce(friends -> {
+            if (originScreen == null || !originScreen.equals(currentScreenIdentity)
+                    || selectedConversation == null || !conversation.id.equals(selectedConversation.id)) return;
+            showGroupMemberAdditionScreen(conversation, friends);
+        });
+    }
+
+    private List<Models.Friend> additionalGroupFriends(
+            Models.Conversation conversation, List<Models.Friend> friends) {
+        Set<UUID> existingMembers = new HashSet<>(conversation.memberUserIds);
+        List<Models.Friend> available = new ArrayList<>();
+        for (Models.Friend friend : acceptedFriends(friends)) {
+            if (!existingMembers.contains(friend.userId)) available.add(friend);
+        }
+        return available;
+    }
+
+    private void leaveGroupMemberAdditionScreen() {
+        if (!"group-add-members".equals(currentScreenIdentity)) return;
+        if (groupAdditionRequestInFlight) {
+            showToast("Đang thêm thành viên. Vui lòng đợi.");
+            return;
+        }
+        if (pendingGroupMemberSearch != null) {
+            mainHandler.removeCallbacks(pendingGroupMemberSearch);
+            pendingGroupMemberSearch = null;
+        }
+        Models.Conversation conversation = groupAdditionReturnConversation;
+        groupAdditionReturnConversation = null;
+        if (conversation != null) showConversation(conversation);
+        else showHome(Tab.CHATS, ScreenDirection.BACK);
+    }
+
+    private void showGroupMemberAdditionScreen(
+            Models.Conversation conversation, List<Models.Friend> friends) {
+        removeHomeDataObservers();
+        removeGlobalSearchCacheObservers();
+        removeConversationMessagesObserver();
+        if (pendingGroupMemberSearch != null) {
+            mainHandler.removeCallbacks(pendingGroupMemberSearch);
+            pendingGroupMemberSearch = null;
+        }
+        groupAdditionReturnConversation = conversation;
+        groupAdditionRequestInFlight = false;
+        ScreenSwap swap = beginScreenSwap("group-add-members", ScreenDirection.FORWARD);
+        authScreen = null;
+        profileDestination = null;
+        selectedConversation = null;
+        globalSearchField = null;
+
+        List<Models.Friend> availableFriends = new ArrayList<>(additionalGroupFriends(conversation, friends));
+        Set<UUID> selectedMembers = new java.util.LinkedHashSet<>();
+        UUID[] operationId = {null};
+        String[] operationSelection = {null};
+        int remainingSlots = Math.max(0, MAX_GROUP_MEMBERS - conversation.memberUserIds.size());
+
+        LinearLayout page = Ui.column(this, 0);
+        page.setBackgroundColor(getColor(R.color.surface));
+
+        LinearLayout toolbar = Ui.row(this, 8);
+        toolbar.setBackgroundResource(R.drawable.bg_chat_toolbar);
+        toolbar.setPadding(Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
+        ImageButton toolbarBack = new ImageButton(this);
+        toolbarBack.setImageResource(R.drawable.ic_arrow_back);
+        toolbarBack.setColorFilter(Color.WHITE);
+        toolbarBack.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        toolbarBack.setBackgroundColor(Color.TRANSPARENT);
+        toolbarBack.setContentDescription("Quay lại cuộc trò chuyện");
+        toolbar.addView(toolbarBack, new LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)));
+        TextView title = Ui.titleSmall(this, "Thêm thành viên");
+        title.setTextColor(Color.WHITE);
+        title.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+        title.setIncludeFontPadding(false);
+        title.setMaxLines(1);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        toolbar.addView(title, new LinearLayout.LayoutParams(0, Ui.dp(this, 48), 1));
+        page.addView(toolbar, Ui.matchWidthWrap());
+
+        LinearLayout searchPanel = Ui.column(this, 0);
+        searchPanel.setBackgroundColor(getColor(R.color.canvas));
+        searchPanel.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12));
+        EditText memberSearch = Ui.input(this, "Tìm bạn bè",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_FILTER);
+        memberSearch.setSingleLine(true);
+        memberSearch.setMinHeight(Ui.dp(this, 48));
+        memberSearch.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        memberSearch.setContentDescription("Tìm trong danh sách bạn bè đã kết bạn");
+        memberSearch.setBackgroundResource(R.drawable.bg_group_member_panel);
+        memberSearch.setBackgroundTintList(null);
+        android.graphics.drawable.Drawable searchIcon = getDrawable(R.drawable.ic_search).mutate();
+        searchIcon.setTint(getColor(R.color.muted_ink));
+        int searchIconSize = Ui.dp(this, 24);
+        searchIcon.setBounds(0, 0, searchIconSize, searchIconSize);
+        memberSearch.setCompoundDrawables(searchIcon, null, null, null);
+        memberSearch.setCompoundDrawablePadding(Ui.dp(this, 12));
+        searchPanel.addView(memberSearch, Ui.matchWidthWrap());
+        page.addView(searchPanel, Ui.matchWidthWrap());
+
+        View searchDivider = new View(this);
+        searchDivider.setBackgroundColor(getColor(R.color.outline));
+        page.addView(searchDivider, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 1)));
+
+        android.widget.ScrollView friendScroll = new android.widget.ScrollView(this);
+        hideScrollbars(friendScroll);
+        friendScroll.setBackgroundColor(getColor(R.color.surface));
+        friendScroll.setFillViewport(true);
+        friendScroll.setClipToPadding(false);
+        LinearLayout friendRows = Ui.column(this, 0);
+        friendRows.setBackgroundColor(getColor(R.color.surface));
+        friendScroll.addView(friendRows, new android.widget.ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        page.addView(friendScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+
+        TextView emptyState = Ui.muted(this, "");
+        emptyState.setTextSize(16);
+        emptyState.setTextColor(getColor(R.color.muted_ink));
+        emptyState.setGravity(Gravity.CENTER);
+        emptyState.setPadding(Ui.dp(this, 20), Ui.dp(this, 20), Ui.dp(this, 20), Ui.dp(this, 20));
+        emptyState.setMinHeight(Ui.dp(this, 64));
+
+        View footerDivider = new View(this);
+        footerDivider.setBackgroundColor(getColor(R.color.outline));
+        page.addView(footerDivider, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 1)));
+        LinearLayout footer = Ui.column(this, 8);
+        footer.setBackgroundColor(getColor(R.color.surface));
+        footer.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 12));
+        Button addMembers = Ui.primaryButton(this, "Thêm thành viên");
+        addMembers.setEnabled(false);
+        footer.addView(addMembers, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 48)));
+        page.addView(footer, Ui.matchWidthWrap());
+
+        String[] appliedQuery = {""};
+        boolean[] loadingFriends = {false};
+        Runnable[] renderFriends = {() -> { }};
+        Runnable[] updateControls = {() -> { }};
+        renderFriends[0] = () -> {
+            if (!"group-add-members".equals(currentScreenIdentity)) return;
+            if (pendingGroupMemberSearch != null) return;
+            int previousScrollY = friendScroll.getScrollY();
+            friendRows.removeAllViews();
+            String query = appliedQuery[0].trim();
+            if (loadingFriends[0]) {
+                updateControls[0].run();
+                return;
+            }
+            if (remainingSlots == 0 || availableFriends.isEmpty()) {
+                if (!query.isEmpty() && remainingSlots > 0) {
+                    updateControls[0].run();
+                    return;
+                }
+                emptyState.setText(remainingSlots == 0 ? GROUP_LIMIT_MESSAGE
+                        : !networkAvailable ? "Cần kết nối mạng để tải danh sách bạn bè."
+                        : "Chưa có bạn bè đã kết bạn để thêm.");
+                friendRows.addView(emptyState, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+                updateControls[0].run();
+                return;
+            }
+            List<Models.Friend> matchingFriends = new ArrayList<>();
+            for (Models.Friend friend : availableFriends) {
+                if (query.isEmpty() || matchesGroupMemberSearch(friend, query)) matchingFriends.add(friend);
+            }
+            if (matchingFriends.isEmpty()) {
+                updateControls[0].run();
+                return;
+            }
+            for (int index = 0; index < matchingFriends.size(); index++) {
+                Models.Friend friend = matchingFriends.get(index);
+                boolean isSelected = selectedMembers.contains(friend.userId);
+                LinearLayout row = groupCreationFriendRow(friend, isSelected);
+                row.setContentDescription((isSelected ? "Đã chọn " : "Chọn ")
+                        + groupMemberDisplayName(friend));
+                row.setOnClickListener(view -> {
+                    if (groupAdditionRequestInFlight) return;
+                    if (selectedMembers.contains(friend.userId)) {
+                        selectedMembers.remove(friend.userId);
+                    } else if (selectedMembers.size() >= remainingSlots) {
+                        showToast(GROUP_LIMIT_MESSAGE);
+                        return;
+                    } else {
+                        selectedMembers.add(friend.userId);
+                    }
+                    renderFriends[0].run();
+                });
+                friendRows.addView(row, Ui.matchWidthWrap());
+                if (index < matchingFriends.size() - 1) {
+                    View divider = new View(this);
+                    divider.setBackgroundColor(getColor(R.color.chat_divider));
+                    friendRows.addView(divider, new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 1)));
+                }
+            }
+            friendScroll.post(() -> friendScroll.scrollTo(0, previousScrollY));
+            updateControls[0].run();
+        };
+        updateControls[0] = () -> {
+            boolean enabled = !groupAdditionRequestInFlight;
+            toolbarBack.setEnabled(enabled);
+            memberSearch.setEnabled(enabled);
+            addMembers.setEnabled(enabled && !selectedMembers.isEmpty());
+            setGroupMemberRowsEnabled(friendRows, enabled);
+        };
+
+        toolbarBack.setOnClickListener(view -> leaveGroupMemberAdditionScreen());
+        memberSearch.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence value, int start, int count, int after) { }
+
+            @Override public void onTextChanged(CharSequence value, int start, int before, int count) {
+                if (pendingGroupMemberSearch != null) mainHandler.removeCallbacks(pendingGroupMemberSearch);
+                String query = value == null ? "" : value.toString().trim();
+                friendRows.removeAllViews();
+                pendingGroupMemberSearch = () -> {
+                    pendingGroupMemberSearch = null;
+                    if (!"group-add-members".equals(currentScreenIdentity)) return;
+                    appliedQuery[0] = query;
+                    renderFriends[0].run();
+                };
+                mainHandler.postDelayed(pendingGroupMemberSearch, GLOBAL_SEARCH_DEBOUNCE_MS);
+            }
+
+            @Override public void afterTextChanged(Editable value) { }
+        });
+        memberSearch.setOnEditorActionListener((view, actionId, event) -> {
+            if (actionId != EditorInfo.IME_ACTION_SEARCH) return false;
+            hideSoftKeyboard(memberSearch);
+            return true;
+        });
+
+        String groupAccountId = currentAccountId();
+        addMembers.setOnClickListener(view -> {
+            if (groupAdditionRequestInFlight) return;
+            if (!networkAvailable) {
+                showToast("Cần kết nối mạng để thêm thành viên.");
+                return;
+            }
+            if (!canAddGroupMembers(conversation) || identity == null || session == null
+                    || groupMemberAdditionManager == null || groupAccountId == null
+                    || !groupAccountId.equals(currentAccountId())) {
+                showToast("Không thể thêm thành viên lúc này.");
+                return;
+            }
+            List<UUID> members = new ArrayList<>();
+            for (Models.Friend friend : availableFriends) {
+                if (selectedMembers.contains(friend.userId)) members.add(friend.userId);
+            }
+            if (members.isEmpty()) {
+                showToast("Chọn ít nhất một người bạn.");
+                return;
+            }
+            members.sort((first, second) -> first.toString().compareTo(second.toString()));
+            String selectionKey = members.toString();
+            if (!selectionKey.equals(operationSelection[0])) {
+                operationSelection[0] = selectionKey;
+                operationId[0] = UUID.randomUUID();
+            }
+            if (pendingGroupMemberSearch != null) {
+                mainHandler.removeCallbacks(pendingGroupMemberSearch);
+                pendingGroupMemberSearch = null;
+            }
+            hideSoftKeyboard(memberSearch);
+            groupAdditionRequestInFlight = true;
+            updateControls[0].run();
+            int additionScreenGeneration = screenTransitionGeneration;
+            Session addingSession = session;
+            DeviceIdentityManager.DeviceIdentity addingIdentity = identity;
+            groupMemberAdditionManager.add(conversation, addingSession, addingIdentity, members, operationId[0],
+                    new GroupMemberAdditionManager.Callback() {
+                        private boolean isCurrentScreen() {
+                            return !isFinishing() && !isDestroyed()
+                                    && additionScreenGeneration == screenTransitionGeneration
+                                    && "group-add-members".equals(currentScreenIdentity)
+                                    && groupAccountId.equals(currentAccountId());
+                        }
+
+                        @Override public void onSuccess() {
+                            runOnUiThread(() -> {
+                                if (groupAccountId.equals(currentAccountId())) refreshConversationCache();
+                                if (!isCurrentScreen()) return;
+                                groupAdditionRequestInFlight = false;
+                                groupAdditionReturnConversation = null;
+                                List<UUID> updatedMemberIds = new ArrayList<>(conversation.memberUserIds);
+                                Map<UUID, String> updatedMemberNames = new LinkedHashMap<>(conversation.memberDisplayNames);
+                                for (Models.Friend friend : availableFriends) {
+                                    if (selectedMembers.contains(friend.userId) && !updatedMemberIds.contains(friend.userId)) {
+                                        updatedMemberIds.add(friend.userId);
+                                        updatedMemberNames.put(friend.userId, groupMemberDisplayName(friend));
+                                    }
+                                }
+                                Models.Conversation updated = new Models.Conversation(
+                                        conversation.id, conversation.type, conversation.title, conversation.ownerUserId,
+                                        conversation.membershipVersion, conversation.status, conversation.keyReady,
+                                        conversation.keySetupRequired, updatedMemberIds, updatedMemberNames,
+                                        conversation.latestSequence, conversation.latestMessage, conversation.groupAvatarId);
+                                showConversation(updated);
+                                showToast("Đã thêm thành viên vào nhóm.");
+                            });
+                        }
+
+                        @Override public void onFailure(ApiClient.ApiFailure failure) {
+                            runOnUiThread(() -> {
+                                if (!isCurrentScreen()) return;
+                                groupAdditionRequestInFlight = false;
+                                if ("MEMBERSHIP_VERSION_STALE".equals(failure.code())
+                                        || "GROUP_MEMBER_ALREADY_PRESENT".equals(failure.code())
+                                        || "GROUP_MEMBER_LIMIT_EXCEEDED".equals(failure.code())) {
+                                    groupAdditionReturnConversation = null;
+                                    refreshConversationCache();
+                                    showHome(Tab.CHATS, ScreenDirection.BACK);
+                                    showToast("GROUP_MEMBER_LIMIT_EXCEEDED".equals(failure.code())
+                                            ? GROUP_LIMIT_MESSAGE : "Nhóm đã thay đổi. Hãy chọn lại thành viên.");
+                                    return;
+                                }
+                                if ("GROUP_ADDITION_EXPIRED".equals(failure.code())
+                                        || "GROUP_RECIPIENT_DEVICES_CHANGED".equals(failure.code())
+                                        || "GROUP_HISTORY_KEYS_INCOMPLETE".equals(failure.code())) {
+                                    operationId[0] = null;
+                                    operationSelection[0] = null;
+                                }
+                                updateControls[0].run();
+                                showFailureToast(failure);
+                                handleAuthFailure(failure);
+                            });
+                        }
+                    });
+        });
+
+        root.addView(page, Ui.match());
+        finishScreenSwap(swap);
+        page.setFocusableInTouchMode(true);
+        page.requestFocus();
+        renderFriends[0].run();
+
+        if (remainingSlots > 0 && availableFriends.isEmpty() && networkAvailable && groupAccountId != null) {
+            loadingFriends[0] = true;
+            renderFriends[0].run();
+            int additionScreenGeneration = screenTransitionGeneration;
+            api.friends(new ApiClient.Callback<>() {
+                private boolean isCurrentScreen() {
+                    return !isFinishing() && !isDestroyed()
+                            && additionScreenGeneration == screenTransitionGeneration
+                            && "group-add-members".equals(currentScreenIdentity)
+                            && groupAccountId.equals(currentAccountId());
+                }
+
+                @Override public void onSuccess(List<Models.Friend> loadedFriends) {
+                    if (!isCurrentScreen()) return;
+                    availableFriends.clear();
+                    availableFriends.addAll(additionalGroupFriends(conversation, loadedFriends));
+                    loadingFriends[0] = false;
+                    renderFriends[0].run();
+                }
+
+                @Override public void onFailure(ApiClient.ApiFailure failure) {
+                    if (!isCurrentScreen()) return;
+                    loadingFriends[0] = false;
+                    renderFriends[0].run();
+                    showFailureToast(failure);
+                    handleAuthFailure(failure);
+                }
+            });
+        }
+    }
+
+    private void leaveGroupCreationScreen() {
+        if (!"group-creation".equals(currentScreenIdentity)) return;
+        if (groupCreationRequestInFlight) {
+            showToast("Đang tạo nhóm. Vui lòng đợi.");
+            return;
+        }
+        if (pendingGroupMemberSearch != null) {
+            mainHandler.removeCallbacks(pendingGroupMemberSearch);
+            pendingGroupMemberSearch = null;
+        }
+        Tab destination = groupCreationReturnTab == null ? Tab.CHATS : groupCreationReturnTab;
+        groupCreationReturnTab = null;
+        showHome(destination, ScreenDirection.BACK);
+    }
+
+    private List<Models.Friend> acceptedFriends(List<Models.Friend> friends) {
+        List<Models.Friend> accepted = new ArrayList<>();
+        if (friends == null) return accepted;
+        for (Models.Friend friend : friends) {
+            if (friend != null && friend.userId != null && "ACCEPTED".equals(friend.status)) accepted.add(friend);
+        }
+        return accepted;
     }
 
     private void observeCachedFriendsOnce(java.util.function.Consumer<List<Models.Friend>> callback) {
@@ -7125,287 +11318,1132 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void showGroupCreationDialog(List<Models.Friend> friends, String initialTitle) {
-        List<Models.Friend> cachedFriends = friends == null ? List.of() : List.copyOf(friends);
-        LinearLayout form = Ui.column(this, 10);
-        int padding = Ui.dp(this, 20);
-        form.setPadding(padding, 0, padding, 0);
-        EditText title = Ui.input(this, "Tên nhóm", InputType.TYPE_CLASS_TEXT);
-        title.setText(initialTitle == null ? "" : initialTitle);
-        form.addView(title, Ui.matchWidthWrap());
-        boolean[] selected = new boolean[cachedFriends.size()];
-        Button loadFriends = null;
-        if (cachedFriends.isEmpty()) {
-            form.addView(Ui.muted(this,
-                    "Danh sách bạn bè chưa được lưu trên thiết bị. Bạn vẫn có thể mở màn này khi offline."),
-                    Ui.matchWidthWrap());
-            loadFriends = Ui.secondaryButton(this, "Tải danh sách bạn bè");
-            form.addView(loadFriends, Ui.matchWidthWrap());
+    private void showGroupCreationScreen(List<Models.Friend> friends, Tab returnTab) {
+        removeHomeDataObservers();
+        removeGlobalSearchCacheObservers();
+        removeConversationMessagesObserver();
+        if (pendingGroupMemberSearch != null) {
+            mainHandler.removeCallbacks(pendingGroupMemberSearch);
+            pendingGroupMemberSearch = null;
         }
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("Tạo nhóm (tối đa 9 bạn)")
-                .setView(form)
-                .setMultiChoiceItems(friendLabels(cachedFriends), selected,
-                        (ignored, which, checked) -> selected[which] = checked)
-                .setNegativeButton("Huỷ", null)
-                .setPositiveButton("Tạo nhóm", null)
-                .create();
-        Button finalLoadFriends = loadFriends;
-        dialog.setOnShowListener(ignored -> {
-            Button create = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-            create.setOnClickListener(view -> {
-                if (cachedFriends.isEmpty()) {
-                    showToast("Cần tải danh sách bạn bè trước khi tạo nhóm.");
-                    return;
-                }
-                List<UUID> members = new ArrayList<>();
-                for (int index = 0; index < selected.length; index++) {
-                    if (selected[index]) members.add(cachedFriends.get(index).userId);
-                }
-                String groupTitle = title.getText().toString().trim();
-                if (groupTitle.isEmpty() || members.isEmpty()) {
-                    showToast("Nhập tên nhóm và chọn ít nhất một thành viên.");
-                    return;
-                }
-                if (members.size() > 9) {
-                    showToast("Bản demo hỗ trợ tối đa 9 bạn cùng chủ nhóm.");
-                    return;
-                }
-                create.setEnabled(false);
-                api.createConversation("GROUP", groupTitle, members, new ApiClient.Callback<>() {
-                    @Override
-                    public void onSuccess(Models.Conversation conversation) {
-                        dialog.dismiss();
-                        refreshConversationCache();
-                        showConversation(conversation);
-                    }
+        groupCreationReturnTab = returnTab;
+        groupCreationRequestInFlight = false;
+        ScreenSwap swap = beginScreenSwap("group-creation", ScreenDirection.FORWARD);
+        authScreen = null;
+        profileDestination = null;
+        selectedConversation = null;
+        globalSearchField = null;
 
-                    @Override
-                    public void onFailure(ApiClient.ApiFailure failure) {
-                        create.setEnabled(true);
-                        showFailureToast(failure);
-                        handleAuthFailure(failure);
-                    }
-                });
-            });
-            if (finalLoadFriends != null) {
-                finalLoadFriends.setOnClickListener(view -> {
-                    if (!networkAvailable) {
-                        showToast("Không có kết nối mạng.");
-                        return;
-                    }
-                    finalLoadFriends.setEnabled(false);
-                    api.friends(new ApiClient.Callback<>() {
-                        @Override public void onSuccess(List<Models.Friend> loadedFriends) {
-                            if (loadedFriends == null || loadedFriends.isEmpty()) {
-                                finalLoadFriends.setEnabled(true);
-                                showToast("Cần có bạn bè đã chấp nhận để tạo nhóm.");
-                                return;
-                            }
-                            dialog.dismiss();
-                            showGroupCreationDialog(loadedFriends, title.getText().toString());
-                        }
+        List<Models.Friend> availableFriends = new ArrayList<>(acceptedFriends(friends));
+        java.util.Set<UUID> selectedMembers = new java.util.LinkedHashSet<>();
+        String[] selectedAvatarId = {GroupAvatarCatalog.DEFAULT_ID};
 
-                        @Override public void onFailure(ApiClient.ApiFailure failure) {
-                            finalLoadFriends.setEnabled(true);
-                            showFailureToast(failure);
-                            handleAuthFailure(failure);
-                        }
-                    });
-                });
+        LinearLayout page = Ui.column(this, 0);
+        page.setBackgroundColor(getColor(R.color.surface));
+
+        LinearLayout toolbar = Ui.row(this, 8);
+        toolbar.setBackgroundResource(R.drawable.bg_chat_toolbar);
+        toolbar.setPadding(Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
+        ImageButton toolbarBack = new ImageButton(this);
+        toolbarBack.setImageResource(R.drawable.ic_arrow_back);
+        toolbarBack.setColorFilter(Color.WHITE);
+        toolbarBack.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        toolbarBack.setBackgroundColor(Color.TRANSPARENT);
+        toolbarBack.setContentDescription("Quay lại");
+        toolbar.addView(toolbarBack, new LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)));
+
+        LinearLayout toolbarLabels = Ui.column(this, 0);
+        TextView screenTitle = Ui.titleSmall(this, "Tạo nhóm");
+        screenTitle.setTextColor(Color.WHITE);
+        screenTitle.setIncludeFontPadding(false);
+        screenTitle.setMaxLines(1);
+        screenTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        toolbarLabels.addView(screenTitle, Ui.matchWidthWrap());
+        toolbar.addView(toolbarLabels, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        page.addView(toolbar, Ui.matchWidthWrap());
+
+        LinearLayout form = Ui.column(this, 0);
+        form.setBackgroundColor(getColor(R.color.canvas));
+        form.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12));
+
+        LinearLayout groupIdentityRow = Ui.row(this, 12);
+        groupIdentityRow.setGravity(Gravity.CENTER_VERTICAL);
+        FrameLayout avatarControl = new FrameLayout(this);
+        avatarControl.setContentDescription("Chọn avatar nhóm");
+        ImageView groupAvatar = new ImageView(this);
+        groupAvatar.setImageResource(GroupAvatarCatalog.drawableFor(selectedAvatarId[0]));
+        groupAvatar.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        groupAvatar.setContentDescription("Avatar nhóm mặc định");
+        avatarControl.addView(groupAvatar, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        groupIdentityRow.addView(avatarControl, new LinearLayout.LayoutParams(
+                Ui.dp(this, 64), Ui.dp(this, 64)));
+
+        EditText groupName = Ui.input(this, "Đặt tên nhóm", InputType.TYPE_CLASS_TEXT);
+        groupName.setSingleLine(true);
+        groupName.setMinHeight(Ui.dp(this, 48));
+        groupName.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
+        groupName.setBackgroundResource(R.drawable.bg_group_creation_title_input);
+        groupName.setBackgroundTintList(null);
+        LinearLayout.LayoutParams groupNameParams = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        groupNameParams.leftMargin = Ui.dp(this, 16);
+        groupIdentityRow.addView(groupName, groupNameParams);
+        form.addView(groupIdentityRow, Ui.matchWidthWrap());
+
+        EditText memberSearch = Ui.input(this, "Tìm bạn bè",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_FILTER);
+        memberSearch.setSingleLine(true);
+        memberSearch.setMinHeight(Ui.dp(this, 48));
+        memberSearch.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        memberSearch.setContentDescription("Tìm trong danh sách bạn bè đã kết bạn");
+        memberSearch.setBackgroundResource(R.drawable.bg_group_member_panel);
+        memberSearch.setBackgroundTintList(null);
+        android.graphics.drawable.Drawable searchIcon = getDrawable(R.drawable.ic_search).mutate();
+        searchIcon.setTint(getColor(R.color.muted_ink));
+        int searchIconSize = Ui.dp(this, 24);
+        searchIcon.setBounds(0, 0, searchIconSize, searchIconSize);
+        memberSearch.setCompoundDrawables(searchIcon, null, null, null);
+        memberSearch.setCompoundDrawablePadding(Ui.dp(this, 12));
+        form.addView(memberSearch, Ui.marginTop(this, Ui.matchWidthWrap(), 12));
+        page.addView(form, Ui.matchWidthWrap());
+        View formDivider = new View(this);
+        formDivider.setBackgroundColor(getColor(R.color.outline));
+        page.addView(formDivider, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 1)));
+
+        android.widget.ScrollView friendScroll = new android.widget.ScrollView(this);
+        hideScrollbars(friendScroll);
+        friendScroll.setBackgroundColor(getColor(R.color.surface));
+        friendScroll.setFillViewport(true);
+        friendScroll.setClipToPadding(false);
+        LinearLayout friendRows = Ui.column(this, 0);
+        friendRows.setBackgroundColor(getColor(R.color.surface));
+        friendScroll.addView(friendRows, new android.widget.ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams friendScrollParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1);
+        page.addView(friendScroll, friendScrollParams);
+
+        LinearLayout emptyFriendsState = Ui.column(this, 0);
+        emptyFriendsState.setGravity(Gravity.CENTER);
+        emptyFriendsState.setPadding(Ui.dp(this, 20), Ui.dp(this, 20), Ui.dp(this, 20), Ui.dp(this, 20));
+        ImageView emptyFriendsIcon = new ImageView(this);
+        emptyFriendsIcon.setImageResource(R.drawable.ic_empty_friends);
+        emptyFriendsIcon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        emptyFriendsIcon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        emptyFriendsState.addView(emptyFriendsIcon, new LinearLayout.LayoutParams(
+                Ui.dp(this, 128), Ui.dp(this, 128)));
+        TextView emptyFriendsDescription = Ui.body(this, "Hiện chưa có bạn bè");
+        emptyFriendsDescription.setTextColor(getColor(R.color.muted_ink));
+        emptyFriendsDescription.setGravity(Gravity.CENTER);
+        emptyFriendsState.addView(emptyFriendsDescription, Ui.marginTop(this, Ui.matchWidthWrap(), 0));
+
+        View footerDivider = new View(this);
+        footerDivider.setBackgroundColor(getColor(R.color.outline));
+        page.addView(footerDivider, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 1)));
+        LinearLayout footer = Ui.row(this, 0);
+        footer.setBackgroundColor(getColor(R.color.surface));
+        footer.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12));
+        Button createGroup = Ui.primaryButton(this, "Tạo nhóm");
+        LinearLayout.LayoutParams createButtonParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 48));
+        footer.addView(createGroup, createButtonParams);
+        page.addView(footer, Ui.matchWidthWrap());
+
+        String[] appliedQuery = {""};
+        Runnable[] renderFriends = {() -> { }};
+        renderFriends[0] = () -> {
+            if (!"group-creation".equals(currentScreenIdentity)) return;
+            if (pendingGroupMemberSearch != null) return;
+            int previousScrollY = friendScroll.getScrollY();
+            friendRows.removeAllViews();
+            String query = appliedQuery[0];
+            if (availableFriends.isEmpty()) {
+                if (query.isEmpty()) {
+                    friendRows.addView(emptyFriendsState, new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+                }
+                return;
             }
-        });
-        dialog.show();
-    }
-
-    private void showGroupManagement(Models.Conversation conversation) {
-        new AlertDialog.Builder(this)
-                .setTitle("Quản lý nhóm")
-                .setItems(new CharSequence[] {"Thêm thành viên", "Xoá thành viên", "Xoá nhóm"}, (dialog, which) -> {
-                    if (which == 0) {
-                        chooseGroupMemberToAdd(conversation);
-                    } else if (which == 1) {
-                        chooseGroupMemberToRemove(conversation);
+            List<Models.Friend> matchingFriends = new ArrayList<>();
+            for (Models.Friend friend : availableFriends) {
+                if (query.isEmpty() || matchesGroupMemberSearch(friend, query)) {
+                    matchingFriends.add(friend);
+                }
+            }
+            for (int index = 0; index < matchingFriends.size(); index++) {
+                Models.Friend friend = matchingFriends.get(index);
+                boolean isSelected = selectedMembers.contains(friend.userId);
+                LinearLayout row = groupCreationFriendRow(friend, isSelected);
+                row.setContentDescription((isSelected ? "Đã chọn " : "Chọn ")
+                        + groupMemberDisplayName(friend));
+                row.setOnClickListener(view -> {
+                    if (selectedMembers.contains(friend.userId)) {
+                        selectedMembers.remove(friend.userId);
+                    } else if (selectedMembers.size() >= MAX_GROUP_INVITEES) {
+                        showToast(GROUP_LIMIT_MESSAGE);
+                        return;
                     } else {
-                        confirmCloseGroup(conversation);
+                        selectedMembers.add(friend.userId);
                     }
-                })
-                .show();
-    }
-
-    private void chooseGroupMemberToAdd(Models.Conversation conversation) {
-        observeCachedFriendsOnce(friends -> {
-            if (friends.isEmpty()) {
-                promptToLoadFriends("Thêm thành viên", loaded -> showGroupMemberAddPicker(conversation, loaded));
-                return;
+                    renderFriends[0].run();
+                });
+                friendRows.addView(row, Ui.matchWidthWrap());
+                if (index < matchingFriends.size() - 1) {
+                    View divider = new View(this);
+                    divider.setBackgroundColor(getColor(R.color.chat_divider));
+                    LinearLayout.LayoutParams dividerParams = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 1));
+                    friendRows.addView(divider, dividerParams);
+                }
             }
-            showGroupMemberAddPicker(conversation, friends);
+            friendScroll.post(() -> friendScroll.scrollTo(0, previousScrollY));
+        };
+
+        Runnable openAvatarPicker = () -> showGroupAvatarPickerDialog(groupAvatar, selectedAvatarId);
+        avatarControl.setClickable(true);
+        avatarControl.setOnClickListener(view -> openAvatarPicker.run());
+
+        memberSearch.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence value, int start, int count, int after) { }
+
+            @Override public void onTextChanged(CharSequence value, int start, int before, int count) {
+                if (pendingGroupMemberSearch != null) {
+                    mainHandler.removeCallbacks(pendingGroupMemberSearch);
+                }
+                String query = value.toString().trim();
+                friendRows.removeAllViews();
+                pendingGroupMemberSearch = () -> {
+                    pendingGroupMemberSearch = null;
+                    if (!"group-creation".equals(currentScreenIdentity)) return;
+                    appliedQuery[0] = query;
+                    friendScroll.scrollTo(0, 0);
+                    renderFriends[0].run();
+                };
+                mainHandler.postDelayed(pendingGroupMemberSearch, GLOBAL_SEARCH_DEBOUNCE_MS);
+            }
+
+            @Override public void afterTextChanged(Editable value) { }
         });
-    }
+        memberSearch.setOnEditorActionListener((view, actionId, event) -> {
+            if (actionId != EditorInfo.IME_ACTION_SEARCH) return false;
+            hideSoftKeyboard(memberSearch);
+            return true;
+        });
 
-    private void showGroupMemberAddPicker(Models.Conversation conversation, List<Models.Friend> friends) {
-        List<Models.Friend> candidates = new ArrayList<>();
-        for (Models.Friend friend : friends) {
-            if (!conversation.memberUserIds.contains(friend.userId)) candidates.add(friend);
-        }
-        if (candidates.isEmpty()) {
-            showToast("Không còn bạn bè nào để thêm.");
-            return;
-        }
-        new AlertDialog.Builder(this)
-                .setTitle("Thêm thành viên")
-                .setItems(friendLabels(candidates), (dialog, which) -> api.addGroupMember(
-                        conversation.id, candidates.get(which).userId, new ApiClient.Callback<>() {
-                            @Override public void onSuccess(Models.Conversation updated) {
-                                showToast("Đã thêm thành viên. Tin nhắn mới dùng khóa mới.");
-                                refreshConversationCache();
-                                showConversation(updated);
-                            }
-
-                            @Override public void onFailure(ApiClient.ApiFailure failure) {
-                                showFailureToast(failure);
-                                handleAuthFailure(failure);
-                            }
-                        }))
-                .show();
-    }
-
-    private void promptToLoadFriends(String title, java.util.function.Consumer<List<Models.Friend>> onLoaded) {
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle(title)
-                .setMessage("Danh sách bạn bè chưa được lưu trên thiết bị. Bạn có thể tiếp tục khi có mạng.")
-                .setNegativeButton("Đóng", null)
-                .setPositiveButton("Tải danh sách", null)
-                .create();
-        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
-            if (!networkAvailable) {
-                showToast("Không có kết nối mạng.");
+        toolbarBack.setOnClickListener(view -> leaveGroupCreationScreen());
+        createGroup.setOnClickListener(view -> {
+            String groupTitle = groupName.getText().toString().trim();
+            if (groupTitle.isEmpty()) {
+                showToast("Nhập tên nhóm.");
                 return;
             }
-            Button load = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
-            load.setEnabled(false);
-            api.friends(new ApiClient.Callback<>() {
-                @Override public void onSuccess(List<Models.Friend> friends) {
-                    if (friends == null || friends.isEmpty()) {
-                        load.setEnabled(true);
-                        showToast("Chưa có bạn bè đã chấp nhận.");
+            if (selectedMembers.isEmpty()) {
+                showToast("Chọn ít nhất một thành viên.");
+                return;
+            }
+            if (selectedMembers.size() > MAX_GROUP_INVITEES) {
+                showToast(GROUP_LIMIT_MESSAGE);
+                return;
+            }
+            List<UUID> members = new ArrayList<>();
+            for (Models.Friend friend : availableFriends) {
+                if (selectedMembers.contains(friend.userId)) members.add(friend.userId);
+            }
+            if (members.isEmpty()) {
+                showToast("Danh sách bạn bè chưa sẵn sàng. Hãy tải lại danh sách.");
+                return;
+            }
+            if (pendingGroupMemberSearch != null) {
+                mainHandler.removeCallbacks(pendingGroupMemberSearch);
+                pendingGroupMemberSearch = null;
+            }
+            groupCreationRequestInFlight = true;
+            toolbarBack.setEnabled(false);
+            createGroup.setEnabled(false);
+            groupName.setEnabled(false);
+            memberSearch.setEnabled(false);
+            avatarControl.setEnabled(false);
+            setGroupMemberRowsEnabled(friendRows, false);
+            api.createConversation("GROUP", groupTitle, members, selectedAvatarId[0], new ApiClient.Callback<>() {
+                @Override public void onSuccess(Models.Conversation conversation) {
+                    Session creatorSession = session;
+                    DeviceIdentityManager.DeviceIdentity creatorIdentity = identity;
+                    if (creatorSession == null || creatorIdentity == null) {
+                        finishGroupCreationWithPendingKey();
                         return;
                     }
-                    dialog.dismiss();
-                    onLoaded.accept(List.copyOf(friends));
+                    conversationKeys.ensureCurrent(conversation, creatorSession.userId(), creatorIdentity,
+                            new ConversationKeyManager.Callback() {
+                                @Override public void onSuccess(byte[] rootKey) {
+                                    if (rootKey != null) java.util.Arrays.fill(rootKey, (byte) 0);
+                                    runOnUiThread(() -> {
+                                        groupCreationRequestInFlight = false;
+                                        refreshConversationCache();
+                                        if (!"group-creation".equals(currentScreenIdentity)) return;
+                                        groupCreationReturnTab = null;
+                                        chatFilter = ChatFilter.GROUP;
+                                        showHome(Tab.CHATS);
+                                        showToast("Đã tạo nhóm và thiết lập khóa.");
+                                    });
+                                }
+
+                                @Override public void onFailure(ApiClient.ApiFailure failure) {
+                                    runOnUiThread(() -> {
+                                        if (!creatorSession.userId().equals(session == null ? null : session.userId())) return;
+                                        finishGroupCreationWithPendingKey();
+                                        handleAuthFailure(failure);
+                                    });
+                                }
+                            });
                 }
 
                 @Override public void onFailure(ApiClient.ApiFailure failure) {
-                    load.setEnabled(true);
+                    groupCreationRequestInFlight = false;
+                    if ("group-creation".equals(currentScreenIdentity)) {
+                        toolbarBack.setEnabled(true);
+                        createGroup.setEnabled(true);
+                        groupName.setEnabled(true);
+                        memberSearch.setEnabled(true);
+                        avatarControl.setEnabled(true);
+                        setGroupMemberRowsEnabled(friendRows, true);
+                    }
                     showFailureToast(failure);
                     handleAuthFailure(failure);
                 }
             });
+        });
+
+        root.addView(page, Ui.match());
+        finishScreenSwap(swap);
+        page.setFocusableInTouchMode(true);
+        page.requestFocus();
+        renderFriends[0].run();
+        String groupAccountId = currentAccountId();
+        if (availableFriends.isEmpty() && networkAvailable && groupAccountId != null) {
+            int groupScreenGeneration = screenTransitionGeneration;
+            emptyFriendsIcon.setVisibility(View.GONE);
+            emptyFriendsDescription.setVisibility(View.GONE);
+            api.friends(new ApiClient.Callback<>() {
+                private boolean isCurrentScreen() {
+                    return !isFinishing() && !isDestroyed()
+                            && groupScreenGeneration == screenTransitionGeneration
+                            && "group-creation".equals(currentScreenIdentity)
+                            && groupAccountId.equals(currentAccountId());
+                }
+
+                @Override public void onSuccess(List<Models.Friend> loadedFriends) {
+                    if (!isCurrentScreen()) return;
+                    availableFriends.clear();
+                    availableFriends.addAll(acceptedFriends(loadedFriends));
+                    emptyFriendsIcon.setVisibility(View.VISIBLE);
+                    emptyFriendsDescription.setVisibility(View.VISIBLE);
+                    renderFriends[0].run();
+                }
+
+                @Override public void onFailure(ApiClient.ApiFailure failure) {
+                    if (!isCurrentScreen()) return;
+                    emptyFriendsIcon.setVisibility(View.VISIBLE);
+                    emptyFriendsDescription.setVisibility(View.VISIBLE);
+                    showFailureToast(failure);
+                    handleAuthFailure(failure);
+                }
+            });
+        }
+    }
+
+    private LinearLayout groupCreationFriendRow(Models.Friend friend, boolean selected) {
+        String displayName = groupMemberDisplayName(friend);
+        LinearLayout row = Ui.row(this, 0);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackgroundColor(getColor(R.color.surface));
+        row.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
+        row.setMinimumHeight(Ui.dp(this, 80));
+        android.util.TypedValue selectableBackground = new android.util.TypedValue();
+        if (getTheme().resolveAttribute(android.R.attr.selectableItemBackground, selectableBackground, true)) {
+            row.setBackgroundResource(selectableBackground.resourceId);
+        }
+
+        HomeListAvatar avatar = homeListAvatar(displayName);
+        bindPeerAvatar(avatar, friend.userId, displayName);
+        avatar.setContentDescription("Ảnh đại diện " + displayName);
+        LinearLayout.LayoutParams avatarParams = new LinearLayout.LayoutParams(
+                Ui.dp(this, 64), Ui.dp(this, 64));
+        avatarParams.rightMargin = Ui.dp(this, 16);
+        row.addView(avatar, avatarParams);
+
+        TextView name = Ui.titleSmall(this, displayName);
+        name.setTextSize(16);
+        name.setMaxLines(1);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        row.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+
+        FrameLayout selectionIndicator = new FrameLayout(this);
+        selectionIndicator.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        selectionIndicator.setFocusable(false);
+        selectionIndicator.setClickable(false);
+        android.graphics.drawable.GradientDrawable indicatorBackground =
+                new android.graphics.drawable.GradientDrawable();
+        indicatorBackground.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+        indicatorBackground.setColor(getColor(selected ? R.color.primary : R.color.surface));
+        indicatorBackground.setStroke(Ui.dp(this, 1), getColor(
+                selected ? R.color.primary : R.color.outline));
+        selectionIndicator.setBackground(indicatorBackground);
+        if (selected) {
+            ImageView checkmark = new ImageView(this);
+            checkmark.setImageResource(R.drawable.ic_group_member_selected_check);
+            checkmark.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            selectionIndicator.addView(checkmark, new FrameLayout.LayoutParams(
+                    Ui.dp(this, 16), Ui.dp(this, 16), Gravity.CENTER));
+        }
+        row.addView(selectionIndicator, new LinearLayout.LayoutParams(
+                Ui.dp(this, 24), Ui.dp(this, 24)));
+        return row;
+    }
+
+    private void showGroupAvatarPickerDialog(ImageView preview, String[] selectedAvatarId) {
+        LinearLayout grid = Ui.column(this, 0);
+        grid.setGravity(Gravity.CENTER_HORIZONTAL);
+        int columnCount = 5;
+        grid.setPadding(Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 8));
+        int selectedIndex = GroupAvatarCatalog.indexOf(selectedAvatarId[0]);
+        int rowCount = (GroupAvatarCatalog.size() + columnCount - 1) / columnCount;
+        for (int rowIndex = 0; rowIndex < rowCount; rowIndex++) {
+            LinearLayout row = Ui.row(this, 0);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            grid.addView(row, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 64)));
+        }
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Chọn avatar nhóm")
+                .setView(grid)
+                .setNegativeButton("Đóng", null)
+                .create();
+
+        for (int index = 0; index < GroupAvatarCatalog.size(); index++) {
+            int avatarIndex = index;
+            boolean isSelected = index == selectedIndex;
+            FrameLayout tile = new FrameLayout(this);
+            tile.setContentDescription((isSelected ? "Avatar nhóm đang chọn: " : "Chọn avatar nhóm: ")
+                    + GroupAvatarCatalog.labelAt(index));
+            tile.setFocusable(true);
+            tile.setClickable(true);
+            android.util.TypedValue selectableBackground = new android.util.TypedValue();
+            if (getTheme().resolveAttribute(android.R.attr.selectableItemBackground, selectableBackground, true)) {
+                tile.setBackgroundResource(selectableBackground.resourceId);
+            }
+            ImageView avatar = new ImageView(this);
+            avatar.setImageResource(GroupAvatarCatalog.drawableAt(index));
+            avatar.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            tile.addView(avatar, new FrameLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48), Gravity.CENTER));
+            if (isSelected) {
+                View selectedRing = new View(this);
+                selectedRing.setBackgroundResource(R.drawable.bg_group_avatar_selected_ring);
+                selectedRing.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                tile.addView(selectedRing, new FrameLayout.LayoutParams(
+                        Ui.dp(this, 52), Ui.dp(this, 52), Gravity.CENTER));
+            }
+            tile.setOnClickListener(view -> {
+                selectedAvatarId[0] = GroupAvatarCatalog.idAt(avatarIndex);
+                preview.setImageResource(GroupAvatarCatalog.drawableFor(selectedAvatarId[0]));
+                preview.setContentDescription("Avatar nhóm: " + GroupAvatarCatalog.labelAt(avatarIndex));
+                dialog.dismiss();
+            });
+            LinearLayout row = (LinearLayout) grid.getChildAt(index / columnCount);
+            row.addView(tile, new LinearLayout.LayoutParams(Ui.dp(this, 64), Ui.dp(this, 64)));
+        }
+        dialog.show();
+    }
+
+    private void showGroupSetupDialog(List<Models.Friend> friends, String initialTitle, String initialAvatarId) {
+        showGroupSetupDialog(friends, initialTitle, initialAvatarId, new java.util.LinkedHashSet<>());
+    }
+
+    private void showGroupSetupDialog(
+            List<Models.Friend> friends, String initialTitle, String initialAvatarId,
+            java.util.Set<UUID> selectedMembers) {
+        LinearLayout form = Ui.column(this, 10);
+        int padding = Ui.dp(this, 20);
+        form.setPadding(padding, 0, padding, Ui.dp(this, 8));
+        EditText title = Ui.input(this, "Nhập tên nhóm", InputType.TYPE_CLASS_TEXT);
+        title.setText(initialTitle == null ? "" : initialTitle);
+        title.setMinHeight(Ui.dp(this, 48));
+        title.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+        title.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
+        title.setBackgroundResource(R.drawable.bg_group_title_input);
+        title.setBackgroundTintList(null);
+        LinearLayout.LayoutParams titleParams = Ui.matchWidthWrap();
+        titleParams.topMargin = Ui.dp(this, 8);
+        form.addView(title, titleParams);
+
+        int[] avatarIndex = {GroupAvatarCatalog.indexOf(initialAvatarId)};
+        ImageView preview = new ImageView(this);
+        preview.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        preview.setFocusable(true);
+        preview.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        Runnable renderAvatar = () -> {
+            preview.setImageResource(GroupAvatarCatalog.drawableAt(avatarIndex[0]));
+            preview.setContentDescription("Avatar nhóm: " + GroupAvatarCatalog.labelAt(avatarIndex[0]));
+        };
+
+        LinearLayout avatarPicker = Ui.row(this, 10);
+        avatarPicker.setGravity(Gravity.CENTER);
+        Button previousAvatar = Ui.textButton(this, "<");
+        previousAvatar.setTextSize(32);
+        previousAvatar.setTypeface(android.graphics.Typeface.create(
+                "sans-serif", android.graphics.Typeface.BOLD));
+        previousAvatar.setTextColor(getColor(R.color.muted_ink));
+        previousAvatar.setPadding(0, 0, 0, 0);
+        previousAvatar.setContentDescription("Xem avatar trước");
+        avatarPicker.addView(previousAvatar, new LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)));
+        avatarPicker.addView(preview, new LinearLayout.LayoutParams(Ui.dp(this, 128), Ui.dp(this, 128)));
+        Button nextAvatar = Ui.textButton(this, ">");
+        nextAvatar.setTextSize(32);
+        nextAvatar.setTypeface(android.graphics.Typeface.create(
+                "sans-serif", android.graphics.Typeface.BOLD));
+        nextAvatar.setTextColor(getColor(R.color.muted_ink));
+        nextAvatar.setPadding(0, 0, 0, 0);
+        nextAvatar.setContentDescription("Xem avatar tiếp theo");
+        avatarPicker.addView(nextAvatar, new LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)));
+        LinearLayout.LayoutParams avatarPickerParams = Ui.matchWidthWrap();
+        avatarPickerParams.topMargin = Ui.dp(this, 8);
+        form.addView(avatarPicker, avatarPickerParams);
+        renderAvatar.run();
+
+        previousAvatar.setOnClickListener(view -> {
+            avatarIndex[0] = Math.floorMod(avatarIndex[0] - 1, GroupAvatarCatalog.size());
+            renderAvatar.run();
+        });
+        nextAvatar.setOnClickListener(view -> {
+            avatarIndex[0] = (avatarIndex[0] + 1) % GroupAvatarCatalog.size();
+            renderAvatar.run();
+        });
+        float[] swipeStartX = {0};
+        preview.setOnTouchListener((view, event) -> {
+            switch (event.getActionMasked()) {
+                case android.view.MotionEvent.ACTION_DOWN -> {
+                    swipeStartX[0] = event.getX();
+                    return true;
+                }
+                case android.view.MotionEvent.ACTION_UP -> {
+                    float distance = event.getX() - swipeStartX[0];
+                    if (Math.abs(distance) >= Ui.dp(this, 32)) {
+                        avatarIndex[0] = Math.floorMod(avatarIndex[0] + (distance < 0 ? 1 : -1),
+                                GroupAvatarCatalog.size());
+                        renderAvatar.run();
+                    }
+                    return true;
+                }
+                case android.view.MotionEvent.ACTION_CANCEL -> { return true; }
+                default -> { return true; }
+            }
+        });
+
+        android.widget.ScrollView formScroll = new android.widget.ScrollView(this);
+        formScroll.setFillViewport(false);
+        formScroll.addView(form, new android.widget.ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Tạo nhóm")
+                .setView(formScroll)
+                .setNegativeButton("Huỷ", null)
+                .setPositiveButton("Tiếp tục", null)
+                .create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            String groupTitle = title.getText().toString().trim();
+            if (groupTitle.isEmpty()) {
+                showToast("Nhập tên nhóm để tiếp tục.");
+                return;
+            }
+            dialog.dismiss();
+            showGroupMemberDialog(friends, groupTitle, GroupAvatarCatalog.idAt(avatarIndex[0]), selectedMembers);
         }));
         dialog.show();
     }
 
-    private void chooseGroupMemberToRemove(Models.Conversation conversation) {
-        observeCachedFriendsOnce(friends -> {
-            LinkedHashMap<UUID, String> labels = new LinkedHashMap<>();
-            for (UUID memberId : conversation.memberUserIds) {
-                if (!memberId.equals(conversation.ownerUserId)) {
-                    String name = conversation.memberDisplayNames.get(memberId);
-                    labels.put(memberId, name == null || name.isBlank()
-                            ? memberId.toString().substring(0, 8) : name);
-                }
+    private void showGroupMemberDialog(
+            List<Models.Friend> friends, String groupTitle, String groupAvatarId, java.util.Set<UUID> selectedMembers) {
+        List<Models.Friend> availableFriends = new ArrayList<>(acceptedFriends(friends));
+        LinearLayout content = Ui.column(this, 10);
+        int padding = Ui.dp(this, 20);
+        content.setPadding(padding, 0, padding, Ui.dp(this, 8));
+
+        LinearLayout groupSummary = Ui.row(this, 10);
+        groupSummary.setGravity(Gravity.CENTER_VERTICAL);
+        groupSummary.setPadding(0, Ui.dp(this, 8), 0, Ui.dp(this, 8));
+        ImageView groupAvatar = new ImageView(this);
+        groupAvatar.setImageResource(GroupAvatarCatalog.drawableFor(groupAvatarId));
+        groupAvatar.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        groupAvatar.setContentDescription("Avatar nhóm " + groupTitle);
+        groupSummary.addView(groupAvatar, new LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)));
+        TextView groupName = Ui.titleSmall(this, groupTitle);
+        groupName.setMaxLines(1);
+        groupName.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams groupNameParams = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        groupNameParams.leftMargin = Ui.dp(this, 12);
+        groupSummary.addView(groupName, groupNameParams);
+        content.addView(groupSummary, Ui.matchWidthWrap());
+
+        EditText memberSearch = Ui.input(this, "Tìm bạn bè",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_FILTER);
+        memberSearch.setBackgroundResource(R.drawable.bg_group_member_panel);
+        memberSearch.setBackgroundTintList(null);
+        memberSearch.setSingleLine(true);
+        memberSearch.setMinHeight(Ui.dp(this, 48));
+        memberSearch.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        memberSearch.setContentDescription("Tìm trong danh sách bạn bè đã kết bạn");
+        android.graphics.drawable.Drawable memberSearchIcon = getDrawable(R.drawable.ic_search).mutate();
+        memberSearchIcon.setTint(getColor(R.color.muted_ink));
+        int memberSearchIconSize = Ui.dp(this, 24);
+        memberSearchIcon.setBounds(0, 0, memberSearchIconSize, memberSearchIconSize);
+        memberSearch.setCompoundDrawables(memberSearchIcon, null, null, null);
+        memberSearch.setCompoundDrawablePadding(Ui.dp(this, 8));
+        content.addView(memberSearch, Ui.matchWidthWrap());
+
+        android.widget.ScrollView selectedMemberScroll = new android.widget.ScrollView(this);
+        selectedMemberScroll.setBackgroundResource(R.drawable.bg_group_member_panel);
+        selectedMemberScroll.setBackgroundTintList(null);
+        selectedMemberScroll.setVerticalScrollBarEnabled(true);
+        selectedMemberScroll.setScrollbarFadingEnabled(false);
+        LinearLayout selectedMemberRows = Ui.column(this, 0);
+        selectedMemberScroll.addView(selectedMemberRows, new android.widget.ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams selectedScrollParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 4 * 56));
+        selectedScrollParams.topMargin = Ui.dp(this, 8);
+        selectedMemberScroll.setLayoutParams(selectedScrollParams);
+        selectedMemberScroll.setVisibility(View.VISIBLE);
+        content.addView(selectedMemberScroll, selectedScrollParams);
+
+        LinearLayout loadFriendsState = Ui.column(this, 0);
+        loadFriendsState.setVisibility(availableFriends.isEmpty() ? View.VISIBLE : View.GONE);
+        loadFriendsState.addView(Ui.muted(this,
+                "Chưa có bạn bè đã chấp nhận được lưu trên thiết bị."), Ui.matchWidthWrap());
+        Button loadFriends = Ui.secondaryButton(this, "Tải danh sách bạn bè");
+        loadFriendsState.addView(loadFriends, Ui.marginTop(this, Ui.matchWidthWrap(), 8));
+        content.addView(loadFriendsState, Ui.marginTop(this, Ui.matchWidthWrap(), 8));
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Thêm thành viên")
+                .setView(content)
+                .setNegativeButton("Quay lại", null)
+                .setPositiveButton("Tạo nhóm", null)
+                .create();
+
+        List<Models.Friend> searchCandidates = new ArrayList<>();
+        android.widget.BaseAdapter searchAdapter = new android.widget.BaseAdapter() {
+            @Override public int getCount() { return searchCandidates.size(); }
+            @Override public Models.Friend getItem(int position) { return searchCandidates.get(position); }
+            @Override public long getItemId(int position) { return position; }
+            @Override public View getView(int position, View convertView, ViewGroup parent) {
+                Models.Friend friend = getItem(position);
+                LinearLayout row = groupMemberDisplayRow(friend);
+                row.setContentDescription("Thêm " + groupMemberDisplayName(friend));
+                return row;
             }
-            for (Models.Friend friend : friends) {
-                if (labels.containsKey(friend.userId)) {
-                    labels.put(friend.userId, friend.displayName + " (@" + friend.handle + ")");
-                }
+        };
+        android.widget.ListPopupWindow searchSuggestions = new android.widget.ListPopupWindow(this);
+        searchSuggestions.setAnchorView(memberSearch);
+        searchSuggestions.setAdapter(searchAdapter);
+        searchSuggestions.setModal(false);
+        searchSuggestions.setInputMethodMode(android.widget.PopupWindow.INPUT_METHOD_NEEDED);
+        searchSuggestions.setVerticalOffset(Ui.dp(this, 4));
+        android.graphics.drawable.GradientDrawable suggestionsBackground =
+                new android.graphics.drawable.GradientDrawable();
+        suggestionsBackground.setColor(getColor(R.color.surface));
+        suggestionsBackground.setCornerRadius(Ui.dp(this, 8));
+        suggestionsBackground.setStroke(Ui.dp(this, 1), getColor(R.color.outline));
+        searchSuggestions.setBackgroundDrawable(suggestionsBackground);
+
+        String[] activeSearchQuery = {""};
+        int[] suggestionRefreshGeneration = {0};
+        Runnable[] pendingSearch = {null};
+        Runnable[] refreshSearchSuggestions = {() -> { }};
+        Runnable[] renderSelectedMembers = {() -> { }};
+        renderSelectedMembers[0] = () -> {
+            selectedMemberRows.removeAllViews();
+            for (Models.Friend friend : availableFriends) {
+                if (!selectedMembers.contains(friend.userId)) continue;
+                String displayName = groupMemberDisplayName(friend);
+                LinearLayout row = groupMemberDisplayRow(friend);
+                row.setContentDescription("Bỏ chọn " + displayName);
+                row.setOnClickListener(view -> {
+                    selectedMembers.remove(friend.userId);
+                    renderSelectedMembers[0].run();
+                    refreshSearchSuggestions[0].run();
+                    showToast("Đã bỏ chọn " + displayName + ".");
+                });
+                selectedMemberRows.addView(row, Ui.matchWidthWrap());
             }
-            if (labels.isEmpty()) {
-                showToast("Nhóm chưa có thành viên nào để xoá.");
+            selectedMemberScroll.setLayoutParams(selectedScrollParams);
+            selectedMemberScroll.setVisibility(View.VISIBLE);
+        };
+
+        refreshSearchSuggestions[0] = () -> {
+            int refreshGeneration = ++suggestionRefreshGeneration[0];
+            String query = activeSearchQuery[0].trim();
+            searchCandidates.clear();
+            if (query.isEmpty()) {
+                searchAdapter.notifyDataSetChanged();
+                if (searchSuggestions.isShowing()) searchSuggestions.dismiss();
                 return;
             }
-            List<UUID> ids = new ArrayList<>(labels.keySet());
-            new AlertDialog.Builder(this)
-                    .setTitle("Xoá thành viên")
-                    .setItems(labels.values().toArray(new CharSequence[0]), (dialog, which) -> api.removeGroupMember(
-                            conversation.id, ids.get(which), new ApiClient.Callback<>() {
-                                @Override public void onSuccess(Models.Conversation updated) {
-                                    showToast("Đã xoá thành viên. Tin nhắn mới dùng khóa mới.");
-                                    refreshConversationCache();
-                                    showConversation(updated);
-                                }
+            for (Models.Friend friend : availableFriends) {
+                if (!selectedMembers.contains(friend.userId) && matchesGroupMemberSearch(friend, query)) {
+                    searchCandidates.add(friend);
+                }
+            }
+            searchAdapter.notifyDataSetChanged();
+            if (searchCandidates.isEmpty()) {
+                if (searchSuggestions.isShowing()) searchSuggestions.dismiss();
+                return;
+            }
+            memberSearch.post(() -> {
+                if (refreshGeneration != suggestionRefreshGeneration[0]
+                        || !dialog.isShowing() || !memberSearch.isEnabled()
+                        || !query.equals(activeSearchQuery[0].trim()) || searchCandidates.isEmpty()) return;
+                searchSuggestions.setWidth(memberSearch.getWidth());
+                searchSuggestions.setHeight(Ui.dp(this, Math.min(4, searchCandidates.size()) * 56));
+                searchSuggestions.show();
+                android.widget.ListView popupList = searchSuggestions.getListView();
+                if (popupList != null) {
+                    popupList.setVerticalScrollBarEnabled(true);
+                    popupList.setScrollbarFadingEnabled(false);
+                    popupList.setDividerHeight(0);
+                }
+            });
+        };
 
-                                @Override public void onFailure(ApiClient.ApiFailure failure) {
-                                    showFailureToast(failure);
-                                    handleAuthFailure(failure);
-                                }
-                            }))
-                    .show();
+        searchSuggestions.setOnItemClickListener((parent, view, position, id) -> {
+            if (position < 0 || position >= searchCandidates.size()) return;
+            Models.Friend friend = searchCandidates.get(position);
+            if (!selectedMembers.contains(friend.userId) && selectedMembers.size() >= MAX_GROUP_INVITEES) {
+                showToast(GROUP_LIMIT_MESSAGE);
+                return;
+            }
+            selectedMembers.add(friend.userId);
+            renderSelectedMembers[0].run();
+            refreshSearchSuggestions[0].run();
         });
-    }
 
-    private void confirmCloseGroup(Models.Conversation conversation) {
-        new AlertDialog.Builder(this)
-                .setTitle("Xoá nhóm?")
-                .setMessage("Nhóm sẽ đóng; không thành viên nào gửi được tin mới. Ciphertext cũ không bị giải mã hoặc xoá bởi thao tác này.")
-                .setNegativeButton("Huỷ", null)
-                .setPositiveButton("Xoá nhóm", (dialog, which) -> api.closeGroup(conversation.id, new ApiClient.Callback<>() {
-                    @Override
-                    public void onSuccess(Void ignored) {
-                        showToast("Nhóm đã đóng.");
-                        refreshConversationCache();
-                        showHome(Tab.CHATS);
+        memberSearch.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence value, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence value, int start, int before, int count) {
+                activeSearchQuery[0] = value.toString().trim();
+                loadFriendsState.setVisibility(activeSearchQuery[0].isEmpty() && availableFriends.isEmpty()
+                        ? View.VISIBLE : View.GONE);
+                if (pendingSearch[0] != null) mainHandler.removeCallbacks(pendingSearch[0]);
+                searchCandidates.clear();
+                searchAdapter.notifyDataSetChanged();
+                if (searchSuggestions.isShowing()) searchSuggestions.dismiss();
+                if (activeSearchQuery[0].isEmpty()) {
+                    pendingSearch[0] = null;
+                    refreshSearchSuggestions[0].run();
+                    return;
+                }
+                pendingSearch[0] = () -> {
+                    pendingSearch[0] = null;
+                    if (dialog.isShowing()) refreshSearchSuggestions[0].run();
+                };
+                mainHandler.postDelayed(pendingSearch[0], GLOBAL_SEARCH_DEBOUNCE_MS);
+            }
+            @Override public void afterTextChanged(Editable value) { }
+        });
+        memberSearch.setOnEditorActionListener((view, actionId, event) -> {
+            if (actionId != EditorInfo.IME_ACTION_SEARCH) return false;
+            hideSoftKeyboard(memberSearch);
+            return true;
+        });
+        renderSelectedMembers[0].run();
+
+        dialog.setOnDismissListener(ignored -> {
+            if (pendingSearch[0] != null) mainHandler.removeCallbacks(pendingSearch[0]);
+            pendingSearch[0] = null;
+            searchSuggestions.dismiss();
+        });
+        dialog.setOnShowListener(ignored -> {
+            dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener(view -> {
+                dialog.dismiss();
+                showGroupSetupDialog(availableFriends, groupTitle, groupAvatarId, selectedMembers);
+            });
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+                List<UUID> members = new ArrayList<>();
+                for (Models.Friend friend : availableFriends) {
+                    if (selectedMembers.contains(friend.userId)) members.add(friend.userId);
+                }
+                if (members.isEmpty()) {
+                    showToast("Chọn ít nhất một thành viên.");
+                    return;
+                }
+                if (members.size() > MAX_GROUP_INVITEES) {
+                    showToast(GROUP_LIMIT_MESSAGE);
+                    return;
+                }
+                Button create = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+                create.setEnabled(false);
+                dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(false);
+                dialog.setCancelable(false);
+                dialog.setCanceledOnTouchOutside(false);
+                searchSuggestions.dismiss();
+                memberSearch.setEnabled(false);
+                setGroupMemberRowsEnabled(selectedMemberRows, false);
+                api.createConversation("GROUP", groupTitle, members, groupAvatarId, new ApiClient.Callback<>() {
+                    @Override public void onSuccess(Models.Conversation conversation) {
+                        dialog.dismiss();
+                        Session creatorSession = session;
+                        DeviceIdentityManager.DeviceIdentity creatorIdentity = identity;
+                        if (creatorSession == null || creatorIdentity == null) {
+                            finishGroupCreationWithPendingKey();
+                            return;
+                        }
+                        conversationKeys.ensureCurrent(conversation, creatorSession.userId(), creatorIdentity,
+                                new ConversationKeyManager.Callback() {
+                                    @Override public void onSuccess(byte[] rootKey) {
+                                        if (rootKey != null) java.util.Arrays.fill(rootKey, (byte) 0);
+                                        runOnUiThread(() -> {
+                                            refreshConversationCache();
+                                            if (creatorSession.userId().equals(session == null ? null : session.userId())) {
+                                                showConversation(conversation);
+                                            }
+                                        });
+                                    }
+
+                                    @Override public void onFailure(ApiClient.ApiFailure failure) {
+                                        runOnUiThread(() -> {
+                                            if (!creatorSession.userId().equals(session == null ? null : session.userId())) return;
+                                            finishGroupCreationWithPendingKey();
+                                            handleAuthFailure(failure);
+                                        });
+                                    }
+                                });
                     }
 
-                    @Override
-                    public void onFailure(ApiClient.ApiFailure failure) {
+                    @Override public void onFailure(ApiClient.ApiFailure failure) {
+                        create.setEnabled(true);
+                        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setEnabled(true);
+                        dialog.setCancelable(true);
+                        dialog.setCanceledOnTouchOutside(true);
+                        memberSearch.setEnabled(true);
+                        setGroupMemberRowsEnabled(selectedMemberRows, true);
                         showFailureToast(failure);
                         handleAuthFailure(failure);
                     }
-                }))
+                });
+            });
+            loadFriends.setOnClickListener(view -> {
+                if (!networkAvailable) {
+                    showToast("Không có kết nối mạng.");
+                    return;
+                }
+                loadFriends.setEnabled(false);
+                api.friends(new ApiClient.Callback<>() {
+                    @Override public void onSuccess(List<Models.Friend> loadedFriends) {
+                        List<Models.Friend> acceptedLoaded = acceptedFriends(loadedFriends);
+                        if (acceptedLoaded.isEmpty()) {
+                            loadFriends.setEnabled(true);
+                            showToast("Cần có bạn bè đã chấp nhận để tạo nhóm.");
+                            return;
+                        }
+                        availableFriends.clear();
+                        availableFriends.addAll(acceptedLoaded);
+                        java.util.Set<UUID> acceptedIds = new java.util.HashSet<>();
+                        for (Models.Friend friend : acceptedLoaded) acceptedIds.add(friend.userId);
+                        selectedMembers.retainAll(acceptedIds);
+                        loadFriendsState.setVisibility(View.GONE);
+                        renderSelectedMembers[0].run();
+                        refreshSearchSuggestions[0].run();
+                    }
+
+                    @Override public void onFailure(ApiClient.ApiFailure failure) {
+                        loadFriends.setEnabled(true);
+                        showFailureToast(failure);
+                        handleAuthFailure(failure);
+                    }
+                });
+            });
+        });
+        dialog.show();
+    }
+
+    private String groupMemberDisplayName(Models.Friend friend) {
+        if (friend == null) return "";
+        if (friend.displayName != null && !friend.displayName.isBlank()) return friend.displayName;
+        return friend.handle == null ? "" : friend.handle;
+    }
+
+    private boolean matchesGroupMemberSearch(Models.Friend friend, String query) {
+        if (friend == null || query == null || query.isBlank()) return false;
+        String normalizedQuery = query.trim().toLowerCase(Locale.ROOT);
+        String displayName = groupMemberDisplayName(friend).toLowerCase(Locale.ROOT);
+        String handle = friend.handle == null ? "" : friend.handle.toLowerCase(Locale.ROOT);
+        return displayName.contains(normalizedQuery) || handle.contains(normalizedQuery);
+    }
+
+    private LinearLayout groupMemberDisplayRow(Models.Friend friend) {
+        String displayName = groupMemberDisplayName(friend);
+        LinearLayout row = Ui.row(this, 0);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(Ui.dp(this, 8), Ui.dp(this, 4), Ui.dp(this, 8), Ui.dp(this, 4));
+        row.setMinimumHeight(Ui.dp(this, 56));
+        android.util.TypedValue selectableBackground = new android.util.TypedValue();
+        if (getTheme().resolveAttribute(android.R.attr.selectableItemBackground, selectableBackground, true)) {
+            row.setBackgroundResource(selectableBackground.resourceId);
+        }
+
+        HomeListAvatar avatar = homeListAvatar(displayName);
+        bindPeerAvatar(avatar, friend.userId, displayName);
+        avatar.setContentDescription("Ảnh đại diện " + displayName);
+        LinearLayout.LayoutParams avatarParams = new LinearLayout.LayoutParams(
+                Ui.dp(this, 40), Ui.dp(this, 40));
+        avatarParams.rightMargin = Ui.dp(this, 12);
+        row.addView(avatar, avatarParams);
+
+        TextView name = Ui.titleSmall(this, displayName);
+        name.setMaxLines(1);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        row.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        return row;
+    }
+
+    private void setGroupMemberRowsEnabled(ViewGroup rows, boolean enabled) {
+        for (int index = 0; index < rows.getChildCount(); index++) {
+            View child = rows.getChildAt(index);
+            child.setEnabled(enabled);
+            if (child instanceof ViewGroup nested) setGroupMemberRowsEnabled(nested, enabled);
+        }
+    }
+
+    private void finishGroupCreationWithPendingKey() {
+        groupCreationRequestInFlight = false;
+        refreshConversationCache();
+        if ("group-creation".equals(currentScreenIdentity)) {
+            groupCreationReturnTab = null;
+            chatFilter = ChatFilter.GROUP;
+            showHome(Tab.CHATS);
+        }
+        showToast("Nhóm đã tạo, nhưng khóa chưa sẵn sàng. Mở nhóm để thử lại.");
+    }
+
+    private void showGroupManagement(Models.Conversation conversation) {
+        if (conversation == null || !"GROUP".equals(conversation.type)) return;
+        CharSequence members = "Thành viên nhóm (" + conversation.memberUserIds.size() + ")";
+        boolean active = isActiveGroupMember(conversation);
+        CharSequence[] options = active
+                ? new CharSequence[] {members, "Thêm thành viên", canDeleteGroup(conversation) ? "Xoá nhóm" : "Rời nhóm"}
+                : new CharSequence[] {members};
+        new AlertDialog.Builder(this)
+                .setItems(options, (dialog, which) -> {
+                    Models.Conversation current = selectedConversation;
+                    if (current == null || !current.id.equals(conversation.id)) return;
+                    if (which == 0) showGroupMembersScreen(current);
+                    else if (which == 1) chooseAdditionalGroupMembers(current);
+                    else if (canDeleteGroup(current)) confirmCloseGroup(current);
+                    else if (canLeaveGroup(current)) confirmLeaveGroup(current);
+                })
                 .show();
     }
 
-    private void friendActionThenRefresh(UUID userId, String action) {
-        api.friendAction(userId, action, new ApiClient.Callback<>() {
-            @Override
-            public void onSuccess(Void ignored) {
-                refreshFriendshipCache();
-                if ("accept".equals(action)) {
-                    refreshConversationCache();
-                    showToast("Đã đồng ý kết bạn. Đang thiết lập khóa chat an toàn.");
-                    startAcceptedFriendKeySetup(userId);
-                }
-                showHome(Tab.FRIENDS);
-            }
-
-            @Override
-            public void onFailure(ApiClient.ApiFailure failure) {
-                showFailureToast(failure);
-                handleAuthFailure(failure);
-            }
-        });
+    private void leaveGroupMembersScreen() {
+        if (!"group-members".equals(currentScreenIdentity)) return;
+        Models.Conversation conversation = groupMembersReturnConversation;
+        groupMembersReturnConversation = null;
+        if (conversation != null) showConversation(conversation);
+        else showHome(Tab.CHATS, ScreenDirection.BACK);
     }
 
-    private void startAcceptedFriendKeySetup(UUID friendId) {
-        api.conversations(new ApiClient.Callback<>() {
-            @Override
-            public void onSuccess(List<Models.Conversation> conversations) {
-                for (Models.Conversation conversation : conversations) {
-                    if (!"DIRECT".equals(conversation.type) || !conversation.memberUserIds.contains(friendId)) continue;
-                    conversationKeys.ensureCurrent(conversation, identity, new ConversationKeyManager.Callback() {
+    private void showGroupMembersScreen(Models.Conversation conversation) {
+        if (conversation == null || session == null) return;
+        removeHomeDataObservers();
+        removeGlobalSearchCacheObservers();
+        removeConversationMessagesObserver();
+        groupMembersReturnConversation = conversation;
+        ScreenSwap swap = beginScreenSwap("group-members", ScreenDirection.FORWARD);
+        selectedConversation = null;
+        profileDestination = null;
+        globalSearchField = null;
+
+        LinearLayout page = Ui.column(this, 0);
+        page.setBackgroundColor(getColor(R.color.surface));
+        LinearLayout toolbar = Ui.row(this, 8);
+        toolbar.setBackgroundResource(R.drawable.bg_chat_toolbar);
+        toolbar.setPadding(Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
+        ImageButton back = new ImageButton(this);
+        back.setImageResource(R.drawable.ic_arrow_back);
+        back.setColorFilter(Color.WHITE);
+        back.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        back.setBackgroundColor(Color.TRANSPARENT);
+        back.setContentDescription("Quay lại cuộc trò chuyện");
+        back.setOnClickListener(view -> leaveGroupMembersScreen());
+        toolbar.addView(back, new LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)));
+        TextView title = Ui.titleSmall(this, "Thành viên nhóm (" + conversation.memberUserIds.size() + ")");
+        title.setTextColor(Color.WHITE);
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        title.setMaxLines(1);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        toolbar.addView(title, new LinearLayout.LayoutParams(0, Ui.dp(this, 48), 1));
+        page.addView(toolbar, Ui.matchWidthWrap());
+
+        ScrollView scroll = new ScrollView(this);
+        hideScrollbars(scroll);
+        LinearLayout rows = Ui.column(this, 0);
+        int memberHorizontalInset = Ui.dp(this, 16);
+        for (UUID memberId : conversation.memberUserIds) {
+            String memberName = conversation.memberDisplayNames.get(memberId);
+            if (memberName == null || memberName.isBlank()) memberName = "Thành viên";
+            final String displayName = memberName;
+            LinearLayout row = Ui.row(this, 0);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setMinimumHeight(Ui.dp(this, 72));
+            row.setPadding(memberHorizontalInset, Ui.dp(this, 8), memberHorizontalInset, Ui.dp(this, 8));
+            HomeListAvatar avatar = homeListAvatar(displayName);
+            if (memberId.equals(session.userId()) && ownAvatarBitmap != null && !ownAvatarBitmap.isRecycled()) {
+                avatar.showBitmap(ownAvatarBitmap);
+            } else {
+                bindPeerAvatar(avatar, memberId, displayName);
+            }
+            LinearLayout.LayoutParams avatarParams = new LinearLayout.LayoutParams(Ui.dp(this, 56), Ui.dp(this, 56));
+            avatarParams.rightMargin = Ui.dp(this, 16);
+            row.addView(avatar, avatarParams);
+            TextView name = Ui.body(this, displayName);
+            name.setTextSize(16);
+            name.setMaxLines(1);
+            name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            row.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            row.setContentDescription("Xem thông tin " + displayName);
+            row.setOnClickListener(view -> showPersonProfileDialog(memberId, displayName, null, conversation.id));
+            rows.addView(row, Ui.matchWidthWrap());
+            View divider = new View(this);
+            divider.setBackgroundColor(getColor(R.color.outline));
+            LinearLayout.LayoutParams dividerParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 1));
+            dividerParams.setMargins(memberHorizontalInset, 0, memberHorizontalInset, 0);
+            rows.addView(divider, dividerParams);
+        }
+        scroll.addView(rows, new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        page.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        root.addView(page, Ui.match());
+        finishScreenSwap(swap);
+    }
+
+    private boolean isClosedGroup(Models.Conversation conversation) {
+        return conversation != null && "GROUP".equals(conversation.type) && "CLOSED".equals(conversation.status);
+    }
+
+    private void showClosedGroupHistory() {
+        if (conversationComposer != null) {
+            if (!conversationSearchActive) hideSoftKeyboard(conversationComposer);
+            conversationComposer.setVisibility(View.GONE);
+        }
+        renderConversationTimeline();
+    }
+
+    private boolean isActiveGroupMember(Models.Conversation conversation) {
+        return conversation != null && "GROUP".equals(conversation.type)
+                && "ACTIVE".equals(conversation.status) && session != null
+                && conversation.memberUserIds.contains(session.userId());
+    }
+
+    private boolean canDeleteGroup(Models.Conversation conversation) {
+        return conversation != null && "GROUP".equals(conversation.type)
+                && "ACTIVE".equals(conversation.status) && session != null
+                && session.userId().equals(conversation.ownerUserId);
+    }
+
+    private boolean canAddGroupMembers(Models.Conversation conversation) {
+        return isActiveGroupMember(conversation) && conversation.keyReady;
+    }
+
+    private boolean canLeaveGroup(Models.Conversation conversation) {
+        return isActiveGroupMember(conversation) && !session.userId().equals(conversation.ownerUserId);
+    }
+
+    private void confirmLeaveGroup(Models.Conversation conversation) {
+        if (!canLeaveGroup(conversation)) return;
+        if (groupLeaveRequestInFlight) {
+            showToast("Yêu cầu rời nhóm chưa hoàn tất.");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setMessage("Xác nhận rời nhóm?")
+                .setNegativeButton("Huỷ", null)
+                .setPositiveButton("OK", (dialog, which) -> {
+                    String accountId = currentAccountId();
+                    if (groupLeaveRequestInFlight || accountId == null) return;
+                    groupLeaveRequestInFlight = true;
+                    api.leaveGroup(conversation.id, accountId, new ApiClient.Callback<>() {
+                        @Override public void onSuccess(Void ignored) {
+                            groupLeaveRequestInFlight = false;
+                            if (!accountId.equals(currentAccountId())) return;
+                            refreshConversationCache();
+                            if (selectedConversation != null && selectedConversation.id.equals(conversation.id)) {
+                                showHome(Tab.CHATS, ScreenDirection.BACK);
+                            }
+                            showToast("Đã rời nhóm.");
+                        }
+
+                        @Override public void onFailure(ApiClient.ApiFailure failure) {
+                            groupLeaveRequestInFlight = false;
+                            if (!accountId.equals(currentAccountId())) return;
+                            showFailureToast(failure);
+                            handleAuthFailure(failure);
+                        }
+                    });
+                })
+                .show();
+    }
+
+    private void confirmCloseGroup(Models.Conversation conversation) {
+        if (!canDeleteGroup(conversation)) return;
+        new AlertDialog.Builder(this)
+                .setMessage("Bạn có chắc muốn xoá nhóm?")
+                .setNegativeButton("Huỷ", null)
+                .setPositiveButton("Xác nhận", (dialog, which) -> {
+                    String accountId = currentAccountId();
+                    if (accountId == null) return;
+                    api.closeGroup(conversation.id, new ApiClient.Callback<>() {
                         @Override
-                        public void onSuccess(byte[] rootKey) {
-                            java.util.Arrays.fill(rootKey, (byte) 0);
+                        public void onSuccess(Void ignored) {
+                            if (!accountId.equals(currentAccountId())) return;
+                            if (selectedConversation != null && selectedConversation.id.equals(conversation.id)) {
+                                Models.Conversation current = selectedConversation;
+                                selectedConversation = new Models.Conversation(current.id, current.type, current.title,
+                                        current.ownerUserId, current.membershipVersion, "CLOSED", current.keyReady,
+                                        current.keySetupRequired, current.memberUserIds, current.memberDisplayNames,
+                                        current.latestSequence, current.latestMessage, current.groupAvatarId);
+                                showClosedGroupHistory();
+                            }
+                            showToast("Đã xoá nhóm.");
+                            refreshConversationCache();
                         }
 
                         @Override
                         public void onFailure(ApiClient.ApiFailure failure) {
-                            runOnUiThread(() -> showFailureToast(failure,
-                                    "Chưa thiết lập được khóa. Sẽ tiếp tục khi mở lại cuộc trò chuyện."));
+                            if (!accountId.equals(currentAccountId())) return;
+                            showFailureToast(failure);
+                            handleAuthFailure(failure);
                         }
                     });
-                    return;
+                })
+                .show();
+    }
+
+    private void friendActionThenRefresh(UUID userId, String action) {
+        if (!requireNetworkForAction()) return;
+        api.friendAction(userId, action, new ApiClient.Callback<>() {
+            @Override
+            public void onSuccess(Void ignored) {
+                removeIncomingFriendFromUi(userId);
+                refreshFriendshipCache();
+                if ("accept".equals(action)) {
+                    refreshConversationCache();
+                    showToast("Đã đồng ý lời mời kết bạn.");
+                    startAcceptedFriendKeySetup(userId);
+                } else {
+                    showToast("Đã xoá lời mời kết bạn.");
                 }
             }
 
@@ -7415,12 +12453,39 @@ public final class MainActivity extends Activity {
                 handleAuthFailure(failure);
             }
         });
+    }
+
+    private void removeIncomingFriendFromUi(UUID userId) {
+        if (cachedHomeIncomingFriends == null || homeIncomingFriendList == null) return;
+        ArrayList<Models.Friend> remainingRequests = new ArrayList<>();
+        for (Models.Friend friend : cachedHomeIncomingFriends) {
+            if (!friend.userId.equals(userId)) remainingRequests.add(friend);
+        }
+        cachedHomeIncomingFriends = List.copyOf(remainingRequests);
+        renderHomeFriendList(homeIncomingFriendList, cachedHomeIncomingFriends, true);
+    }
+
+    private void startAcceptedFriendKeySetup(UUID friendId) {
+        if (session == null || identity == null) return;
+        UUID ownUserId = session.userId();
+        friendshipKeys.ensureFriendshipKey(ownUserId, friendId, identity,
+                new FriendshipKeyManager.Callback() {
+                    @Override public void onSuccess(byte[] pairKey) {
+                        if (pairKey != null) java.util.Arrays.fill(pairKey, (byte) 0);
+                    }
+
+                    @Override public void onFailure(ApiClient.ApiFailure failure) {
+                        runOnUiThread(() -> showFailureToast(failure,
+                                "Chưa thiết lập được khóa. App sẽ thử lại khi đồng bộ."));
+                        handleAuthFailure(failure);
+                    }
+                });
     }
 
     private void confirmLogout() {
         new AlertDialog.Builder(this)
                 .setTitle("Đăng xuất?")
-                .setMessage("Đăng xuất khỏi điện thoại này. Tin nhắn đang chờ gửi được giữ lại trên thiết bị và chỉ tiếp tục khi đăng nhập lại đúng tài khoản.")
+                .setMessage("Đăng xuất khỏi điện thoại này. Tin nhắn chưa gửi vẫn được giữ lại trên thiết bị.")
                 .setNegativeButton("Huỷ", null)
                 .setPositiveButton("Đăng xuất", (dialog, which) -> {
                     if (!networkAvailable) {
@@ -7450,7 +12515,17 @@ public final class MainActivity extends Activity {
     }
 
     private void clearLocalSession() {
+        clearLocalSession(false);
+    }
+
+    private void clearLocalSession(boolean clearSwitchedOutDeviceData) {
         String accountId = currentAccountId();
+        UUID deviceId = identity == null ? null : identity.deviceId();
+        clearPasswordChangeChallenge(false);
+        passwordChangeStartInFlight = false;
+        passwordChangeSubmitInFlight = false;
+        clearSourceDeviceSwitchQr();
+        discardDeviceSwitchQrBitmap();
         homeConversationRows.clear();
         attachmentPreviewBitmaps.evictAll();
         imagePreviewDownloads.clear();
@@ -7463,6 +12538,30 @@ public final class MainActivity extends Activity {
         removeConversationMessagesObserver();
         if (accountId != null && !profileAvatarCache.clear(accountId)) {
             showToast("Không thể xoá ảnh đại diện đã lưu khỏi thiết bị.");
+        }
+        if (accountId != null) clearPeerAvatarViewer(accountId);
+        if (clearSwitchedOutDeviceData) {
+            conversationKeyStore.clearAll();
+            if (accountId != null) {
+                try {
+                    friendshipKeyStore.clearAll();
+                    accountIdentities.clear(UUID.fromString(accountId));
+                } catch (Exception exception) {
+                    showToast("Không thể xoá toàn bộ khóa đã lưu trên thiết bị cũ.");
+                }
+                chatRepository.cancelOutboxRecovery(accountId);
+                chatRepository.clearOutbox(accountId, new ChatRepository.Callback<>() {
+                    @Override public void onSuccess(Void ignored) { }
+                    @Override public void onFailure(Exception failure) {
+                        showToast("Không thể xoá tin nhắn chưa gửi khỏi thiết bị cũ.");
+                    }
+                });
+            }
+            try {
+                identities.forgetDevice(deviceId);
+            } catch (GeneralSecurityException exception) {
+                showToast("Không thể xoá danh tính bảo mật của thiết bị cũ.");
+            }
         }
         ownAvatarBitmap = null;
         ownAvatarBitmapAccountId = null;
@@ -7480,7 +12579,19 @@ public final class MainActivity extends Activity {
         homeSyncAccountId = null;
         homeSyncAttemptFinished = false;
         homeSyncLastFailed = false;
+        realtimeConnectionGeneration++;
+        cancelRealtimeReconnect();
+        realtimeConnected = false;
         api.clearSession();
+        api.clearDeviceSwitchToken();
+        deviceSwitchToken = null;
+        deviceSwitchAccountId = null;
+        deviceSwitchManifest = null;
+        deviceSwitchStatus = null;
+        deviceSwitchAccountKeyConfirmed = false;
+        deviceSwitchStatusInFlight = false;
+        deviceSwitchWorkStarted = false;
+        mainHandler.removeCallbacks(deviceSwitchPoll);
         session = null;
         profile = null;
         selectedConversation = null;
@@ -7489,8 +12600,6 @@ public final class MainActivity extends Activity {
         if (conversationSearchField != null) conversationSearchField.setText("");
         conversationSearchGeneration++;
         conversationSearchActive = false;
-        conversationSearchHistoryLoading = false;
-        conversationSearchHistoryLoaded = false;
         conversationSearchQuery = "";
         conversationMessages.clear();
         conversationSearchMessages.clear();
@@ -7499,11 +12608,17 @@ public final class MainActivity extends Activity {
         conversationTitle = null;
         conversationSearchButton = null;
         chatStatus = null;
-        messageColumn = null;
-        conversationSearchScroll = null;
+        conversationSearchResults = null;
+        conversationSearchAdapter = null;
         conversationTimelineView = null;
         conversationTimelineAdapter = null;
         conversationComposer = null;
+        conversationAttachButton = null;
+        conversationImageButton = null;
+        conversationSendButton = null;
+        realtimeConnectionGeneration++;
+        cancelRealtimeReconnect();
+        realtimeConnected = false;
         realtime.close();
         realtime = new RealtimeSocket();
         showAuth(AuthScreen.LOGIN);
@@ -7550,22 +12665,48 @@ public final class MainActivity extends Activity {
         boolean available = capabilities != null
                 && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
         if (networkAvailable == available) {
-            if (!available && selectedConversation != null) {
-                setChatStatus("○ Mất mạng · đang dùng tin nhắn đã lưu trên thiết bị");
-            }
             return;
         }
         networkAvailable = available;
         if (!available) {
             realtimeConnected = false;
+            realtimeConnectionGeneration++;
+            cancelRealtimeReconnect();
             if (selectedConversation != null) {
-                setChatStatus("○ Mất mạng · đang dùng tin nhắn đã lưu trên thiết bị");
+                if (!isClosedGroup(selectedConversation)) {
+                    if (conversationSendButton != null) conversationSendButton.setEnabled(true);
+                    if (conversationAttachButton != null) conversationAttachButton.setEnabled(true);
+                    if (conversationImageButton != null) conversationImageButton.setEnabled(true);
+                }
+                if (conversationHistoryContextMode) {
+                    setConversationContextStatus();
+                } else {
+                    setChatStatus("");
+                }
             }
             return;
         }
         retryUnavailableAttachmentPreviews();
+        refreshBoundPeerAvatarViews(null, true);
         conversationOlderAttemptedBefore = 0;
+        if (selectedConversation != null && !isClosedGroup(selectedConversation)
+                && conversationSendButton != null && conversationAttachButton != null
+                && conversationImageButton != null) {
+            boolean draft = isPendingDirectConversation(selectedConversation.id);
+            conversationSendButton.setEnabled(draft);
+            conversationAttachButton.setEnabled(false);
+            conversationImageButton.setEnabled(false);
+            if (!draft) prepareConversationActions(selectedConversation, conversationSendButton,
+                    conversationAttachButton, conversationImageButton);
+        }
         if (session != null && activityResumed) {
+            Session connectedSession = session;
+            ensureAccountEcdhKeyRegistered(connectedSession, failure -> {
+                if (failure != null) {
+                    Log.w(AUTH_DIAGNOSTIC_TAG, "ACCOUNT_ECDH_KEY_NETWORK_REGISTRATION_FAILED"
+                            + " failureType=" + failure.getClass().getName());
+                }
+            });
             syncCurrentAccount();
             connectRealtime();
             if (selectedConversation != null && !conversationHistoryContextMode) {
@@ -7591,34 +12732,110 @@ public final class MainActivity extends Activity {
     }
 
     private void connectRealtime() {
-        if (session == null || !networkAvailable) {
+        if (session == null || !networkAvailable || api == null) {
             realtimeConnected = false;
-            if (selectedConversation != null) {
-                setChatStatus("○ Mất mạng · đang dùng tin nhắn đã lưu trên thiết bị");
-            }
             return;
         }
-        realtime.connect(session, new RealtimeSocket.Listener() {
+        Session activeSession = session;
+        Session latestSession = api.currentSessionOrNull();
+        if (latestSession != null && activeSession.userId().equals(latestSession.userId())) {
+            activeSession = latestSession;
+            session = latestSession;
+        }
+        final Session connectionSession = activeSession;
+        cancelRealtimeReconnect();
+        long connectionGeneration = ++realtimeConnectionGeneration;
+        realtime.connect(connectionSession, new RealtimeSocket.Listener() {
             @Override
             public void onConnected() {
+                if (!isCurrentRealtimeConnection(connectionGeneration, connectionSession)) return;
+                cancelRealtimeReconnect();
+                mainHandler.postDelayed(realtimeConnectionStableTask, 30_000L);
                 realtimeConnected = true;
                 setChatStatus("● realtime đang hoạt động");
                 syncCurrentAccount();
+                // Reconcile friendship state in case an invitation event was missed while disconnected.
+                refreshFriendshipCache();
             }
 
             @Override
             public void onEvent(RealtimeSocket.Event event) {
-                if (session != null) chatRepository.handleRealtimeEvent(session.userId().toString(), event);
+                if (!isCurrentRealtimeConnection(connectionGeneration, connectionSession)) return;
+                chatRepository.handleRealtimeEvent(connectionSession.userId().toString(), event);
+                if (event != null && "conversation.members.changed".equals(event.type)) {
+                    syncCurrentAccount();
+                }
+                if (event != null && "friendship.changed".equals(event.type)) {
+                    bootstrapAcceptedFriendKeys();
+                    if (refreshOpenSearchProfile != null) refreshOpenSearchProfile.run();
+                    if (globalSearchField != null && globalSearchField.isAttachedToWindow()
+                            && homeSearchResults != null && globalUserSearchQuery.trim().length() >= 2) {
+                        scheduleUserSearch(globalUserSearchQuery, homeSearchResults, 0);
+                    }
+                }
+                if (event != null && "profile.avatar.changed".equals(event.type)) {
+                    handleProfileAvatarChanged(event);
+                }
             }
 
             @Override
             public void onDisconnected(String reason) {
+                if (!isCurrentRealtimeConnection(connectionGeneration, connectionSession)) return;
                 realtimeConnected = false;
                 if (selectedConversation != null) {
                     setChatStatus("○ realtime tạm ngắt; app vẫn đồng bộ qua REST");
                 }
+                mainHandler.removeCallbacks(realtimeConnectionStableTask);
+                scheduleRealtimeReconnect();
             }
         });
+    }
+
+    private boolean isCurrentRealtimeConnection(long generation, Session expectedSession) {
+        return generation == realtimeConnectionGeneration
+                && session != null
+                && session.userId().equals(expectedSession.userId());
+    }
+
+    private void scheduleRealtimeReconnect() {
+        if (realtimeReconnectScheduled || session == null || !networkAvailable || !activityResumed
+                || isFinishing() || isDestroyed()) {
+            return;
+        }
+        long delayMs = Math.min(30_000L, 1_000L << Math.min(realtimeReconnectAttempt, 5));
+        realtimeReconnectAttempt = Math.min(realtimeReconnectAttempt + 1, 6);
+        realtimeReconnectScheduled = true;
+        mainHandler.postDelayed(realtimeReconnectTask, delayMs);
+    }
+
+    private void cancelRealtimeReconnect() {
+        mainHandler.removeCallbacks(realtimeReconnectTask);
+        mainHandler.removeCallbacks(realtimeConnectionStableTask);
+        realtimeReconnectScheduled = false;
+    }
+
+    private void handleProfileAvatarChanged(RealtimeSocket.Event event) {
+        String viewerAccountId = currentAccountId();
+        if (viewerAccountId == null || event.userId == null) return;
+        UUID changedUserId;
+        try {
+            changedUserId = UUID.fromString(event.userId);
+        } catch (IllegalArgumentException ignored) {
+            return;
+        }
+        if (viewerAccountId.equals(changedUserId.toString())) {
+            profileAvatarCache.clear(viewerAccountId);
+            clearOwnAvatarMemory(viewerAccountId);
+            refreshProfileCache();
+            return;
+        }
+
+        peerAvatarCache.clear(viewerAccountId, changedUserId.toString());
+        String cacheKey = peerAvatarKey(viewerAccountId, changedUserId);
+        peerAvatarBitmaps.remove(cacheKey);
+        peerAvatarEtags.remove(cacheKey);
+        peerAvatarLastRefresh.remove(cacheKey);
+        refreshBoundPeerAvatarViews(changedUserId, event.hasAvatar);
     }
 
     private Collection<MessageCrypto.RecipientDevice> allMemberDevices(List<Models.RemoteDevice> remoteDevices) {
@@ -7646,17 +12863,18 @@ public final class MainActivity extends Activity {
 
     private void setChatStatus(String status) {
         if (chatStatus != null) {
-            boolean showStatus = status != null && (status.startsWith("Đang ")
-                    || status.startsWith("Chưa ") || status.startsWith("Cần ")
-                    || status.startsWith("○ Mất mạng"));
-            String visibleStatus = status;
-            if (!showStatus && !networkAvailable && selectedConversation != null) {
-                visibleStatus = "○ Mất mạng · đang dùng tin nhắn đã lưu trên thiết bị";
-                showStatus = true;
-            }
-            chatStatus.setText(showStatus ? visibleStatus : "");
+            boolean showStatus = status != null && (status.startsWith("Đang xem đoạn lịch sử")
+                    || (networkAvailable && (status.startsWith("Chưa ") || status.startsWith("Cần "))));
+            chatStatus.setText(showStatus ? status : "");
             chatStatus.setVisibility(showStatus ? View.VISIBLE : View.GONE);
         }
+    }
+
+    private boolean requireNetworkForAction() {
+        refreshActiveNetworkState();
+        if (networkAvailable) return true;
+        showToast("Không có kết nối mạng");
+        return false;
     }
 
     private void hideScrollbars(View scrollableView) {
@@ -7726,14 +12944,24 @@ public final class MainActivity extends Activity {
     }
 
     private void handleAuthFailure(ApiClient.ApiFailure failure) {
-        if (failure.requiresSignIn()) {
+        if ("DEVICE_SWITCHED".equals(failure.code())) {
+            showToast("Tài khoản đã được chuyển sang thiết bị mới.");
+            clearLocalSession(true);
+        } else if ("ACCOUNT_DATA_RESET".equals(failure.code())) {
+            clearLocalSession(true);
+            showToast("Dữ liệu tài khoản đã được đặt lại. Hãy đăng nhập lại.");
+        } else if ("DEVICE_SWITCH_REQUEST_EXPIRED".equals(failure.code()) && deviceSwitchToken != null) {
+            clearDeviceSwitchAttempt(true);
+            showAuth(AuthScreen.LOGIN, ScreenDirection.BACK);
+            showToast("Yêu cầu chuyển đổi đã hết hạn. Hãy đăng nhập lại.");
+        } else if (failure.requiresSignIn()) {
             clearLocalSession();
         }
     }
 
     private void setLoading(Button button, boolean loading, String label) {
         button.setEnabled(!loading);
-        button.setText(label);
+        if (!loading) button.setText(label);
     }
 
     private MainActivity thisActivity() {
@@ -7750,7 +12978,10 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private enum AuthScreen { LOGIN, REGISTER, VERIFY_EMAIL, RESET }
+    private enum AuthScreen {
+        LOGIN, LOGIN_TOTP, REGISTER, VERIFY_EMAIL, REGISTRATION_SETUP, RESET, RESET_OTP, RESET_PASSWORD, CHANGE_PASSWORD_NEW,
+        DEVICE_SWITCH_WAITING, DEVICE_SWITCH_PROGRESS, DEVICE_SWITCH_COMPLETE
+    }
 
     private enum ScreenDirection { FORWARD, BACK, NONE }
 
@@ -7778,12 +13009,20 @@ public final class MainActivity extends Activity {
         EDIT_GENDER,
         EDIT_BIO,
         UPDATE_PHONE,
-        VERIFY_PHONE,
         ACCOUNT_SECURITY,
         CHANGE_PASSWORD,
+        TOTP_SETUP_INTRO,
+        TOTP_SETUP_QR,
+        TOTP_SETUP_OTP,
+        TOTP_DISABLE,
         DEVICES,
         DEVICE_SESSIONS,
-        DEVICE_SYNC
+        DEVICE_SYNC,
+        DEVICE_SYNC_OTP,
+        DEVICE_SYNC_PREPARING,
+        DEVICE_SYNC_PROGRESS,
+        DEVICE_SYNC_CONFIRMATION,
+        DEVICE_SYNC_QR
     }
 
     private enum ChatFilter { DIRECT, GROUP }
@@ -7836,6 +13075,10 @@ public final class MainActivity extends Activity {
 
         static TimelineRow empty(String text) {
             return new TimelineRow("empty", null, false, text);
+        }
+
+        static TimelineRow groupClosed() {
+            return new TimelineRow("group:closed", null, false, "Trưởng nhóm đã xoá nhóm");
         }
     }
 
@@ -7899,7 +13142,7 @@ public final class MainActivity extends Activity {
             LinearLayout layout = column(activity, 0);
             layout.setBackgroundResource(R.drawable.bg_auth_card);
             layout.setPadding(dp(activity, 20), dp(activity, 20), dp(activity, 20), dp(activity, 20));
-            layout.setElevation(dp(activity, 4));
+            layout.setElevation(dp(activity, 2));
             return layout;
         }
 
@@ -7932,7 +13175,7 @@ public final class MainActivity extends Activity {
             text.setText(value);
             text.setTextColor(activity.getColor(R.color.ink));
             text.setTextSize(16);
-            text.setLineSpacing(dp(activity, 4), 1f);
+            text.setLineSpacing(dp(activity, 2), 1f);
             return text;
         }
 
@@ -8088,6 +13331,13 @@ public final class MainActivity extends Activity {
             button.setMinHeight(dp(activity, 64));
             button.setTypeface(android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.NORMAL));
             button.setBackgroundResource(R.drawable.bg_auth_primary);
+            return button;
+        }
+
+        static Button authSecondaryButton(Activity activity, String label) {
+            Button button = baseButton(activity, label);
+            button.setTextColor(activity.getColor(R.color.primary));
+            button.setBackgroundResource(R.drawable.bg_auth_secondary);
             return button;
         }
 

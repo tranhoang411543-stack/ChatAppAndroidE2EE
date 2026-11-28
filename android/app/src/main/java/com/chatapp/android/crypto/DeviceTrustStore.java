@@ -3,6 +3,7 @@ package com.chatapp.android.crypto;
 import android.content.Context;
 import android.content.SharedPreferences;
 import com.chatapp.android.model.Models;
+import java.security.GeneralSecurityException;
 import java.util.List;
 
 /**
@@ -25,6 +26,11 @@ public final class DeviceTrustStore {
         SharedPreferences.Editor editor = preferences.edit();
         int newlyPinned = 0;
         for (Models.RemoteDevice device : remoteDevices) {
+            try {
+                DeviceIdentityManager.verifyRemoteBundle(device);
+            } catch (GeneralSecurityException exception) {
+                throw new SecurityException("Chữ ký khóa thiết bị không hợp lệ.", exception);
+            }
             if (device.deviceId.equals(ownIdentity.deviceId())) {
                 if (!ownIdentity.fingerprint().equals(device.fingerprint)) {
                     throw new SecurityException("Public key of this device does not match Android Keystore.");

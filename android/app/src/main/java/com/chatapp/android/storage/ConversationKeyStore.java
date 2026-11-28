@@ -80,6 +80,13 @@ public final class ConversationKeyStore {
         return new File(directory, name(conversationId, membershipVersion) + ".ack").isFile();
     }
 
+    /** Removes an acknowledgement that may belong to a previous device identity. */
+    public synchronized void clearAcknowledgement(UUID conversationId, long membershipVersion)
+            throws IOException {
+        File marker = new File(directory, name(conversationId, membershipVersion) + ".ack");
+        if (marker.exists() && !marker.delete()) throw new IOException("Unable to clear a key acknowledgement.");
+    }
+
     /** Persists only the acknowledgement state; key material remains Keystore-encrypted separately. */
     public synchronized void saveAcknowledgement(UUID conversationId, long membershipVersion)
             throws IOException {

@@ -51,6 +51,98 @@ final class SyncCoordinator {
         this.mainHandler = mainHandler;
     }
 
+    void restoreDeviceSwitchPreviews(String accountId, Models.DeviceSwitchManifest manifest,
+            ChatRepository.ProgressCallback progress,
+            ChatRepository.Callback<List<Models.DownloadedConversationHistory>> callback) {
+        final String account;
+        try {
+            account = required(accountId, "accountId");
+        } catch (Exception exception) {
+            mainHandler.post(() -> callback.onFailure(exception));
+            return;
+        }
+        api.conversations(new ApiClient.Callback<>() {
+            @Override public void onSuccess(List<Models.Conversation> conversations) {
+                databaseExecutor.execute(() -> {
+                    try {
+                        localStore.replaceConversationSnapshot(account, conversations, nowIso());
+                        int previewCount = 0;
+                        for (Models.ConversationHistoryExpectation item : manifest.conversations) {
+                            if (item.messageCount > 0) previewCount++;
+                        }
+                        final int totalPreviews = previewCount;
+                        mainHandler.post(() -> restoreSwitchLatestPreview(
+                                account, manifest.conversations, 0, new ArrayList<>(), 0,
+                                totalPreviews, progress, callback));
+                    } catch (Exception exception) {
+                        mainHandler.post(() -> callback.onFailure(exception));
+                    }
+                });
+            }
+
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                callback.onFailure(failure);
+            }
+        });
+    }
+
+    private void restoreSwitchLatestPreview(
+            String account,
+            List<Models.ConversationHistoryExpectation> conversations,
+            int index,
+            List<Models.DownloadedConversationHistory> proofs,
+            int completedPreviews,
+            int totalPreviews,
+            ChatRepository.ProgressCallback progress,
+            ChatRepository.Callback<List<Models.DownloadedConversationHistory>> callback) {
+        if (index >= conversations.size()) {
+            callback.onSuccess(List.copyOf(proofs));
+            return;
+        }
+        Models.ConversationHistoryExpectation expected = conversations.get(index);
+        if (expected.messageCount == 0 || expected.lastSequence == 0) {
+            proofs.add(new Models.DownloadedConversationHistory(expected.conversationId, 0, 0, false));
+            if (progress != null) progress.onProgress(completedPreviews, totalPreviews);
+            restoreSwitchLatestPreview(account, conversations, index + 1, proofs,
+                    completedPreviews, totalPreviews, progress, callback);
+            return;
+        }
+        api.latestMessages(expected.conversationId, 1, new ApiClient.Callback<>() {
+            @Override public void onSuccess(List<Models.WireMessage> page) {
+                List<Models.WireMessage> latest = page == null ? List.of() : List.copyOf(page);
+                if (latest.isEmpty()) {
+                    callback.onFailure(new ApiClient.ApiFailure(0, "DEVICE_SWITCH_PREVIEW_MISSING",
+                            "Không tải được tin nhắn gần nhất của một cuộc trò chuyện."));
+                    return;
+                }
+                databaseExecutor.execute(() -> {
+                    try {
+                        localStore.persistHistoryPage(account, expected.conversationId.toString(),
+                                latest, false, nowIso());
+                        long lastSequence = maxSequence(latest);
+                        Models.DownloadedConversationHistory proof = new Models.DownloadedConversationHistory(
+                                expected.conversationId, latest.size(), lastSequence, false);
+                        mainHandler.post(() -> {
+                            proofs.add(proof);
+                            int completed = completedPreviews + 1;
+                            if (progress != null) progress.onProgress(completed, totalPreviews);
+                            restoreSwitchLatestPreview(account, conversations, index + 1, proofs,
+                                    completed, totalPreviews, progress, callback);
+                        });
+                    } catch (Exception exception) {
+                        mainHandler.post(() -> callback.onFailure(new ApiClient.ApiFailure(0,
+                                "DEVICE_SWITCH_PREVIEW_SAVE_FAILED",
+                                "Không thể lưu tin nhắn gần nhất vào thiết bị mới.")));
+                    }
+                });
+            }
+
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                callback.onFailure(failure);
+            }
+        });
+    }
+
     void syncAccount(String accountId, ChatRepository.Callback<Void> callback) {
         final String account;
         try {

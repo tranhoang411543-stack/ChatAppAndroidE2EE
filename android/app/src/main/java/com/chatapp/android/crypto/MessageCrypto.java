@@ -22,12 +22,13 @@ import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * Wire-format cryptography for the legacy envelope format and conversation-key protocol v2.
+ * Wire-format cryptography for legacy envelopes, conversation-key protocol v2, and direct protocol v3.
  * It deliberately has no network or database access: callers supply keys from the backend.
  */
 public final class MessageCrypto {
     public static final short PROTOCOL_VERSION = 2;
     public static final short LEGACY_PROTOCOL_VERSION = 1;
+    public static final short DIRECT_PROTOCOL_VERSION = 3;
     public static final int AES_KEY_BYTES = 16; // AES-GCM-128, per project protocol.
     public static final int CONVERSATION_KEY_BYTES = 32;
     public static final int GCM_NONCE_BYTES = 12;
@@ -113,6 +114,62 @@ public final class MessageCrypto {
         }
     }
 
+    /** Protocol V3 uses an ECDH-derived direct-chat root with a distinct message KDF and AAD. */
+    public static EncryptedPacket encryptDirectConversationPayload(
+            UUID senderDeviceId,
+            UUID conversationId,
+            long membershipVersion,
+            String packetKind,
+            String plaintext,
+            byte[] conversationKey) throws GeneralSecurityException {
+        if (conversationKey == null || conversationKey.length != CONVERSATION_KEY_BYTES) {
+            throw new GeneralSecurityException("Conversation key is unavailable.");
+        }
+        if (plaintext == null || plaintext.trim().isEmpty()) {
+            throw new GeneralSecurityException("An encrypted payload cannot be empty.");
+        }
+        if (!"TEXT".equals(packetKind) && !"ATTACHMENT".equals(packetKind)) {
+            throw new GeneralSecurityException("Unsupported packet kind.");
+        }
+        UUID clientMessageId = UUID.randomUUID();
+        byte[] contentKey = deriveDirectMessageKey(conversationKey, conversationId, clientMessageId,
+                membershipVersion, packetKind);
+        byte[] messageNonce = randomBytes(GCM_NONCE_BYTES);
+        try {
+            byte[] ciphertext = aesGcmEncrypt(contentKey, messageNonce,
+                    messageAadV3(conversationId, senderDeviceId, clientMessageId, membershipVersion, packetKind),
+                    plaintext.getBytes(StandardCharsets.UTF_8));
+            return new EncryptedPacket(DIRECT_PROTOCOL_VERSION, clientMessageId, membershipVersion,
+                    packetKind, Base64Url.encode(messageNonce), Base64Url.encode(ciphertext), List.of());
+        } finally {
+            Arrays.fill(contentKey, (byte) 0);
+        }
+    }
+
+    public static String decryptDirectConversationPayload(
+            byte[] conversationKey,
+            UUID conversationId,
+            UUID senderDeviceId,
+            UUID clientMessageId,
+            long membershipVersion,
+            String packetKind,
+            String nonce,
+            String ciphertext) throws GeneralSecurityException {
+        if (conversationKey == null || conversationKey.length != CONVERSATION_KEY_BYTES) {
+            throw new GeneralSecurityException("Conversation key is unavailable.");
+        }
+        byte[] contentKey = deriveDirectMessageKey(conversationKey, conversationId, clientMessageId,
+                membershipVersion, packetKind);
+        try {
+            byte[] plaintext = aesGcmDecrypt(contentKey, Base64Url.decode(nonce),
+                    messageAadV3(conversationId, senderDeviceId, clientMessageId, membershipVersion, packetKind),
+                    Base64Url.decode(ciphertext));
+            return new String(plaintext, StandardCharsets.UTF_8);
+        } finally {
+            Arrays.fill(contentKey, (byte) 0);
+        }
+    }
+
     public static byte[] deriveFileKey(
             byte[] conversationKey,
             UUID conversationId,
@@ -145,6 +202,44 @@ public final class MessageCrypto {
         }
         return createEnvelopes(conversationKey, conversationId, epochId, sender.deviceId(),
                 membershipVersion, "conversation", recipients);
+    }
+
+    /** Wraps an existing group key using the adding device's Keystore ECDH private key. */
+    public static List<KeyEnvelope> wrapGroupKeyForNewMembers(
+            byte[] conversationKey, DeviceIdentityManager identities,
+            DeviceIdentityManager.DeviceIdentity sender, UUID conversationId, UUID epochId,
+            long membershipVersion, Collection<RecipientDevice> recipients) throws GeneralSecurityException {
+        if (conversationKey == null || conversationKey.length != CONVERSATION_KEY_BYTES || identities == null || sender == null) {
+            throw new GeneralSecurityException("Conversation key is invalid.");
+        }
+        Map<UUID, RecipientDevice> unique = new LinkedHashMap<>();
+        for (RecipientDevice recipient : recipients) {
+            if (recipient == null || recipient.deviceId() == null || recipient.agreementPublicKey() == null
+                    || unique.put(recipient.deviceId(), recipient) != null) {
+                throw new GeneralSecurityException("Recipient device keys are incomplete or duplicated.");
+            }
+        }
+        List<KeyEnvelope> envelopes = new ArrayList<>(unique.size());
+        for (RecipientDevice recipient : unique.values()) {
+            byte[] secret = identities.deriveSharedSecret(sender.deviceId(), recipient.agreementPublicKey());
+            byte[] salt = randomBytes(HKDF_SALT_BYTES);
+            byte[] wrappingKey = null;
+            try {
+                wrappingKey = HkdfSha256.derive(secret, salt,
+                        envelopeKdfInfo("conversation", conversationId, epochId, sender.deviceId(), membershipVersion, recipient.deviceId()),
+                        AES_KEY_BYTES);
+                byte[] nonce = randomBytes(GCM_NONCE_BYTES);
+                byte[] encrypted = aesGcmEncrypt(wrappingKey, nonce,
+                        envelopeAad("conversation", conversationId, epochId, sender.deviceId(), membershipVersion, recipient.deviceId()),
+                        conversationKey);
+                envelopes.add(new KeyEnvelope(recipient.deviceId(), Base64Url.encode(sender.agreementPublicKey()),
+                        Base64Url.encode(salt), Base64Url.encode(nonce), Base64Url.encode(encrypted)));
+            } finally {
+                Arrays.fill(secret, (byte) 0);
+                if (wrappingKey != null) Arrays.fill(wrappingKey, (byte) 0);
+            }
+        }
+        return List.copyOf(envelopes);
     }
 
     public static byte[] unwrapConversationKey(
@@ -456,6 +551,16 @@ public final class MessageCrypto {
                 + membershipVersion + "|" + packetKind).getBytes(StandardCharsets.UTF_8);
     }
 
+    private static byte[] messageAadV3(
+            UUID conversationId,
+            UUID senderDeviceId,
+            UUID clientMessageId,
+            long membershipVersion,
+            String packetKind) {
+        return ("chatapp-v3|direct-message|" + conversationId + "|" + senderDeviceId + "|" + clientMessageId + "|"
+                + membershipVersion + "|" + packetKind).getBytes(StandardCharsets.UTF_8);
+    }
+
     public static byte[] fileChunkAad(UUID attachmentId, long membershipVersion, int chunkIndex) {
         return ("chatapp-v1|attachment-chunk|" + attachmentId + "|" + membershipVersion + "|" + chunkIndex)
                 .getBytes(StandardCharsets.UTF_8);
@@ -525,6 +630,20 @@ public final class MessageCrypto {
                 uuidBytes(clientMessageId),
                 ("chatapp-v2|message-key|" + conversationId + "|" + membershipVersion + "|" + packetKind + "|"
                         + clientMessageId).getBytes(StandardCharsets.UTF_8),
+                AES_KEY_BYTES);
+    }
+
+    private static byte[] deriveDirectMessageKey(
+            byte[] conversationKey,
+            UUID conversationId,
+            UUID clientMessageId,
+            long membershipVersion,
+            String packetKind) throws GeneralSecurityException {
+        return HkdfSha256.derive(
+                conversationKey,
+                uuidBytes(clientMessageId),
+                ("chatapp-v3|direct-message-key|" + conversationId + "|" + membershipVersion + "|"
+                        + packetKind + "|" + clientMessageId).getBytes(StandardCharsets.UTF_8),
                 AES_KEY_BYTES);
     }
 
@@ -650,7 +769,8 @@ public final class MessageCrypto {
         public static EncryptedPacket restoreEncryptedPacket(UUID clientMessageId,
                 long membershipVersion, short protocolVersion, String packetKind,
                 String nonce, String ciphertext) {
-            if (clientMessageId == null || membershipVersion < 1 || protocolVersion != PROTOCOL_VERSION
+            if (clientMessageId == null || membershipVersion < 1 ||
+                    (protocolVersion != PROTOCOL_VERSION && protocolVersion != DIRECT_PROTOCOL_VERSION)
                     || !"TEXT".equals(packetKind) || nonce == null || nonce.isBlank()
                     || ciphertext == null || ciphertext.isBlank()) {
                 throw new IllegalArgumentException("The stored encrypted packet is invalid.");

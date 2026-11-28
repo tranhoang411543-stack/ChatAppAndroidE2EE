@@ -24,6 +24,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -40,11 +41,13 @@ public final class ApiClient implements AutoCloseable {
     private static final int CONNECT_TIMEOUT_MS = 10_000;
     private static final int READ_TIMEOUT_MS = 30_000;
     private static final int MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+    private static final Object SESSION_REFRESH_LOCK = new Object();
 
     private final ExecutorService io = Executors.newFixedThreadPool(3);
     private final Handler main = new Handler(Looper.getMainLooper());
     private final SecureSessionStore sessions;
     private final Context appContext;
+    private volatile String deviceSwitchToken;
 
     public ApiClient(Context context, SecureSessionStore sessions) {
         this.appContext = context.getApplicationContext();
@@ -56,6 +59,118 @@ public final class ApiClient implements AutoCloseable {
 
         void onFailure(ApiFailure failure);
     }
+
+    public record RegistrationStarted(UUID registrationId, String email) {}
+    public record RegistrationSetup(UUID userId, String setupToken) {}
+
+    public void startRegistration(String email, String handle, String displayName, String password,
+            Callback<RegistrationStarted> callback) {
+        try {
+            JSONObject body = new JSONObject().put("email", email).put("handle", handle)
+                    .put("displayName", displayName).put("password", password);
+            json("POST", "v1/auth/registration/start", body, false,
+                    object -> new RegistrationStarted(UUID.fromString(object.getString("registrationId")),
+                            object.getString("email")), callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void confirmRegistration(UUID registrationId, String code, Callback<RegistrationSetup> callback) {
+        try {
+            JSONObject body = new JSONObject().put("registrationId", registrationId.toString()).put("code", code);
+            json("POST", "v1/auth/registration/confirm", body, false,
+                    object -> new RegistrationSetup(UUID.fromString(object.getString("userId")),
+                            object.getString("setupToken")), callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void resendRegistration(UUID registrationId, Callback<Void> callback) {
+        try {
+            json("POST", "v1/auth/registration/resend",
+                    new JSONObject().put("registrationId", registrationId.toString()), false, ignored -> null, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void completeRegistrationDevice(String setupToken, DeviceIdentityManager.DeviceIdentity identity,
+            String deviceLabel, Callback<Void> callback) {
+        try {
+            JSONObject body = new JSONObject().put("setupToken", setupToken).put("device", deviceJson(identity, deviceLabel));
+            json("POST", "v1/auth/registration/device", body, false, ignored -> null, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public static final class LoginResult {
+        private final Session session;
+        private final String challengeToken;
+        private final String deviceSwitchToken;
+
+        private LoginResult(Session session, String challengeToken, String deviceSwitchToken) {
+            this.session = session;
+            this.challengeToken = challengeToken;
+            this.deviceSwitchToken = deviceSwitchToken;
+        }
+
+        public boolean requiresTotp() {
+            return challengeToken != null;
+        }
+
+        public Session session() {
+            return session;
+        }
+
+        public String challengeToken() {
+            return challengeToken;
+        }
+
+        public boolean requiresDeviceSwitch() {
+            return deviceSwitchToken != null;
+        }
+
+        public String deviceSwitchToken() {
+            return deviceSwitchToken;
+        }
+    }
+
+    public static final class PeerAvatarResponse {
+        public final boolean notModified;
+        public final String etag;
+        public final byte[] imageBytes;
+
+        private PeerAvatarResponse(boolean notModified, String etag, byte[] imageBytes) {
+            this.notModified = notModified;
+            this.etag = etag;
+            this.imageBytes = imageBytes;
+        }
+    }
+
+    public static final class TotpSetup {
+        private final String secret;
+        private final String provisioningUri;
+
+        private TotpSetup(String secret, String provisioningUri) {
+            this.secret = secret;
+            this.provisioningUri = provisioningUri;
+        }
+
+        public String secret() {
+            return secret;
+        }
+
+        public String provisioningUri() {
+            return provisioningUri;
+        }
+    }
+
+    public record DeviceSwitchQrChallenge(UUID id, String method) { }
+    public record DeviceSwitchQrSourceStatus(UUID requestId, boolean envelopeReady, boolean targetUnavailable) { }
+    public record PasswordChangeChallenge(UUID id, String method) { }
 
     public static final class ApiFailure extends Exception {
         private final int httpStatus;
@@ -86,7 +201,9 @@ public final class ApiClient implements AutoCloseable {
         }
 
         public boolean requiresSignIn() {
-            return httpStatus == HttpURLConnection.HTTP_UNAUTHORIZED || "AUTHENTICATION_REQUIRED".equals(code);
+            return "AUTHENTICATION_REQUIRED".equals(code) || "REFRESH_TOKEN_INVALID".equals(code)
+                    || "DEVICE_SWITCHED".equals(code) || "DEVICE_SWITCH_REQUEST_EXPIRED".equals(code)
+                    || "ACCOUNT_DATA_RESET".equals(code);
         }
     }
 
@@ -117,14 +234,73 @@ public final class ApiClient implements AutoCloseable {
             String password,
             DeviceIdentityManager.DeviceIdentity identity,
             String deviceLabel,
-            Callback<Session> callback) {
+            DeviceIdentityManager.LoginProof proof,
+            Callback<LoginResult> callback) {
         try {
             JSONObject body = new JSONObject()
                     .put("identifier", identifier)
                     .put("password", password)
                     .put("deviceId", identity.deviceId().toString())
-                    .put("device", deviceJson(identity, deviceLabel));
-            json("POST", "v1/auth/login", body, false, ApiClient::parseSession, callback);
+                    .put("device", deviceJson(identity, deviceLabel))
+                    .put("deviceProofNonce", proof.nonce())
+                    .put("deviceProofSignature", proof.signature());
+            json("POST", "v1/auth/login", body, false, ApiClient::parseLoginResult, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void verifyLoginTotp(String challengeToken, String code, Callback<LoginResult> callback) {
+        try {
+            json("POST", "v1/auth/login/totp", new JSONObject()
+                    .put("challengeToken", challengeToken)
+                    .put("code", code), false, ApiClient::parseLoginResult, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void totpEnabled(Callback<Boolean> callback) {
+        json("GET", "v1/auth/totp/status", null, true,
+                object -> object.optBoolean("enabled", false), callback);
+    }
+
+    public void beginTotpSetup(String currentPassword, Callback<TotpSetup> callback) {
+        try {
+            json("POST", "v1/auth/totp/setup", new JSONObject().put("currentPassword", currentPassword), true,
+                    object -> new TotpSetup(object.getString("secret"), object.getString("provisioningUri")), callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void confirmTotpSetup(String code, Callback<Void> callback) {
+        try {
+            json("POST", "v1/auth/totp/setup/confirm", new JSONObject().put("code", code), true,
+                    ignored -> null, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void cancelTotpSetup(Callback<Void> callback) {
+        json("DELETE", "v1/auth/totp/setup", null, true, ignored -> null, callback);
+    }
+
+    public void disableTotp(String currentPassword, String code, Callback<Void> callback) {
+        try {
+            JSONObject body = new JSONObject().put("currentPassword", currentPassword);
+            if (code != null && !code.isBlank()) body.put("code", code);
+            json("POST", "v1/auth/totp/disable", body, true, ignored -> null, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void checkPasswordResetEmail(String email, Callback<Boolean> callback) {
+        try {
+            json("POST", "v1/auth/password/reset/check", new JSONObject().put("email", email), false,
+                    object -> object.getBoolean("exists"), callback);
         } catch (JSONException exception) {
             failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
         }
@@ -134,6 +310,17 @@ public final class ApiClient implements AutoCloseable {
         try {
             json("POST", "v1/auth/password/reset/request", new JSONObject().put("email", email), false,
                     ignored -> null, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void verifyPasswordResetCode(String email, String code, Callback<Void> callback) {
+        try {
+            JSONObject body = new JSONObject()
+                    .put("email", email)
+                    .put("code", code);
+            json("POST", "v1/auth/password/reset/verify", body, false, ignored -> null, callback);
         } catch (JSONException exception) {
             failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
         }
@@ -199,12 +386,102 @@ public final class ApiClient implements AutoCloseable {
         }
     }
 
+    public void updatePhone(String phone, Callback<Models.Profile> callback) {
+        try {
+            JSONObject body = new JSONObject().put("phone", phone);
+            json("PATCH", "v1/me/phone", body, true, ApiClient::parseProfile, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void registerPushToken(String token, String expectedAccountId, Callback<Void> callback) {
+        try {
+            JSONObject body = new JSONObject().put("token", token);
+            json("POST", "v1/me/push-token", body, true, expectedAccountId, ignored -> null, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void pendingPushDeliveries(String expectedAccountId, Callback<List<Models.PushDelivery>> callback) {
+        pendingPushDeliveries(expectedAccountId, null, null, callback);
+    }
+
+    public void pendingPushDeliveries(
+            String expectedAccountId,
+            String afterConversationId,
+            Long afterSequenceNumber,
+            Callback<List<Models.PushDelivery>> callback) {
+        String path = "v1/me/push-deliveries/pending?limit=100";
+        if (afterConversationId != null && afterSequenceNumber != null) {
+            path += "&afterConversationId=" + afterConversationId + "&afterSequenceNumber=" + afterSequenceNumber;
+        }
+        json("GET", path, null, true, expectedAccountId, ApiClient::parsePushDeliveries, callback);
+    }
+
+    public void acknowledgePushDelivery(UUID messageId, String expectedAccountId, Callback<Void> callback) {
+        json("POST", "v1/me/push-deliveries/" + messageId + "/ack", null, true,
+                expectedAccountId, ignored -> null, callback);
+    }
+
+    public void failPushDelivery(UUID messageId, String code, String expectedAccountId, Callback<Void> callback) {
+        try {
+            JSONObject body = new JSONObject().put("code", code);
+            json("POST", "v1/me/push-deliveries/" + messageId + "/failure", body, true,
+                    expectedAccountId, ignored -> null, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
     public void uploadProfileAvatar(byte[] jpeg, Callback<Void> callback) {
         binary("PUT", "v1/me/avatar", jpeg, "image/jpeg", true, null, null, ignored -> null, callback);
     }
 
     public void profileAvatar(Callback<byte[]> callback) {
         binary("GET", "v1/me/avatar", null, null, true, null, null, value -> value, callback);
+    }
+
+    public void peerAvatar(UUID userId, String etag, String expectedAccountId,
+            Callback<PeerAvatarResponse> callback) {
+        peerAvatar(userId, etag, expectedAccountId, null, callback);
+    }
+
+    public void peerAvatar(UUID userId, String etag, String expectedAccountId, String searchQuery,
+            Callback<PeerAvatarResponse> callback) {
+        if (userId == null || expectedAccountId == null) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_INVALID", "Avatar request is invalid."));
+            return;
+        }
+        io.execute(() -> {
+            try {
+                if (!NetworkStatus.hasInternetNetwork(appContext)) {
+                    throw new ApiFailure(0, "NO_NETWORK", "Không có kết nối mạng.");
+                }
+                String path = "v1/users/" + userId + "/avatar";
+                if (searchQuery != null && !searchQuery.isBlank()) {
+                    path += "?query=" + urlEncode(searchQuery);
+                }
+                HttpResponse response = execute("GET", path, null, null,
+                        true, etag == null || etag.isBlank() ? null : "If-None-Match", etag,
+                        expectedAccountId, true);
+                if (response.status == HttpURLConnection.HTTP_NOT_MODIFIED) {
+                    main.post(() -> callback.onSuccess(new PeerAvatarResponse(true, response.etag, null)));
+                    return;
+                }
+                if (response.status != HttpURLConnection.HTTP_OK) throw failure(response);
+                if (response.body.length == 0 || response.etag == null || response.etag.isBlank()) {
+                    throw new ApiFailure(response.status, "AVATAR_RESPONSE_INVALID", "Avatar response is invalid.");
+                }
+                main.post(() -> callback.onSuccess(new PeerAvatarResponse(false, response.etag, response.body)));
+            } catch (ApiFailure failure) {
+                main.post(() -> callback.onFailure(failure));
+            } catch (Exception exception) {
+                ApiFailure failure = new ApiFailure(0, "NETWORK_OR_PROTOCOL_ERROR", safeMessage(exception));
+                main.post(() -> callback.onFailure(failure));
+            }
+        });
     }
 
     public void removeProfileAvatar(Callback<Void> callback) {
@@ -242,11 +519,77 @@ public final class ApiClient implements AutoCloseable {
                 ApiClient::parseLocalDemoSmsCode, callback);
     }
 
-    public void changePassword(String currentPassword, String newPassword, Callback<Session> callback) {
+    public void startPasswordChange(Callback<PasswordChangeChallenge> callback) {
+        json("POST", "v1/auth/password/change/start", null, true, object -> {
+            String method = object.getString("method");
+            if (!"EMAIL".equals(method) && !"TOTP".equals(method)) {
+                throw new JSONException("Unexpected password verification method.");
+            }
+            return new PasswordChangeChallenge(UUID.fromString(object.getString("challengeId")), method);
+        }, callback);
+    }
+
+    public void verifyPasswordChange(UUID challengeId, String code, Callback<Void> callback) {
         try {
-            json("POST", "v1/auth/password/change", new JSONObject()
-                    .put("currentPassword", currentPassword)
-                    .put("newPassword", newPassword), true, ApiClient::parseSession, callback);
+            json("POST", "v1/auth/password/change/verify", new JSONObject()
+                    .put("challengeId", challengeId.toString()).put("code", code), true, ignored -> null, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void cancelPasswordChange(UUID challengeId, Callback<Void> callback) {
+        try {
+            json("POST", "v1/auth/password/change/cancel", new JSONObject()
+                    .put("challengeId", challengeId.toString()), true, ignored -> null, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void changePassword(UUID challengeId, String newPassword, Callback<Session> callback) {
+        try {
+            byte[] payload = new JSONObject()
+                    .put("challengeId", challengeId.toString())
+                    .put("newPassword", newPassword).toString().getBytes(StandardCharsets.UTF_8);
+            Session initialSession = sessions.readOrNull();
+            if (initialSession == null) {
+                failImmediately(callback, new ApiFailure(HttpURLConnection.HTTP_UNAUTHORIZED,
+                        "AUTHENTICATION_REQUIRED", "Vui lòng đăng nhập lại."));
+                return;
+            }
+            String accountId = initialSession.userId().toString();
+            io.execute(() -> {
+                try {
+                    Session updated;
+                    // A concurrent refresh must see the replacement session after the server
+                    // revokes the old one, rather than clearing it before the UI saves it.
+                    synchronized (SESSION_REFRESH_LOCK) {
+                        if (!NetworkStatus.hasInternetNetwork(appContext)) {
+                            throw new ApiFailure(0, "NO_NETWORK", "Không có kết nối mạng.");
+                        }
+                        Session[] usedSession = new Session[1];
+                        HttpResponse response = execute("POST", "v1/auth/password/change", payload,
+                                "application/json; charset=utf-8", true, null, null, accountId, true, usedSession);
+                        if (response.status < 200 || response.status >= 300) throw failure(response);
+                        try {
+                            updated = parseSession(asJsonObject(response.body));
+                            if (!sessions.saveIfCurrent(usedSession[0], updated)) throw sessionChangedFailure();
+                        } catch (ApiFailure failure) {
+                            throw failure;
+                        } catch (Exception exception) {
+                            throw new ApiFailure(0, "PASSWORD_CHANGE_SESSION_SAVE_FAILED",
+                                    "Đã đổi mật khẩu. Hãy đăng nhập lại.");
+                        }
+                    }
+                    main.post(() -> callback.onSuccess(updated));
+                } catch (ApiFailure failure) {
+                    main.post(() -> callback.onFailure(failure));
+                } catch (Exception exception) {
+                    ApiFailure failure = new ApiFailure(0, "NETWORK_OR_PROTOCOL_ERROR", safeMessage(exception));
+                    main.post(() -> callback.onFailure(failure));
+                }
+            });
         } catch (JSONException exception) {
             failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
         }
@@ -254,6 +597,21 @@ public final class ApiClient implements AutoCloseable {
 
     public void searchUsers(String query, Callback<List<Models.Profile>> callback) {
         json("GET", "v1/users/search?query=" + urlEncode(query), null, true, ApiClient::parsePublicProfiles, callback);
+    }
+
+    public void searchUserProfile(UUID userId, String query, Callback<Models.Profile> callback) {
+        json("GET", "v1/users/" + userId + "/search-profile?query=" + urlEncode(query),
+                null, true, ApiClient::parseSearchProfile, callback);
+    }
+
+    public void contactUserProfile(UUID userId, Callback<Models.Profile> callback) {
+        json("GET", "v1/users/" + userId + "/contact-profile",
+                null, true, ApiClient::parseSearchProfile, callback);
+    }
+
+    public void groupMemberProfile(UUID conversationId, UUID userId, Callback<Models.Profile> callback) {
+        json("GET", "v1/conversations/" + conversationId + "/members/" + userId + "/profile",
+                null, true, ApiClient::parseSearchProfile, callback);
     }
 
     public void friends(Callback<List<Models.Friend>> callback) {
@@ -264,7 +622,16 @@ public final class ApiClient implements AutoCloseable {
         json("GET", "v1/friends/requests/incoming", null, true, ApiClient::parseFriends, callback);
     }
 
+    public void friendKeyBundle(UUID userId, Callback<Models.RemoteDevice> callback) {
+        json("GET", "v1/friends/" + userId + "/key-bundle", null, true,
+                ApiClient::parseRemoteDevice, callback);
+    }
+
     public void friendAction(UUID userId, String action, Callback<Void> callback) {
+        friendAction(userId, action, null, callback);
+    }
+
+    public void friendAction(UUID userId, String action, String expectedAccountId, Callback<Void> callback) {
         String path;
         switch (action) {
             case "request" -> path = "v1/friends/requests/" + userId;
@@ -275,15 +642,25 @@ public final class ApiClient implements AutoCloseable {
                 return;
             }
         }
-        json("POST", path, null, true, ignored -> null, callback);
+        json("POST", path, null, true, expectedAccountId, ignored -> null, callback);
     }
 
     public void conversations(Callback<List<Models.Conversation>> callback) {
         json("GET", "v1/conversations", null, true, this::parseConversations, callback);
     }
 
+    public void conversations(String expectedAccountId, Callback<List<Models.Conversation>> callback) {
+        json("GET", "v1/conversations", null, true, expectedAccountId, this::parseConversations, callback);
+    }
+
     public void createConversation(
             String type, String title, Collection<UUID> memberUserIds, Callback<Models.Conversation> callback) {
+        createConversation(type, title, memberUserIds, null, callback);
+    }
+
+    public void createConversation(
+            String type, String title, Collection<UUID> memberUserIds, String groupAvatarId,
+            Callback<Models.Conversation> callback) {
         try {
             JSONArray members = new JSONArray();
             for (UUID userId : memberUserIds) {
@@ -293,24 +670,88 @@ public final class ApiClient implements AutoCloseable {
             if (title != null) {
                 body.put("title", title);
             }
+            if (groupAvatarId != null) {
+                body.put("groupAvatarId", groupAvatarId);
+            }
             json("POST", "v1/conversations", body, true, this::parseConversation, callback);
         } catch (JSONException exception) {
             failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
         }
     }
 
-    public void addGroupMember(UUID conversationId, UUID userId, Callback<Models.Conversation> callback) {
-        json("POST", "v1/conversations/" + conversationId + "/members/" + userId, null, true,
-                this::parseConversation, callback);
-    }
-
-    public void removeGroupMember(UUID conversationId, UUID userId, Callback<Models.Conversation> callback) {
-        json("DELETE", "v1/conversations/" + conversationId + "/members/" + userId, null, true,
-                this::parseConversation, callback);
-    }
-
     public void closeGroup(UUID conversationId, Callback<Void> callback) {
         json("DELETE", "v1/conversations/" + conversationId, null, true, ignored -> null, callback);
+    }
+
+    public void leaveGroup(UUID conversationId, String accountId, Callback<Void> callback) {
+        json("POST", "v1/conversations/" + conversationId + "/leave", null, true,
+                accountId, ignored -> null, callback);
+    }
+
+    public record GroupAddition(UUID operationId, long membershipVersion, boolean completed, List<Models.RemoteDevice> devices) {}
+    public record GroupHistoryKey(UUID id, String kind, long membershipVersion, UUID senderDeviceId,
+            UUID clientMessageId, String packetKind, MessageCrypto.KeyEnvelope sourceEnvelope) {}
+    public record GroupStagedEnvelope(String kind, UUID itemId, MessageCrypto.KeyEnvelope envelope) {}
+
+    public void prepareGroupAddition(UUID conversationId, UUID operationId, Collection<UUID> members,
+            String accountId, Callback<GroupAddition> callback) {
+        try {
+            JSONArray selected = new JSONArray();
+            for (UUID member : members) selected.put(member.toString());
+            JSONObject body = new JSONObject().put("operationId", operationId.toString()).put("memberUserIds", selected);
+            json("POST", "v1/conversations/" + conversationId + "/member-additions", body, true, accountId, object -> {
+                JSONArray array = object.getJSONArray("devices");
+                List<Models.RemoteDevice> devices = new ArrayList<>();
+                for (int i = 0; i < array.length(); i++) devices.add(parseRemoteDevice(array.getJSONObject(i)));
+                return new GroupAddition(UUID.fromString(object.getString("operationId")),
+                        object.getLong("membershipVersion"), object.getBoolean("completed"), devices);
+            }, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void groupAdditionHistory(UUID conversationId, UUID operationId, String kind, UUID afterId,
+            String accountId, UUID ownDeviceId, Callback<List<GroupHistoryKey>> callback) {
+        String path = "v1/conversations/" + conversationId + "/member-additions/" + operationId
+                + "/history?kind=" + kind + (afterId == null ? "" : "&afterId=" + afterId);
+        json("GET", path, null, true, accountId, object -> {
+            JSONArray array = object.getJSONArray("_array");
+            List<GroupHistoryKey> items = new ArrayList<>();
+            for (int i = 0; i < array.length(); i++) {
+                JSONObject item = array.getJSONObject(i);
+                String itemKind = item.getString("kind");
+                JSONObject source = item.optJSONObject("recipientEnvelope");
+                String sender = item.optString("senderDeviceId", item.optString("uploaderDeviceId", ""));
+                String clientId = item.optString("clientMessageId", "");
+                items.add(new GroupHistoryKey(UUID.fromString(item.getString("id")), itemKind,
+                        item.getLong("membershipVersion"), sender.isBlank() ? null : UUID.fromString(sender),
+                        clientId.isBlank() ? null : UUID.fromString(clientId), item.optString("packetKind", null),
+                        source == null ? null : new MessageCrypto.KeyEnvelope(ownDeviceId,
+                                source.getString("ephemeralPublicKey"), source.getString("hkdfSalt"),
+                                source.getString("nonce"), source.getString("encryptedContentKey"))));
+            }
+            return items;
+        }, callback);
+    }
+
+    public void stageGroupAddition(UUID conversationId, UUID operationId, List<GroupStagedEnvelope> envelopes,
+            String accountId, Callback<Void> callback) {
+        try {
+            JSONArray array = new JSONArray();
+            for (GroupStagedEnvelope item : envelopes) {
+                array.put(keyEnvelopeJson(item.envelope()).put("kind", item.kind()).put("itemId", item.itemId().toString()));
+            }
+            json("POST", "v1/conversations/" + conversationId + "/member-additions/" + operationId + "/envelopes",
+                    new JSONObject().put("envelopes", array), true, accountId, ignored -> null, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void commitGroupAddition(UUID conversationId, UUID operationId, String accountId, Callback<Void> callback) {
+        json("POST", "v1/conversations/" + conversationId + "/member-additions/" + operationId + "/commit",
+                null, true, accountId, ignored -> null, callback);
     }
 
     public void recipientDevices(UUID conversationId, Callback<List<Models.RemoteDevice>> callback) {
@@ -418,6 +859,149 @@ public final class ApiClient implements AutoCloseable {
         json("POST", "v1/me/devices/" + deviceId + "/complete-sync", null, true, ignored -> null, callback);
     }
 
+    public void deviceSwitchStatus(Callback<Models.DeviceSwitchStatus> callback) {
+        json("GET", "v1/auth/device-switch/status", null, true, ApiClient::parseDeviceSwitchStatus, callback);
+    }
+
+    public void startDeviceSwitchQr(Callback<DeviceSwitchQrChallenge> callback) {
+        json("POST", "v1/auth/device-switch/qr/start", null, true,
+                object -> new DeviceSwitchQrChallenge(UUID.fromString(object.getString("challengeId")),
+                        object.getString("method")), callback);
+    }
+
+    public void verifyDeviceSwitchQr(UUID challengeId, String code, Callback<Void> callback) {
+        try {
+            json("POST", "v1/auth/device-switch/qr/verify",
+                    new JSONObject().put("challengeId", challengeId.toString()).put("code", code),
+                    true, ignored -> null, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void registerDeviceSwitchQr(UUID challengeId, String token, Callback<Instant> callback) {
+        try {
+            json("POST", "v1/auth/device-switch/qr/register",
+                    new JSONObject().put("challengeId", challengeId.toString()).put("token", token),
+                    true, object -> Instant.parse(object.getString("expiresAt")), callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void sourceDeviceSwitchQrStatus(UUID challengeId, Callback<DeviceSwitchQrSourceStatus> callback) {
+        try {
+            json("POST", "v1/auth/device-switch/qr/status", new JSONObject().put("challengeId", challengeId.toString()),
+                    true, object -> new DeviceSwitchQrSourceStatus(object.isNull("requestId") ? null
+                            : UUID.fromString(object.getString("requestId")), object.optBoolean("envelopeReady"),
+                            object.optBoolean("targetUnavailable")), callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void submitDeviceSwitchQrEnvelope(UUID challengeId, String envelope, Callback<Void> callback) {
+        try {
+            json("POST", "v1/auth/device-switch/qr/envelope",
+                    new JSONObject().put("challengeId", challengeId.toString()).put("envelope", envelope),
+                    true, ignored -> null, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void claimDeviceSwitchQr(String token, Callback<Void> callback) {
+        try {
+            json("POST", "v1/auth/device-switch/qr/claim", new JSONObject().put("token", token),
+                    true, ignored -> null, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void receiveDeviceSwitchQrEnvelope(Callback<String> callback) {
+        json("GET", "v1/auth/device-switch/qr/envelope", null, true,
+                object -> object.isNull("envelope") ? null : object.getString("envelope"), callback);
+    }
+
+    public void cancelDeviceSwitchQr(UUID challengeId, Callback<Void> callback) {
+        try {
+            json("POST", "v1/auth/device-switch/qr/cancel", new JSONObject().put("challengeId", challengeId.toString()),
+                    true, ignored -> null, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void registerAccountEcdhKey(int keyVersion, String publicKey, String deviceSignature,
+            Callback<Void> callback) {
+        try {
+            JSONObject body = new JSONObject()
+                    .put("keyVersion", keyVersion)
+                    .put("publicKey", publicKey)
+                    .put("deviceSignature", deviceSignature);
+            json("POST", "v1/auth/account-ecdh-key", body, true, ignored -> null, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void reauthenticateDeviceSwitch(UUID targetDeviceId, String currentPassword,
+            Callback<UUID> callback) {
+        try {
+            JSONObject body = new JSONObject()
+                    .put("targetDeviceId", targetDeviceId.toString())
+                    .put("currentPassword", currentPassword);
+            json("POST", "v1/auth/device-switch/reauth", body, true,
+                    object -> UUID.fromString(object.getString("requestId")), callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void confirmDeviceSwitchAccountKey(String signature, Callback<Void> callback) {
+        try {
+            json("POST", "v1/auth/device-switch/account-key-proof",
+                    new JSONObject().put("signature", signature), true, ignored -> null, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void deviceSwitchManifest(Callback<Models.DeviceSwitchManifest> callback) {
+        json("GET", "v1/auth/device-switch/manifest", null, true, ApiClient::parseDeviceSwitchManifest, callback);
+    }
+
+    public void cancelDeviceSwitch(Callback<Void> callback) {
+        json("POST", "v1/auth/device-switch/cancel", null, true, ignored -> null, callback);
+    }
+
+    public void completeDeviceSwitch(List<Models.DownloadedConversationHistory> histories,
+            Callback<Session> callback) {
+        try {
+            JSONArray values = new JSONArray();
+            for (Models.DownloadedConversationHistory item : histories) {
+                values.put(new JSONObject()
+                        .put("conversationId", item.conversationId.toString())
+                        .put("downloadedMessageCount", item.downloadedMessageCount)
+                        .put("lastSequence", item.lastSequence)
+                        .put("historyComplete", item.historyComplete));
+            }
+            json("POST", "v1/auth/device-switch/complete", new JSONObject().put("history", values), true,
+                    ApiClient::parseSession, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void setDeviceSwitchToken(String token) {
+        deviceSwitchToken = token == null || token.isBlank() ? null : token;
+    }
+
+    public void clearDeviceSwitchToken() {
+        deviceSwitchToken = null;
+    }
+
     public void rejectDeviceSync(UUID deviceId, Callback<Void> callback) {
         json("POST", "v1/me/devices/" + deviceId + "/reject-sync", null, true, ignored -> null, callback);
     }
@@ -434,6 +1018,11 @@ public final class ApiClient implements AutoCloseable {
     public void sendOutboxMessage(String accountId, UUID conversationId,
             MessageCrypto.EncryptedPacket packet, Callback<Models.WireMessage> callback) {
         sendMessage(conversationId, packet, List.of(), accountId, callback);
+    }
+
+    public void sendOutboxMessage(String accountId, UUID conversationId,
+            MessageCrypto.EncryptedPacket packet, List<UUID> attachmentIds, Callback<Models.WireMessage> callback) {
+        sendMessage(conversationId, packet, attachmentIds, accountId, callback);
     }
 
     private void sendMessage(UUID conversationId, MessageCrypto.EncryptedPacket packet,
@@ -474,6 +1063,15 @@ public final class ApiClient implements AutoCloseable {
                 true, this::parseWireMessages, callback);
     }
 
+    public void messagesAfter(
+            UUID conversationId,
+            long afterSequence,
+            String expectedAccountId,
+            Callback<List<Models.WireMessage>> callback) {
+        json("GET", "v1/conversations/" + conversationId + "/messages?after=" + Math.max(0, afterSequence), null,
+                true, expectedAccountId, this::parseWireMessages, callback);
+    }
+
     /** Loads the newest bounded message page, returned by the server in ascending sequence order. */
     public void latestMessages(UUID conversationId, int limit, Callback<List<Models.WireMessage>> callback) {
         int boundedLimit = Math.max(1, Math.min(100, limit));
@@ -507,6 +1105,14 @@ public final class ApiClient implements AutoCloseable {
             int protocolVersion,
             List<MessageCrypto.KeyEnvelope> envelopes,
             Callback<Void> callback) {
+        initiateAttachment(conversationId, attachmentId, membershipVersion, expectedSize, expectedChunkCount,
+                ciphertextSha256, protocolVersion, envelopes, null, callback);
+    }
+
+    public void initiateAttachment(
+            UUID conversationId, UUID attachmentId, long membershipVersion, long expectedSize, int expectedChunkCount,
+            String ciphertextSha256, int protocolVersion, List<MessageCrypto.KeyEnvelope> envelopes,
+            String expectedAccountId, Callback<Void> callback) {
         try {
             JSONArray wireEnvelopes = new JSONArray();
             for (MessageCrypto.KeyEnvelope envelope : envelopes) {
@@ -525,23 +1131,36 @@ public final class ApiClient implements AutoCloseable {
                     .put("expectedChunkCount", expectedChunkCount)
                     .put("ciphertextSha256", ciphertextSha256)
                     .put("recipientEnvelopes", wireEnvelopes);
-            json("POST", "v1/conversations/" + conversationId + "/attachments", body, true, ignored -> null, callback);
+            json("POST", "v1/conversations/" + conversationId + "/attachments", body, true, expectedAccountId, ignored -> null, callback);
         } catch (JSONException exception) {
             failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
         }
     }
 
     public void uploadAttachmentChunk(UUID attachmentId, int chunkIndex, String ciphertextSha256, byte[] ciphertext, Callback<Void> callback) {
+        uploadAttachmentChunk(attachmentId, chunkIndex, ciphertextSha256, ciphertext, null, callback);
+    }
+
+    public void uploadAttachmentChunk(UUID attachmentId, int chunkIndex, String ciphertextSha256, byte[] ciphertext,
+            String expectedAccountId, Callback<Void> callback) {
         binary("PUT", "v1/attachments/" + attachmentId + "/chunks/" + chunkIndex, ciphertext,
-                "application/octet-stream", true, "X-Chunk-Sha256", ciphertextSha256, ignored -> null, callback);
+                "application/octet-stream", true, "X-Chunk-Sha256", ciphertextSha256, expectedAccountId, ignored -> null, callback);
     }
 
     public void finalizeAttachment(UUID attachmentId, Callback<Void> callback) {
-        json("POST", "v1/attachments/" + attachmentId + "/finalize", null, true, ignored -> null, callback);
+        finalizeAttachment(attachmentId, null, callback);
+    }
+
+    public void finalizeAttachment(UUID attachmentId, String expectedAccountId, Callback<Void> callback) {
+        json("POST", "v1/attachments/" + attachmentId + "/finalize", null, true, expectedAccountId, ignored -> null, callback);
     }
 
     public void attachmentManifest(UUID attachmentId, Callback<Models.AttachmentManifest> callback) {
-        json("GET", "v1/attachments/" + attachmentId, null, true, this::parseAttachmentManifest, callback);
+        attachmentManifest(attachmentId, null, callback);
+    }
+
+    public void attachmentManifest(UUID attachmentId, String expectedAccountId, Callback<Models.AttachmentManifest> callback) {
+        json("GET", "v1/attachments/" + attachmentId, null, true, expectedAccountId, this::parseAttachmentManifest, callback);
     }
 
     public void downloadAttachmentChunk(UUID attachmentId, int chunkIndex, Callback<byte[]> callback) {
@@ -640,41 +1259,119 @@ public final class ApiClient implements AutoCloseable {
             String headerValue,
             String expectedAccountId,
             boolean mayRefresh) throws Exception {
+        return execute(method, path, payload, contentType, authorize, headerName, headerValue,
+                expectedAccountId, mayRefresh, null);
+    }
+
+    private HttpResponse execute(
+            String method,
+            String path,
+            byte[] payload,
+            String contentType,
+            boolean authorize,
+            String headerName,
+            String headerValue,
+            String expectedAccountId,
+            boolean mayRefresh,
+            Session[] usedSession) throws Exception {
         Session session = authorize ? sessions.readOrNull() : null;
         if (authorize && session == null) {
-            throw new ApiFailure(HttpURLConnection.HTTP_UNAUTHORIZED, "AUTHENTICATION_REQUIRED", "Vui lòng đăng nhập lại.");
+            if (deviceSwitchToken == null) {
+                throw new ApiFailure(HttpURLConnection.HTTP_UNAUTHORIZED, "AUTHENTICATION_REQUIRED", "Vui lòng đăng nhập lại.");
+            }
         }
         if (expectedAccountId != null && (session == null
                 || !expectedAccountId.equals(session.userId().toString()))) {
             throw new ApiFailure(0, "ACCOUNT_SESSION_CHANGED", "Tài khoản đã thay đổi.");
         }
-        HttpResponse response = executeRaw(method, path, payload, contentType, session == null ? null : session.accessToken(), headerName, headerValue);
-        if (authorize && mayRefresh && response.status == HttpURLConnection.HTTP_UNAUTHORIZED && session.canRefreshAt(Instant.now())) {
-            Session refreshed = refreshBlocking(session, expectedAccountId);
-            if (expectedAccountId != null) {
-                if (!expectedAccountId.equals(refreshed.userId().toString())
-                        || !sessions.saveIfCurrent(session, refreshed)) {
-                    throw new ApiFailure(0, "ACCOUNT_SESSION_CHANGED", "Tài khoản đã thay đổi.");
-                }
-            } else {
-                sessions.save(refreshed);
-            }
+        String bearerToken = deviceSwitchToken != null ? deviceSwitchToken : session == null ? null : session.accessToken();
+        if (usedSession != null) usedSession[0] = session;
+        HttpResponse response = executeRaw(method, path, payload, contentType, bearerToken, headerName, headerValue);
+        if (authorize && deviceSwitchToken == null && mayRefresh && response.status == HttpURLConnection.HTTP_UNAUTHORIZED
+                && session != null && session.canRefreshAt(Instant.now())
+                && "AUTHENTICATION_REQUIRED".equals(failure(response).code())) {
+            Session refreshed = refreshSessionBlocking(session, expectedAccountId);
+            if (usedSession != null) usedSession[0] = refreshed;
             response = executeRaw(method, path, payload, contentType, refreshed.accessToken(), headerName, headerValue);
         }
         return response;
     }
 
-    private Session refreshBlocking(Session oldSession, String expectedAccountId) throws Exception {
+    private Session refreshSessionBlocking(Session sessionUsedForRequest, String expectedAccountId) throws Exception {
+        synchronized (SESSION_REFRESH_LOCK) {
+            Session current = sessions.readOrNull();
+            if (!sameSessionOwner(sessionUsedForRequest, current)
+                    || (expectedAccountId != null && !expectedAccountId.equals(current.userId().toString()))) {
+                throw sessionChangedFailure();
+            }
+
+            // Another ApiClient may already have rotated this session while this request waited.
+            if (!sameRefreshToken(sessionUsedForRequest, current)) return current;
+            if (!current.canRefreshAt(Instant.now())) {
+                sessions.clearIfCurrent(current);
+                throw new ApiFailure(HttpURLConnection.HTTP_UNAUTHORIZED, "REFRESH_TOKEN_INVALID", "Vui lòng đăng nhập lại.");
+            }
+
+            Session refreshed;
+            try {
+                refreshed = refreshBlocking(current);
+            } catch (ApiFailure failure) {
+                Session latest = sessions.readOrNull();
+                if (sameSessionOwner(current, latest) && !sameRefreshToken(current, latest)) {
+                    if (expectedAccountId != null && !expectedAccountId.equals(latest.userId().toString())) {
+                        throw sessionChangedFailure();
+                    }
+                    return latest;
+                }
+                if (isTerminalRefreshFailure(failure)) sessions.clearIfCurrent(current);
+                throw failure;
+            }
+
+            if (expectedAccountId != null && !expectedAccountId.equals(refreshed.userId().toString())) {
+                throw sessionChangedFailure();
+            }
+            if (sessions.saveIfCurrent(current, refreshed)) return refreshed;
+
+            Session latest = sessions.readOrNull();
+            if (sameSessionOwner(current, latest) && !sameRefreshToken(current, latest)) {
+                if (expectedAccountId != null && !expectedAccountId.equals(latest.userId().toString())) {
+                    throw sessionChangedFailure();
+                }
+                return latest;
+            }
+            throw sessionChangedFailure();
+        }
+    }
+
+    private Session refreshBlocking(Session oldSession) throws Exception {
         JSONObject body = new JSONObject().put("refreshToken", oldSession.refreshToken());
         HttpResponse response = executeRaw(
                 "POST", "v1/auth/refresh", body.toString().getBytes(StandardCharsets.UTF_8),
                 "application/json; charset=utf-8", null, null, null);
         if (response.status < 200 || response.status >= 300) {
-            if (expectedAccountId == null) sessions.clear();
-            else sessions.clearIfCurrent(oldSession);
             throw failure(response);
         }
         return parseSession(new JSONObject(new String(response.body, StandardCharsets.UTF_8)));
+    }
+
+    private static boolean sameSessionOwner(Session first, Session second) {
+        return first != null && second != null
+                && first.userId().equals(second.userId())
+                && first.deviceId().equals(second.deviceId());
+    }
+
+    private static boolean sameRefreshToken(Session first, Session second) {
+        return first != null && second != null && Objects.equals(first.refreshToken(), second.refreshToken());
+    }
+
+    private static boolean isTerminalRefreshFailure(ApiFailure failure) {
+        return "REFRESH_TOKEN_INVALID".equals(failure.code())
+                || "DEVICE_SWITCHED".equals(failure.code())
+                || "ACCOUNT_DATA_RESET".equals(failure.code());
+    }
+
+    private static ApiFailure sessionChangedFailure() {
+        return new ApiFailure(0, "ACCOUNT_SESSION_CHANGED", "Tài khoản đã thay đổi.");
     }
 
     private HttpResponse executeRaw(
@@ -710,8 +1407,9 @@ public final class ApiClient implements AutoCloseable {
                 }
             }
             int status = connection.getResponseCode();
-            InputStream stream = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
-            return new HttpResponse(status, readAtMost(stream, MAX_RESPONSE_BYTES));
+            InputStream stream = status >= 400 ? connection.getErrorStream()
+                    : status == HttpURLConnection.HTTP_NOT_MODIFIED ? null : connection.getInputStream();
+            return new HttpResponse(status, readAtMost(stream, MAX_RESPONSE_BYTES), connection.getHeaderField("ETag"));
         } finally {
             connection.disconnect();
         }
@@ -761,7 +1459,47 @@ public final class ApiClient implements AutoCloseable {
                         envelope.getString("ephemeralPublicKey"),
                         envelope.getString("hkdfSalt"),
                         envelope.getString("nonce"),
-                        envelope.getString("encryptedContentKey")));
+                        envelope.getString("encryptedContentKey")),
+                object.optInt("envelopeScheme", 1),
+                object.optJSONObject("senderDevice") == null ? null : parseRemoteDevice(object.getJSONObject("senderDevice")));
+    }
+
+    private static LoginResult parseLoginResult(JSONObject object) throws Exception {
+        if ("MFA_REQUIRED".equals(object.optString("status"))) {
+            return new LoginResult(null, object.getString("challengeToken"), null);
+        }
+        if ("DEVICE_SWITCH_REQUIRED".equals(object.optString("status"))) {
+            return new LoginResult(null, null, object.getString("deviceSwitchToken"));
+        }
+        return new LoginResult(parseSession(object), null, null);
+    }
+
+    private static Models.DeviceSwitchStatus parseDeviceSwitchStatus(JSONObject object) throws Exception {
+        JSONObject source = object.getJSONObject("sourceDevice");
+        Models.RemoteDevice sourceDevice = parseRemoteDevice(source);
+        return new Models.DeviceSwitchStatus(object.getString("status"),
+                UUID.fromString(object.getString("userId")), UUID.fromString(object.getString("deviceId")),
+                UUID.fromString(object.getString("requestId")), sourceDevice,
+                object.optString("accountPublicKey", null), object.optInt("accountKeyVersion", 0),
+                object.optBoolean("accountKeyConfirmed", false),
+                object.optBoolean("sourceApproved", false));
+    }
+
+    private static Models.DeviceSwitchManifest parseDeviceSwitchManifest(JSONObject object) throws Exception {
+        JSONArray array = object.getJSONArray("conversations");
+        List<Models.ConversationHistoryExpectation> conversations = new ArrayList<>(array.length());
+        for (int index = 0; index < array.length(); index++) {
+            JSONObject item = array.getJSONObject(index);
+            conversations.add(new Models.ConversationHistoryExpectation(
+                    UUID.fromString(item.getString("conversationId")),
+                    item.getInt("messageCount"),
+                    item.getLong("lastSequence")));
+        }
+        return new Models.DeviceSwitchManifest(
+                object.getInt("totalConversationKeys"),
+                object.getInt("totalLegacyMessageKeys"),
+                object.getInt("totalLegacyAttachmentKeys"),
+                object.getInt("totalMessages"), conversations);
     }
 
     private static Session parseSession(JSONObject object) throws Exception {
@@ -802,14 +1540,24 @@ public final class ApiClient implements AutoCloseable {
         JSONArray array = object.getJSONArray("_array");
         List<Models.Profile> profiles = new ArrayList<>(array.length());
         for (int index = 0; index < array.length(); index++) {
-            JSONObject item = array.getJSONObject(index);
-            profiles.add(new Models.Profile(
-                    UUID.fromString(item.getString("id")),
-                    item.getString("handle"),
-                    item.getString("displayName"),
-                    "", false, "", false, "", "", "", "", false, null));
+            profiles.add(parseSearchProfile(array.getJSONObject(index)));
         }
         return profiles;
+    }
+
+    private static Models.Profile parseSearchProfile(JSONObject item) throws Exception {
+        String avatarUpdatedAt = item.isNull("avatarUpdatedAt") ? "" : item.optString("avatarUpdatedAt", "");
+        return new Models.Profile(
+                UUID.fromString(item.getString("id")),
+                item.getString("handle"),
+                item.getString("displayName"),
+                "", false, "", false, "", "",
+                item.isNull("birthDate") ? "" : item.optString("birthDate", ""),
+                item.isNull("gender") ? "" : item.optString("gender", ""),
+                item.optBoolean("hasAvatar", false),
+                avatarUpdatedAt.isBlank() ? null : Instant.parse(avatarUpdatedAt),
+                item.optBoolean("friendRequestSent", false),
+                item.optString("friendshipStatus", "UNKNOWN"));
     }
 
     private static List<Models.ActiveDevice> parseActiveDevices(JSONObject object) throws Exception {
@@ -870,6 +1618,25 @@ public final class ApiClient implements AutoCloseable {
         return conversations;
     }
 
+    private static List<Models.PushDelivery> parsePushDeliveries(JSONObject object) throws Exception {
+        JSONArray array = object.getJSONArray("_array");
+        List<Models.PushDelivery> deliveries = new ArrayList<>(array.length());
+        for (int index = 0; index < array.length(); index++) {
+            JSONObject item = array.getJSONObject(index);
+            deliveries.add(new Models.PushDelivery(
+                    UUID.fromString(item.getString("messageId")),
+                    UUID.fromString(item.getString("conversationId")),
+                    item.getLong("sequenceNumber"),
+                    item.optString("conversationType", "DIRECT"),
+                    item.optString("title", "Tin nhắn mới"),
+                    item.optString("groupAvatarId", ""),
+                    UUID.fromString(item.getString("senderUserId")),
+                    item.optString("senderName", ""),
+                    item.optString("packetKind", "TEXT")));
+        }
+        return deliveries;
+    }
+
     private Models.Conversation parseConversation(JSONObject object) throws Exception {
         JSONArray members = object.getJSONArray("members");
         List<UUID> memberIds = new ArrayList<>(members.length());
@@ -894,24 +1661,37 @@ public final class ApiClient implements AutoCloseable {
                 object.optBoolean("keySetupRequired", true),
                 memberIds,
                 memberDisplayNames,
-                latestMessage);
+                latestMessage == null ? 0 : latestMessage.sequenceNumber,
+                latestMessage,
+                object.isNull("groupAvatarId") ? null : object.optString("groupAvatarId", null));
     }
 
     private static List<Models.RemoteDevice> parseRemoteDevices(JSONObject object) throws Exception {
         JSONArray array = object.getJSONArray("_array");
         List<Models.RemoteDevice> devices = new ArrayList<>(array.length());
         for (int index = 0; index < array.length(); index++) {
-            JSONObject item = array.getJSONObject(index);
-            devices.add(new Models.RemoteDevice(
-                    UUID.fromString(item.getString("deviceId")),
-                    UUID.fromString(item.getString("userId")),
-                    item.getInt("keyVersion"),
-                    item.getString("fingerprint"),
-                    item.getString("agreementPublicKey"),
-                    item.getString("signingPublicKey"),
-                    item.getString("publicKeySignature")));
+            devices.add(parseRemoteDevice(array.getJSONObject(index)));
         }
         return devices;
+    }
+
+    private static Models.RemoteDevice parseRemoteDevice(JSONObject item) throws Exception {
+        JSONObject signer = item.optJSONObject("accountKeySignerDevice");
+        String signerId = item.optString("accountKeySignerDeviceId", null);
+        return new Models.RemoteDevice(
+                UUID.fromString(item.getString("deviceId")),
+                UUID.fromString(item.getString("userId")),
+                item.getInt("keyVersion"),
+                item.getString("fingerprint"),
+                item.getString("agreementPublicKey"),
+                item.getString("signingPublicKey"),
+                item.getString("publicKeySignature"),
+                item.optString("accountPublicKey", null),
+                item.optInt("accountKeyVersion", 0),
+                item.optString("accountKeySignature", null),
+                item.optString("accountKeySigningPublicKey", null),
+                signerId == null ? null : UUID.fromString(signerId),
+                signer == null ? null : parseRemoteDevice(signer));
     }
 
     private static List<Models.ConversationKeyVersion> parseConversationKeyVersions(JSONObject object) throws Exception {
@@ -932,13 +1712,21 @@ public final class ApiClient implements AutoCloseable {
         List<Models.PendingDeviceSync> devices = new ArrayList<>(array.length());
         for (int index = 0; index < array.length(); index++) {
             JSONObject item = array.getJSONObject(index);
+            String lastActiveAt = item.optString("lastActiveAt", "");
+            String requestedAt = item.optString("requestedAt", "");
             devices.add(new Models.PendingDeviceSync(
                     UUID.fromString(item.getString("deviceId")),
+                    UUID.fromString(item.getString("requestId")),
+                    item.getInt("keyVersion"),
                     item.getString("label"),
                     item.getString("fingerprint"),
                     item.getString("agreementPublicKey"),
                     item.getString("signingPublicKey"),
-                    item.getString("publicKeySignature")));
+                    item.getString("publicKeySignature"),
+                    item.optString("city", ""),
+                    item.optString("country", ""),
+                    lastActiveAt.isBlank() ? null : Instant.parse(lastActiveAt),
+                    requestedAt.isBlank() ? null : Instant.parse(requestedAt)));
         }
         return devices;
     }
@@ -1132,10 +1920,12 @@ public final class ApiClient implements AutoCloseable {
     private static final class HttpResponse {
         private final int status;
         private final byte[] body;
+        private final String etag;
 
-        private HttpResponse(int status, byte[] body) {
+        private HttpResponse(int status, byte[] body, String etag) {
             this.status = status;
             this.body = body;
+            this.etag = etag;
         }
     }
 }

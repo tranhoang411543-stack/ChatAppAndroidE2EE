@@ -117,35 +117,10 @@ public final class ConversationHistorySearch {
         return Normalizer.normalize(canonical.toLowerCase(Locale.ROOT), Normalizer.Form.NFC).trim();
     }
 
-    /** Matches a normalized query as a whole word or exact phrase, never as a substring. */
-    public static boolean containsWholeNormalizedQuery(String value, String normalizedQuery) {
-        String normalizedValue = normalize(value);
+    /** Matches a normalized query anywhere in the normalized message. */
+    public static boolean containsNormalizedQuery(String value, String normalizedQuery) {
         String query = normalizedQuery == null ? "" : normalizedQuery.trim();
-        if (query.isEmpty()) return false;
-
-        int fromIndex = 0;
-        while (fromIndex < normalizedValue.length()) {
-            int matchStart = normalizedValue.indexOf(query, fromIndex);
-            if (matchStart < 0) return false;
-            int matchEnd = matchStart + query.length();
-            int before = matchStart == 0 ? -1 : normalizedValue.codePointBefore(matchStart);
-            int after = matchEnd >= normalizedValue.length()
-                    ? -1 : normalizedValue.codePointAt(matchEnd);
-            if (!isSearchWordCharacter(before) && !isSearchWordCharacter(after)) return true;
-
-            int matchedCodePoint = normalizedValue.codePointAt(matchStart);
-            fromIndex = matchStart + Character.charCount(matchedCodePoint);
-        }
-        return false;
-    }
-
-    private static boolean isSearchWordCharacter(int codePoint) {
-        if (codePoint < 0) return false;
-        int type = Character.getType(codePoint);
-        return Character.isLetterOrDigit(codePoint) || codePoint == '_'
-                || type == Character.NON_SPACING_MARK
-                || type == Character.COMBINING_SPACING_MARK
-                || type == Character.ENCLOSING_MARK;
+        return !query.isEmpty() && normalize(value).contains(query);
     }
 
     private void scanCachedPage() {

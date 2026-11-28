@@ -13,9 +13,6 @@ public interface MessageOutboxDao {
     @Query("SELECT * FROM message_outbox WHERE accountId = :accountId AND conversationId = :conversationId ORDER BY createdAt ASC, clientMessageId ASC")
     LiveData<List<MessageOutboxEntity>> observeConversation(String accountId, String conversationId);
 
-    @Query("SELECT * FROM message_outbox WHERE accountId = :accountId AND state NOT IN ('FAILED', 'WAITING_FOR_KEY_REFRESH') ORDER BY createdAt ASC, clientMessageId ASC")
-    List<MessageOutboxEntity> getRetryable(String accountId);
-
     @Query("SELECT * FROM message_outbox WHERE accountId = :accountId AND clientMessageId = :clientMessageId LIMIT 1")
     MessageOutboxEntity get(String accountId, String clientMessageId);
 
@@ -31,6 +28,9 @@ public interface MessageOutboxDao {
 
     @Query("UPDATE message_outbox SET state = 'PENDING', failureCode = NULL, attemptCount = 0, lastAttemptAtEpochMillis = 0, nextRetryAtEpochMillis = 0 WHERE accountId = :accountId AND clientMessageId = :clientMessageId")
     void resetForManualRetry(String accountId, String clientMessageId);
+
+    @Query("UPDATE message_outbox SET state = 'FAILED', failureCode = 'AUTO_RETRY_DISABLED', nextRetryAtEpochMillis = 0 WHERE accountId = :accountId AND state IN ('PENDING', 'SENDING')")
+    void markInterruptedAsFailed(String accountId);
 
     @Query("DELETE FROM message_outbox WHERE accountId = :accountId AND clientMessageId = :clientMessageId")
     void delete(String accountId, String clientMessageId);

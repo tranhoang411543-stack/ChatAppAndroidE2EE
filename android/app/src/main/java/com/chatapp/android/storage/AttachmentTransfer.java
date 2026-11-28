@@ -8,6 +8,7 @@ import com.chatapp.android.crypto.AttachmentCrypto;
 import com.chatapp.android.crypto.Base64Url;
 import com.chatapp.android.crypto.ConversationKeyManager;
 import com.chatapp.android.crypto.DeviceIdentityManager;
+import com.chatapp.android.crypto.FriendshipKeyManager;
 import com.chatapp.android.crypto.MessageCrypto;
 import com.chatapp.android.model.Models;
 import com.chatapp.android.network.ApiClient;
@@ -25,15 +26,17 @@ public final class AttachmentTransfer implements AutoCloseable {
     private final ApiClient api;
     private final DeviceIdentityManager identities;
     private final ConversationKeyManager conversationKeys;
+    private final FriendshipKeyManager friendshipKeys;
     private final ExecutorService cryptoIo = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
 
     public AttachmentTransfer(Context context, ApiClient api, DeviceIdentityManager identities,
-            ConversationKeyManager conversationKeys) {
+            ConversationKeyManager conversationKeys, FriendshipKeyManager friendshipKeys) {
         this.appContext = context.getApplicationContext();
         this.api = api;
         this.identities = identities;
         this.conversationKeys = conversationKeys;
+        this.friendshipKeys = friendshipKeys;
     }
 
     public interface Callback {
@@ -47,20 +50,32 @@ public final class AttachmentTransfer implements AutoCloseable {
     public void uploadAndSend(
             Uri source,
             Models.Conversation conversation,
+            UUID ownUserId,
             DeviceIdentityManager.DeviceIdentity identity,
             Callback callback) {
         callback.onProgress("Đang mở khóa mã hóa của cuộc trò chuyện…");
-        conversationKeys.ensureCurrent(conversation, identity, new ConversationKeyManager.Callback() {
-            @Override
-            public void onSuccess(byte[] conversationKey) {
+        FriendshipKeyManager.Callback directCallback = new FriendshipKeyManager.Callback() {
+            @Override public void onSuccess(byte[] conversationKey) {
                 cryptoIo.execute(() -> prepare(source, conversation, identity, conversationKey, callback));
             }
 
-            @Override
-            public void onFailure(ApiClient.ApiFailure failure) {
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
                 callback.onFailure(failure.getMessage());
             }
-        });
+        };
+        if ("DIRECT".equals(conversation.type)) {
+            friendshipKeys.ensureDirectConversationKey(conversation, ownUserId, identity, directCallback);
+        } else {
+            conversationKeys.ensureCurrent(conversation, ownUserId, identity, new ConversationKeyManager.Callback() {
+                @Override public void onSuccess(byte[] conversationKey) {
+                    cryptoIo.execute(() -> prepare(source, conversation, identity, conversationKey, callback));
+                }
+
+                @Override public void onFailure(ApiClient.ApiFailure failure) {
+                    callback.onFailure(failure.getMessage());
+                }
+            });
+        }
     }
 
     private void prepare(
@@ -99,7 +114,8 @@ public final class AttachmentTransfer implements AutoCloseable {
                 prepared.ciphertextSize(),
                 prepared.chunkCount(),
                 prepared.ciphertextSha256(),
-                MessageCrypto.PROTOCOL_VERSION,
+                "DIRECT".equals(conversation.type)
+                        ? MessageCrypto.DIRECT_PROTOCOL_VERSION : MessageCrypto.PROTOCOL_VERSION,
                 prepared.envelopes(),
                 new ApiClient.Callback<>() {
                     @Override
@@ -189,13 +205,13 @@ public final class AttachmentTransfer implements AutoCloseable {
                     .put("mimeType", prepared.mimeType())
                     .put("originalSize", prepared.originalSize());
             JSONObject payload = new JSONObject().put("kind", "attachment").put("files", new JSONArray().put(file));
-            MessageCrypto.EncryptedPacket packet = MessageCrypto.encryptConversationPayload(
-                    identity.deviceId(),
-                    conversation.id,
-                    conversation.membershipVersion,
-                    "ATTACHMENT",
-                    payload.toString(),
-                    conversationKey);
+            MessageCrypto.EncryptedPacket packet = "DIRECT".equals(conversation.type)
+                    ? MessageCrypto.encryptDirectConversationPayload(
+                            identity.deviceId(), conversation.id, conversation.membershipVersion,
+                            "ATTACHMENT", payload.toString(), conversationKey)
+                    : MessageCrypto.encryptConversationPayload(
+                            identity.deviceId(), conversation.id, conversation.membershipVersion,
+                            "ATTACHMENT", payload.toString(), conversationKey);
             java.util.Arrays.fill(conversationKey, (byte) 0);
             main.post(() -> {
                 callback.onProgress("Đang gửi thông điệp tệp đã mã hoá…");

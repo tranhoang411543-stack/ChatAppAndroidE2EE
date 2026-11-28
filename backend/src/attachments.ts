@@ -87,7 +87,7 @@ export class InitiateAttachmentDto {
   membershipVersion!: number;
 
   @IsOptional()
-  @IsIn([1, 2])
+  @IsIn([1, 2, 3])
   protocolVersion?: number;
 
   @IsInt()
@@ -198,6 +198,16 @@ export class AttachmentService {
         [conversationId],
       );
       const memberIds = memberUsers.rows.map((row) => row.user_id);
+      if (conversation.conversation_type === "DIRECT") {
+        const friendUserId = memberIds.find((userId) => userId !== actor.userId);
+        if (memberIds.length !== 2 || !friendUserId) throw forbidden("DIRECT_CONVERSATION_NOT_ACCEPTED_FRIENDS");
+        const friendship = await client.query(
+          "SELECT 1 FROM friendships WHERE user_low_id = LEAST($1::uuid, $2::uuid) " +
+          "AND user_high_id = GREATEST($1::uuid, $2::uuid) AND friendship_status = 'ACCEPTED' FOR SHARE",
+          [actor.userId, friendUserId],
+        );
+        if (!friendship.rowCount) throw forbidden("DIRECT_CONVERSATION_NOT_ACCEPTED_FRIENDS");
+      }
       const devices = await client.query<{ id: string; user_id: string }>(
         "SELECT id, user_id FROM devices WHERE user_id = ANY($1::uuid[]) AND device_status = 'ACTIVE'",
         [memberIds],
@@ -208,25 +218,55 @@ export class AttachmentService {
       }
       const envelopes = request.recipientEnvelopes || [];
       if (protocolVersion === 1) {
+        if (conversation.conversation_type === "GROUP") {
+          throw badRequest("GROUP_PROTOCOL_REQUIRED", "Group files must use the shared group key protocol.");
+        }
         this.validateEnvelopes(envelopes, new Set(devices.rows.map((device) => device.id)));
-      } else {
+      } else if (protocolVersion === 2) {
         if (envelopes.length !== 0) {
           throw badRequest("UNEXPECTED_ATTACHMENT_ENVELOPES", "Protocol version 2 attachments do not accept per-file key envelopes.");
         }
-        const readiness = await client.query<{ expected: string; acknowledged: string }>(
-          "SELECT count(DISTINCT d.id)::text AS expected, count(DISTINCT a.device_id)::text AS acknowledged " +
+        const readiness = await client.query<{ expected: string; acknowledged: string; enveloped: string }>(
+          "SELECT count(DISTINCT d.id)::text AS expected, count(DISTINCT a.device_id)::text AS acknowledged, " +
+          "count(DISTINCT k.recipient_device_id)::text AS enveloped " +
           "FROM conversation_key_epochs e " +
           "JOIN conversation_members m ON m.conversation_id = e.conversation_id AND m.member_status = 'ACTIVE' " +
           "JOIN devices d ON d.user_id = m.user_id AND d.device_status = 'ACTIVE' " +
           "LEFT JOIN conversation_key_acks a ON a.conversation_id = e.conversation_id " +
           "AND a.membership_version = e.membership_version AND a.device_id = d.id " +
+          "LEFT JOIN conversation_key_envelopes k ON k.conversation_id = e.conversation_id " +
+          "AND k.membership_version = e.membership_version AND k.recipient_device_id = d.id " +
           "WHERE e.conversation_id = $1 AND e.membership_version = $2 " +
           "GROUP BY e.conversation_id, e.membership_version",
           [conversationId, request.membershipVersion],
         );
         const state = readiness.rows[0];
-        if (!state || Number(state.expected) === 0 || Number(state.expected) !== Number(state.acknowledged)) {
-          throw conflict("CONVERSATION_KEYS_NOT_READY", "Đang chờ các thiết bị thành viên lưu khóa an toàn.");
+        const expected = Number(state?.expected || 0);
+        const available = Number(conversation.conversation_type === "GROUP"
+          ? state?.enveloped || 0 : state?.acknowledged || 0);
+        if (expected === 0 || expected !== available) {
+          throw conflict("CONVERSATION_KEYS_NOT_READY", conversation.conversation_type === "GROUP"
+            ? "Chưa lưu đủ envelope khóa cho các thiết bị thành viên."
+            : "Đang chờ các thiết bị thành viên lưu khóa an toàn.");
+        }
+      } else {
+        if (conversation.conversation_type !== "DIRECT" || memberIds.length !== 2 || envelopes.length !== 0) {
+          throw badRequest("DIRECT_PROTOCOL_REQUIRED", "Protocol version 3 is reserved for direct attachments.");
+        }
+        const keyCoverage = await client.query<{ expected: string; enveloped: string }>(
+          "SELECT count(DISTINCT d.id)::text AS expected, count(DISTINCT k.recipient_device_id)::text AS enveloped " +
+          "FROM conversation_key_epochs e " +
+          "JOIN conversation_members m ON m.conversation_id = e.conversation_id AND m.member_status = 'ACTIVE' " +
+          "JOIN devices d ON d.user_id = m.user_id AND d.device_status = 'ACTIVE' " +
+          "LEFT JOIN conversation_key_envelopes k ON k.conversation_id = e.conversation_id " +
+          "AND k.membership_version = e.membership_version AND k.recipient_device_id = d.id " +
+          "WHERE e.conversation_id = $1 AND e.membership_version = $2 " +
+          "GROUP BY e.conversation_id, e.membership_version",
+          [conversationId, request.membershipVersion],
+        );
+        const state = keyCoverage.rows[0];
+        if (!state || Number(state.expected) === 0 || Number(state.expected) !== Number(state.enveloped)) {
+          throw conflict("CONVERSATION_KEYS_NOT_READY", "Chưa lưu đủ envelope khóa cho các thiết bị thành viên.");
         }
       }
       const totalHash = decodeExact(request.ciphertextSha256, 32, "ciphertextSha256");
@@ -399,13 +439,13 @@ export class AttachmentService {
 
   async manifest(actor: AuthenticatedActor, attachmentId: string): Promise<Record<string, unknown>> {
     const attachment = await this.loadAuthorizedAttachment(actor, attachmentId);
-    if (Number(attachment.protocol_version) === 2) {
+    if (Number(attachment.protocol_version) >= 2) {
       return {
         id: attachment.id,
         conversationId: attachment.conversation_id,
         uploaderDeviceId: attachment.uploader_device_id,
         membershipVersion: Number(attachment.membership_version),
-        protocolVersion: 2,
+        protocolVersion: Number(attachment.protocol_version),
         expectedSize: Number(attachment.expected_size),
         expectedChunkCount: Number(attachment.expected_chunk_count),
         ciphertextSha256: encodeBase64Url(Buffer.from(attachment.ciphertext_sha256 as Buffer)),

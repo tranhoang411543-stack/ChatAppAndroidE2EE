@@ -5,7 +5,7 @@ import java.util.Arrays;
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
-/** Small HKDF-SHA-256 implementation used only for ECDH-derived wrapping keys. */
+/** Small HKDF-SHA-256 implementation for ECDH-derived keys and protocol key separation. */
 public final class HkdfSha256 {
     private static final String HMAC_SHA_256 = "HmacSHA256";
     private static final int HASH_LENGTH = 32;

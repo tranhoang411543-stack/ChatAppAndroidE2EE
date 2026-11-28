@@ -6,8 +6,10 @@ import { DatabaseService } from "./database";
 import { ProfileController, ProfileService } from "./profiles";
 import { FriendshipController, FriendshipService } from "./friendships";
 import { ConversationController, ConversationService } from "./conversations";
+import { GroupAdditionController, GroupAdditionService } from "./group-additions";
 import { AttachmentController, AttachmentService } from "./attachments";
 import { RealtimeService } from "./realtime";
+import { PushDeliveryController, PushNotificationController, PushNotificationService } from "./push-notifications";
 
 @Module({
   controllers: [
@@ -15,7 +17,10 @@ import { RealtimeService } from "./realtime";
     ProfileController,
     FriendshipController,
     ConversationController,
+    GroupAdditionController,
     AttachmentController,
+    PushNotificationController,
+    PushDeliveryController,
   ],
   providers: [
     DatabaseService,
@@ -26,8 +31,10 @@ import { RealtimeService } from "./realtime";
     ProfileService,
     FriendshipService,
     ConversationService,
+    GroupAdditionService,
     AttachmentService,
     RealtimeService,
+    PushNotificationService,
   ],
 })
 export class AppModule {}

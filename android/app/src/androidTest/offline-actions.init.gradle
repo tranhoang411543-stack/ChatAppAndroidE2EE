@@ -1,0 +1,12 @@
+// Run the offline-actions instrumentation with a separate app ID and
+// -PchatappDebugApiBaseUrl=http://127.0.0.1:18167/.
+gradle.beforeProject { project ->
+    if (project.path == ':app') {
+        project.afterEvaluate {
+            project.android.defaultConfig.applicationId = 'com.chatapp.android.offlinecheck1124'
+        }
+        project.tasks.configureEach { task ->
+            if (task.name == 'processDebugGoogleServices') task.enabled = false
+        }
+    }
+}

@@ -184,7 +184,7 @@ public final class ProfileAvatarCropDialog extends Dialog {
             setLayerType(View.LAYER_TYPE_SOFTWARE, null);
             dimPaint.setColor(0x99000000);
             outlinePaint.setStyle(Paint.Style.STROKE);
-            outlinePaint.setStrokeWidth(dp(4));
+            outlinePaint.setStrokeWidth(dp(2));
             outlinePaint.setColor(Color.WHITE);
             scaleDetector = new ScaleGestureDetector(context, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 @Override
@@ -205,7 +205,7 @@ public final class ProfileAvatarCropDialog extends Dialog {
         @Override
         protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
             super.onSizeChanged(width, height, oldWidth, oldHeight);
-            float diameter = Math.max(dp(4), Math.min(width - dp(28), height - dp(28)));
+            float diameter = Math.max(dp(1), Math.min(width - dp(28), height - dp(28)));
             centerX = width / 2f;
             centerY = height / 2f;
             radius = diameter / 2f;

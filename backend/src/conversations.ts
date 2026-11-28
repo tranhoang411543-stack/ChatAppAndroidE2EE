@@ -46,11 +46,22 @@ import {
 } from "./common";
 import { AuthGuard } from "./auth.service";
 import { RealtimeService } from "./realtime";
+import { PushNotificationService } from "./push-notifications";
 
 enum ConversationType {
   DIRECT = "DIRECT",
   GROUP = "GROUP",
 }
+
+// Groups include their creator. Each account currently has at most one active device.
+export const MAX_GROUP_MEMBERS = 100;
+export const MAX_GROUP_INVITEES = MAX_GROUP_MEMBERS - 1;
+
+const GROUP_AVATAR_IDS = [
+  "monstera_leaf", "mountain_sunrise", "shiba_inu", "blue_whale", "rocket",
+  "koi_fish", "crescent_moon", "fox", "cherry_blossom", "camping_tent",
+] as const;
+const DEFAULT_GROUP_AVATAR_ID = GROUP_AVATAR_IDS[0];
 
 enum PacketKind {
   TEXT = "TEXT",
@@ -67,9 +78,14 @@ export class CreateConversationDto {
   @MaxLength(120)
   title?: string;
 
+  @IsOptional()
+  @IsString()
+  @IsIn([...GROUP_AVATAR_IDS])
+  groupAvatarId?: string;
+
   @IsArray()
   @ArrayMinSize(1)
-  @ArrayMaxSize(9)
+  @ArrayMaxSize(MAX_GROUP_INVITEES)
   @IsUUID(undefined, { each: true })
   memberUserIds!: string[];
 }
@@ -108,7 +124,7 @@ export class SendMessageDto {
   membershipVersion!: number;
 
   @IsInt()
-  @IsIn([1, 2])
+  @IsIn([1, 2, 3])
   protocolVersion!: number;
 
   @IsEnum(PacketKind)
@@ -148,7 +164,7 @@ export class CreateConversationKeyEpochDto {
 
   @IsArray()
   @ArrayMinSize(1)
-  @ArrayMaxSize(50)
+  @ArrayMaxSize(MAX_GROUP_MEMBERS)
   @ValidateNested({ each: true })
   @Type(() => RecipientEnvelopeDto)
   recipientEnvelopes!: RecipientEnvelopeDto[];
@@ -188,6 +204,7 @@ export class ConversationService {
   constructor(
     private readonly db: DatabaseService,
     private readonly realtime: RealtimeService,
+    private readonly pushNotifications: PushNotificationService,
   ) {}
 
   async create(actor: AuthenticatedActor, request: CreateConversationDto): Promise<Record<string, unknown>> {
@@ -195,7 +212,11 @@ export class ConversationService {
     if (new Set(requested).size !== requested.length || requested.includes(actor.userId)) {
       throw badRequest("INVALID_CONVERSATION_MEMBERS", "Members must be unique and must not include the owner.");
     }
+    if (request.type === ConversationType.GROUP && requested.length > MAX_GROUP_INVITEES) {
+      throw badRequest("GROUP_MEMBER_LIMIT_EXCEEDED", `Nhóm chỉ cho phép tối đa ${MAX_GROUP_MEMBERS} thành viên`);
+    }
     return this.db.tx(async (client) => {
+      await this.lockUserAccounts(client, [actor.userId, ...requested]);
       for (const userId of requested) {
         await this.requireActiveUser(client, userId);
         if (!(await this.areAcceptedFriends(client, actor.userId, userId))) {
@@ -229,10 +250,12 @@ export class ConversationService {
       }
       const title = (request.title || "").trim();
       if (!title) throw badRequest("GROUP_TITLE_REQUIRED", "A group name is required.");
+      const groupAvatarId = request.groupAvatarId || DEFAULT_GROUP_AVATAR_ID;
       const id = randomUUID();
       await client.query(
-        "INSERT INTO conversations (id, conversation_type, title, owner_user_id) VALUES ($1, 'GROUP', $2, $3)",
-        [id, title, actor.userId],
+        "INSERT INTO conversations (id, conversation_type, title, owner_user_id, group_avatar_id) " +
+        "VALUES ($1, 'GROUP', $2, $3, $4)",
+        [id, title, actor.userId, groupAvatarId],
       );
       await this.insertMember(client, id, actor.userId, "OWNER", 1);
       for (const userId of requested) await this.insertMember(client, id, userId, "MEMBER", 1);
@@ -244,16 +267,26 @@ export class ConversationService {
   async list(actor: AuthenticatedActor): Promise<Array<Record<string, unknown>>> {
     const result = await this.db.query<Row>(
       "SELECT c.* FROM conversations c JOIN conversation_members m ON m.conversation_id = c.id " +
-      "WHERE m.user_id = $1 AND m.member_status = 'ACTIVE' ORDER BY c.updated_at DESC",
+      "WHERE m.user_id = $1 AND m.member_status = 'ACTIVE' " +
+      "AND (c.conversation_status = 'ACTIVE' OR " +
+      "(c.conversation_type = 'GROUP' AND c.conversation_status = 'CLOSED')) " +
+      "ORDER BY c.updated_at DESC",
       [actor.userId],
     );
     if (result.rows.length === 0) return [];
-    const latestMessages = await this.latestMessagePreviews(actor, result.rows.map((row) => String(row.id)));
-    return Promise.all(result.rows.map(async (conversation) => {
-      const response = await this.response(this.db, conversation);
-      response.latestMessage = latestMessages.get(String(conversation.id)) ?? null;
-      return response;
-    }));
+    const conversations = await Promise.all(result.rows.map((conversation) => this.response(this.db, conversation)));
+    const visibleConversations = conversations.filter((conversation) =>
+      conversation.type !== ConversationType.GROUP || conversation.status === "CLOSED" ||
+      String(conversation.ownerUserId).toLowerCase() === actor.userId.toLowerCase() ||
+      Number(conversation.membershipVersion) > 1 ||
+      conversation.keyReady === true);
+    const latestMessages = await this.latestMessagePreviews(
+      actor, visibleConversations.map((conversation) => String(conversation.id)),
+    );
+    for (const conversation of visibleConversations) {
+      conversation.latestMessage = latestMessages.get(String(conversation.id)) ?? null;
+    }
+    return visibleConversations;
   }
 
   private async latestMessagePreviews(
@@ -303,83 +336,64 @@ export class ConversationService {
     ]));
   }
 
-  async addMember(actor: AuthenticatedActor, conversationId: string, userId: string): Promise<Record<string, unknown>> {
-    userId = userId.toLowerCase();
-    return this.db.tx(async (client) => {
-      const conversation = await this.lockConversation(client, conversationId);
-      await this.requireGroupOwner(client, conversation, actor.userId);
-      if (userId === actor.userId) throw badRequest("OWNER_ALREADY_A_MEMBER", "The owner is already a member.");
-      await this.requireActiveUser(client, userId);
-      if (!(await this.areAcceptedFriends(client, actor.userId, userId))) {
-        throw forbidden("CONVERSATION_MEMBER_NOT_A_FRIEND");
-      }
-      const selectedMember = await client.query<Row>(
-        "SELECT * FROM conversation_members WHERE conversation_id = $1 AND user_id = $2 FOR UPDATE",
-        [conversationId, userId],
-      );
-      const member = selectedMember.rows[0];
-      if (member?.member_status === "ACTIVE") {
-        throw conflict("MEMBER_ALREADY_ACTIVE", "This member already belongs to the group.");
-      }
-      const nextVersion = Number(conversation.membership_version) + 1;
-      await client.query(
-        "UPDATE conversations SET membership_version = $1, updated_at = now() WHERE id = $2",
-        [nextVersion, conversationId],
-      );
-      if (member) {
-        await client.query(
-          "UPDATE conversation_members SET member_status = 'ACTIVE', member_role = 'MEMBER', " +
-          "joined_membership_version = $1, left_membership_version = NULL, updated_at = now() " +
-          "WHERE conversation_id = $2 AND user_id = $3",
-          [nextVersion, conversationId, userId],
-        );
-      } else {
-        await this.insertMember(client, conversationId, userId, "MEMBER", nextVersion);
-      }
-      const latest = await client.query<Row>("SELECT * FROM conversations WHERE id = $1", [conversationId]);
-      return this.response(client, latest.rows[0]);
-    });
+  async addMember(_actor: AuthenticatedActor, _conversationId: string, _userId: string): Promise<Record<string, unknown>> {
+    throw conflict("GROUP_MEMBERSHIP_FIXED", "Group members cannot be changed after the group is created.");
   }
 
-  async removeMember(actor: AuthenticatedActor, conversationId: string, userId: string): Promise<Record<string, unknown>> {
-    userId = userId.toLowerCase();
-    return this.db.tx(async (client) => {
+  async removeMember(_actor: AuthenticatedActor, _conversationId: string, _userId: string): Promise<Record<string, unknown>> {
+    throw conflict("GROUP_MEMBERSHIP_FIXED", "Group members cannot be changed after the group is created.");
+  }
+
+  async leaveGroup(actor: AuthenticatedActor, conversationId: string): Promise<void> {
+    const recipients = await this.db.tx(async (client) => {
       const conversation = await this.lockConversation(client, conversationId);
-      await this.requireGroupOwner(client, conversation, actor.userId);
-      if (userId === actor.userId) {
-        throw badRequest("OWNER_CANNOT_REMOVE_SELF", "Close the group instead of removing its owner.");
+      if (conversation.conversation_type !== ConversationType.GROUP || conversation.conversation_status !== "ACTIVE") {
+        throw conflict("GROUP_UNAVAILABLE", "Nhóm không còn hoạt động.");
       }
-      const memberResult = await client.query<Row>(
-        "SELECT * FROM conversation_members WHERE conversation_id = $1 AND user_id = $2 " +
-        "AND member_status = 'ACTIVE' FOR UPDATE",
-        [conversationId, userId],
+      if (String(conversation.owner_user_id).toLowerCase() === actor.userId.toLowerCase()) {
+        throw forbidden("GROUP_OWNER_CANNOT_LEAVE");
+      }
+      const membership = await client.query<Row>(
+        "SELECT member_status FROM conversation_members WHERE conversation_id=$1 AND user_id=$2 FOR UPDATE",
+        [conversationId, actor.userId],
       );
-      const member = memberResult.rows[0];
-      if (!member) throw notFound("ACTIVE_MEMBER_NOT_FOUND");
+      if (!membership.rowCount) throw forbidden("CONVERSATION_ACCESS_DENIED");
+      if (membership.rows[0].member_status === "LEFT") return null;
+      if (membership.rows[0].member_status !== "ACTIVE") throw forbidden("CONVERSATION_ACCESS_DENIED");
+
       const nextVersion = Number(conversation.membership_version) + 1;
       await client.query(
-        "UPDATE conversations SET membership_version = $1, updated_at = now() WHERE id = $2",
-        [nextVersion, conversationId],
+        "UPDATE conversation_members SET member_status='LEFT',left_membership_version=$3,updated_at=now() " +
+        "WHERE conversation_id=$1 AND user_id=$2",
+        [conversationId, actor.userId, nextVersion],
       );
-      await client.query(
-        "UPDATE conversation_members SET member_status = 'REMOVED', left_membership_version = $1, updated_at = now() " +
-        "WHERE conversation_id = $2 AND user_id = $3",
-        [nextVersion, conversationId, userId],
+      await client.query("UPDATE conversations SET membership_version=$2,updated_at=now() WHERE id=$1",
+        [conversationId, nextVersion]);
+      const remaining = await client.query<{ user_id: string }>(
+        "SELECT user_id FROM conversation_members WHERE conversation_id=$1 AND member_status='ACTIVE'",
+        [conversationId],
       );
-      const latest = await client.query<Row>("SELECT * FROM conversations WHERE id = $1", [conversationId]);
-      return this.response(client, latest.rows[0]);
+      return [actor.userId, ...remaining.rows.map((row) => row.user_id)];
     });
+    if (recipients) this.realtime.publishGroupMembersChanged(conversationId, recipients);
   }
 
   async close(actor: AuthenticatedActor, conversationId: string): Promise<void> {
-    await this.db.tx(async (client) => {
+    const recipients = await this.db.tx(async (client) => {
       const conversation = await this.lockConversation(client, conversationId);
       await this.requireGroupOwner(client, conversation, actor.userId);
+      if (conversation.conversation_status === "CLOSED") return null;
       await client.query(
         "UPDATE conversations SET conversation_status = 'CLOSED', updated_at = now() WHERE id = $1",
         [conversationId],
       );
+      const members = await client.query<{ user_id: string }>(
+        "SELECT user_id FROM conversation_members WHERE conversation_id = $1 AND member_status = 'ACTIVE'",
+        [conversationId],
+      );
+      return members.rows.map((member) => member.user_id);
     });
+    if (recipients) this.realtime.publishGroupMembersChanged(conversationId, recipients);
   }
 
   async recipientDevices(actor: AuthenticatedActor, conversationId: string): Promise<Array<Record<string, unknown>>> {
@@ -412,7 +426,7 @@ export class ConversationService {
     conversationId: string,
     request: CreateConversationKeyEpochDto,
   ): Promise<Record<string, unknown>> {
-    return this.db.tx(async (client) => {
+    const outcome = await this.db.tx(async (client) => {
       const conversation = await this.lockConversation(client, conversationId);
       if (conversation.conversation_status !== "ACTIVE") {
         throw conflict("CONVERSATION_CLOSED", "Cannot set up a key for a closed conversation.");
@@ -420,18 +434,32 @@ export class ConversationService {
       if (Number(conversation.membership_version) !== request.membershipVersion) {
         throw conflict("MEMBERSHIP_VERSION_STALE", "Thành viên đã thay đổi. Hãy thiết lập lại khóa.");
       }
-      await this.activeMember(client, conversationId, actor.userId);
+      if (conversation.conversation_type === ConversationType.GROUP && request.membershipVersion === 1) {
+        await this.requireGroupOwner(client, conversation, actor.userId);
+      } else {
+        await this.activeMember(client, conversationId, actor.userId);
+      }
       const existing = await client.query<Row>(
         "SELECT epoch_id FROM conversation_key_epochs WHERE conversation_id = $1 AND membership_version = $2 FOR UPDATE",
         [conversationId, request.membershipVersion],
       );
       if (existing.rowCount) throw conflict("CONVERSATION_KEY_ALREADY_SET", "Khóa cho phiên thành viên này đã được thiết lập.");
-      const devices = await client.query<{ id: string }>(
-        "SELECT d.id FROM devices d JOIN conversation_members m ON m.user_id = d.user_id " +
+      const devices = await client.query<{ id: string; user_id: string }>(
+        "SELECT d.id, d.user_id FROM devices d JOIN conversation_members m ON m.user_id = d.user_id " +
         "WHERE m.conversation_id = $1 AND m.member_status = 'ACTIVE' AND d.device_status = 'ACTIVE' " +
         "ORDER BY d.id",
         [conversationId],
       );
+      if (conversation.conversation_type === ConversationType.GROUP) {
+        const members = await client.query<{ user_id: string }>(
+          "SELECT user_id FROM conversation_members WHERE conversation_id = $1 AND member_status = 'ACTIVE'",
+          [conversationId],
+        );
+        const usersWithDevices = new Set(devices.rows.map((device) => device.user_id));
+        if (!members.rows.every((member) => usersWithDevices.has(member.user_id))) {
+          throw conflict("RECIPIENT_DEVICE_UNAVAILABLE", "A group member has no active encryption device.");
+        }
+      }
       const expected = new Set(devices.rows.map((row) => row.id));
       this.validateEnvelopeRecipients(request.recipientEnvelopes, expected);
       const now = new Date();
@@ -453,8 +481,18 @@ export class ConversationService {
             stored.ephemeral, stored.salt, stored.nonce, stored.key, now],
         );
       }
-      return { conversationId, membershipVersion: request.membershipVersion, epochId: request.epochId.toLowerCase() };
+      const recipients = conversation.conversation_type === ConversationType.GROUP && request.membershipVersion > 1
+        ? (await client.query<{ user_id: string }>(
+          "SELECT user_id FROM conversation_members WHERE conversation_id=$1 AND member_status='ACTIVE'", [conversationId],
+        )).rows.map((row) => row.user_id)
+        : [];
+      return {
+        response: { conversationId, membershipVersion: request.membershipVersion, epochId: request.epochId.toLowerCase() },
+        recipients,
+      };
     });
+    if (outcome.recipients.length) this.realtime.publishGroupMembersChanged(conversationId, outcome.recipients);
+    return outcome.response;
   }
 
   async keyEnvelope(
@@ -462,11 +500,16 @@ export class ConversationService {
     conversationId: string,
     membershipVersion: number,
   ): Promise<Record<string, unknown>> {
+    await this.activeMember(this.db, conversationId, actor.userId);
+    await this.requireGroupKeyReadyForMember(this.db, conversationId, actor.userId);
     const result = await this.db.query<Row>(
       "SELECT e.epoch_id, e.membership_version, k.sender_device_id, k.ephemeral_public_key, k.hkdf_salt, k.nonce, " +
-      "k.encrypted_conversation_key FROM conversation_key_epochs e " +
+      "k.encrypted_conversation_key, k.envelope_scheme, sender.user_id AS sender_user_id, sender.key_version AS sender_key_version, " +
+      "sender.fingerprint AS sender_fingerprint, sender.agreement_public_key AS sender_agreement_key, " +
+      "sender.signing_public_key AS sender_signing_key, sender.public_key_signature AS sender_key_signature FROM conversation_key_epochs e " +
       "JOIN conversation_key_envelopes k ON k.conversation_id = e.conversation_id " +
       "AND k.membership_version = e.membership_version " +
+      "JOIN devices sender ON sender.id=k.sender_device_id " +
       "JOIN conversation_members m ON m.conversation_id = e.conversation_id AND m.user_id = $3 " +
       "WHERE e.conversation_id = $1 AND e.membership_version = $2 AND k.recipient_device_id = $4 " +
       "AND m.joined_membership_version <= e.membership_version " +
@@ -481,6 +524,14 @@ export class ConversationService {
       membershipVersion: Number(row.membership_version),
       epochId: row.epoch_id,
       senderDeviceId: row.sender_device_id,
+      envelopeScheme: Number(row.envelope_scheme),
+      ...(Number(row.envelope_scheme) === 2 ? { senderDevice: {
+        deviceId: row.sender_device_id, userId: row.sender_user_id, keyVersion: Number(row.sender_key_version),
+        fingerprint: row.sender_fingerprint,
+        agreementPublicKey: Buffer.from(row.sender_agreement_key as Buffer).toString("base64url"),
+        signingPublicKey: Buffer.from(row.sender_signing_key as Buffer).toString("base64url"),
+        publicKeySignature: Buffer.from(row.sender_key_signature as Buffer).toString("base64url"),
+      } } : {}),
       recipientEnvelope: {
         recipientDeviceId: actor.deviceId,
         ...this.envelopeResponse({
@@ -559,11 +610,20 @@ export class ConversationService {
       if (Number(conversation.membership_version) !== request.membershipVersion) {
         throw conflict("MEMBERSHIP_VERSION_STALE", "Refresh group membership and encrypt the message again.");
       }
-      const memberResult = await client.query<{ user_id: string }>(
-        "SELECT user_id FROM conversation_members WHERE conversation_id = $1 AND member_status = 'ACTIVE'",
+      const memberResult = await client.query<{ user_id: string; display_name: string }>(
+        "SELECT m.user_id, u.display_name FROM conversation_members m " +
+        "JOIN user_accounts u ON u.id = m.user_id " +
+        "WHERE m.conversation_id = $1 AND m.member_status = 'ACTIVE'",
         [conversationId],
       );
       const memberIds = memberResult.rows.map((row) => row.user_id);
+      const senderName = memberResult.rows.find((row) => row.user_id === actor.userId)?.display_name || "Người dùng";
+      if (conversation.conversation_type === ConversationType.DIRECT) {
+        const friendUserId = memberIds.find((userId) => userId !== actor.userId);
+        if (memberIds.length !== 2 || !friendUserId || !(await this.areAcceptedFriends(client, actor.userId, friendUserId))) {
+          throw forbidden("DIRECT_CONVERSATION_NOT_ACCEPTED_FRIENDS");
+        }
+      }
       const deviceResult = await client.query<{ id: string; user_id: string }>(
         "SELECT id, user_id FROM devices WHERE user_id = ANY($1::uuid[]) AND device_status = 'ACTIVE'",
         [memberIds],
@@ -574,31 +634,66 @@ export class ConversationService {
       }
       const envelopes = request.recipientEnvelopes || [];
       if (request.protocolVersion === 1) {
+        if (conversation.conversation_type === ConversationType.GROUP) {
+          throw badRequest("GROUP_PROTOCOL_REQUIRED", "Group messages must use the shared group key protocol.");
+        }
         const expectedDevices = new Set(deviceResult.rows.map((row) => row.id));
         this.validateEnvelopeRecipients(envelopes, expectedDevices);
-      } else {
+      } else if (request.protocolVersion === 2) {
         if (envelopes.length !== 0) {
           throw badRequest("UNEXPECTED_MESSAGE_ENVELOPES", "Protocol version 2 messages do not accept per-message key envelopes.");
         }
-        const readiness = await client.query<{ expected: string; acknowledged: string }>(
-          "SELECT count(DISTINCT d.id)::text AS expected, count(DISTINCT a.device_id)::text AS acknowledged " +
+        const readiness = await client.query<{ expected: string; acknowledged: string; enveloped: string }>(
+          "SELECT count(DISTINCT d.id)::text AS expected, count(DISTINCT a.device_id)::text AS acknowledged, " +
+          "count(DISTINCT k.recipient_device_id)::text AS enveloped " +
           "FROM conversation_key_epochs e " +
           "JOIN conversation_members m ON m.conversation_id = e.conversation_id AND m.member_status = 'ACTIVE' " +
           "JOIN devices d ON d.user_id = m.user_id AND d.device_status = 'ACTIVE' " +
           "LEFT JOIN conversation_key_acks a ON a.conversation_id = e.conversation_id " +
           "AND a.membership_version = e.membership_version AND a.device_id = d.id " +
+          "LEFT JOIN conversation_key_envelopes k ON k.conversation_id = e.conversation_id " +
+          "AND k.membership_version = e.membership_version AND k.recipient_device_id = d.id " +
           "WHERE e.conversation_id = $1 AND e.membership_version = $2 " +
           "GROUP BY e.conversation_id, e.membership_version",
           [conversationId, request.membershipVersion],
         );
         const state = readiness.rows[0];
-        if (!state || Number(state.expected) === 0 || Number(state.expected) !== Number(state.acknowledged)) {
-          throw conflict("CONVERSATION_KEYS_NOT_READY", "Đang chờ các thiết bị thành viên lưu khóa an toàn.");
+        const expected = Number(state?.expected || 0);
+        const available = Number(conversation.conversation_type === ConversationType.GROUP
+          ? state?.enveloped || 0 : state?.acknowledged || 0);
+        if (expected === 0 || expected !== available) {
+          throw conflict("CONVERSATION_KEYS_NOT_READY", conversation.conversation_type === ConversationType.GROUP
+            ? "Chưa lưu đủ envelope khóa cho các thiết bị thành viên."
+            : "Đang chờ các thiết bị thành viên lưu khóa an toàn.");
+        }
+      } else {
+        if (conversation.conversation_type !== ConversationType.DIRECT || memberIds.length !== 2 ||
+            envelopes.length !== 0 || request.packetKind === PacketKind.SYSTEM) {
+          throw badRequest("DIRECT_PROTOCOL_REQUIRED", "Protocol version 3 is reserved for direct messages.");
+        }
+        if (request.attachmentIds?.length && request.packetKind !== PacketKind.ATTACHMENT) {
+          throw badRequest("ATTACHMENT_PACKET_KIND_REQUIRED", "Messages with attachments must use the ATTACHMENT packet kind.");
+        }
+        const keyCoverage = await client.query<{ expected: string; enveloped: string }>(
+          "SELECT count(DISTINCT d.id)::text AS expected, count(DISTINCT k.recipient_device_id)::text AS enveloped " +
+          "FROM conversation_key_epochs e " +
+          "JOIN conversation_members m ON m.conversation_id = e.conversation_id AND m.member_status = 'ACTIVE' " +
+          "JOIN devices d ON d.user_id = m.user_id AND d.device_status = 'ACTIVE' " +
+          "LEFT JOIN conversation_key_envelopes k ON k.conversation_id = e.conversation_id " +
+          "AND k.membership_version = e.membership_version AND k.recipient_device_id = d.id " +
+          "WHERE e.conversation_id = $1 AND e.membership_version = $2 " +
+          "GROUP BY e.conversation_id, e.membership_version",
+          [conversationId, request.membershipVersion],
+        );
+        const state = keyCoverage.rows[0];
+        if (!state || Number(state.expected) === 0 || Number(state.expected) !== Number(state.enveloped)) {
+          throw conflict("CONVERSATION_KEYS_NOT_READY", "Chưa lưu đủ envelope khóa cho các thiết bị thành viên.");
         }
       }
       const attachmentIds = (request.attachmentIds || []).map((id) => id.toLowerCase());
       await this.validateAttachments(
-        client, attachmentIds, conversationId, actor.deviceId, request.membershipVersion, request.packetKind,
+        client, attachmentIds, conversationId, actor.deviceId, request.membershipVersion,
+        request.protocolVersion, request.packetKind,
       );
       const nonce = decodeExact(request.nonce, 12, "nonce");
       const ciphertext = decodeBase64Url(request.ciphertext, 262144, "ciphertext");
@@ -642,6 +737,22 @@ export class ConversationService {
         );
       }
       const recipients = memberIds.filter((id) => id !== actor.userId);
+      const notificationTitle = conversation.conversation_type === ConversationType.GROUP
+        ? String(conversation.title || "Nhóm chat")
+        : senderName;
+      const event = {
+        messageId,
+        conversationId,
+        sequenceNumber: sequence,
+        recipientUserIds: recipients,
+        conversationType: String(conversation.conversation_type || ConversationType.DIRECT),
+        conversationTitle: notificationTitle,
+        groupAvatarId: conversation.group_avatar_id == null ? null : String(conversation.group_avatar_id),
+        senderUserId: actor.userId,
+        senderName,
+        packetKind: request.packetKind,
+      };
+      await this.pushNotifications.enqueueNewMessage(client, event);
       return {
         response: {
           id: messageId,
@@ -658,11 +769,15 @@ export class ConversationService {
           recipientEnvelope: senderEnvelope ? this.envelopeResponse(senderEnvelope) : null,
           attachmentIds,
         },
-        event: { messageId, conversationId, recipients },
+        event,
       };
     });
     if (outcome.event) {
-      this.realtime.publishMessage(outcome.event.messageId, outcome.event.conversationId, outcome.event.recipients);
+      this.realtime.publishMessage(
+        outcome.event.messageId,
+        outcome.event.conversationId,
+        outcome.event.recipientUserIds,
+      );
     }
     return outcome.response;
   }
@@ -673,6 +788,7 @@ export class ConversationService {
     after: number,
   ): Promise<Array<Record<string, unknown>>> {
     const member = await this.activeMember(this.db, conversationId, actor.userId);
+    await this.requireGroupKeyReadyForMember(this.db, conversationId, actor.userId);
     const messages = await this.db.query<Row>(
       "SELECT message.*, sender.user_id AS sender_user_id FROM encrypted_messages message " +
       "JOIN devices sender ON sender.id = message.sender_device_id " +
@@ -690,6 +806,7 @@ export class ConversationService {
     limit: number,
   ): Promise<Array<Record<string, unknown>>> {
     const member = await this.activeMember(this.db, conversationId, actor.userId);
+    await this.requireGroupKeyReadyForMember(this.db, conversationId, actor.userId);
     const messages = await this.db.query<Row>(
       "SELECT message.*, sender.user_id AS sender_user_id FROM encrypted_messages message " +
       "JOIN devices sender ON sender.id = message.sender_device_id " +
@@ -707,6 +824,7 @@ export class ConversationService {
     limit: number,
   ): Promise<Array<Record<string, unknown>>> {
     const member = await this.activeMember(this.db, conversationId, actor.userId);
+    await this.requireGroupKeyReadyForMember(this.db, conversationId, actor.userId);
     const messages = await this.db.query<Row>(
       "SELECT message.*, sender.user_id AS sender_user_id FROM encrypted_messages message " +
       "JOIN devices sender ON sender.id = message.sender_device_id " +
@@ -756,6 +874,7 @@ export class ConversationService {
     conversationId: string,
     uploaderDeviceId: string,
     membershipVersion: number,
+    messageProtocolVersion: number,
     packetKind: PacketKind,
   ): Promise<void> {
     if (new Set(ids).size !== ids.length) {
@@ -771,7 +890,7 @@ export class ConversationService {
       throw badRequest("ATTACHMENT_PACKET_KIND_REQUIRED", "Messages with attachments must use the ATTACHMENT packet kind.");
     }
     const result = await client.query<Row>(
-      "SELECT id, conversation_id, uploader_device_id, membership_version, attachment_status " +
+      "SELECT id, conversation_id, uploader_device_id, membership_version, protocol_version, attachment_status " +
       "FROM attachments WHERE id = ANY($1::uuid[])",
       [ids],
     );
@@ -780,7 +899,8 @@ export class ConversationService {
       if (attachment.attachment_status !== "READY" ||
           String(attachment.conversation_id) !== conversationId ||
           String(attachment.uploader_device_id) !== uploaderDeviceId ||
-          Number(attachment.membership_version) !== membershipVersion) {
+          Number(attachment.membership_version) !== membershipVersion ||
+          (messageProtocolVersion === 3 && Number(attachment.protocol_version) !== 3)) {
         throw badRequest(
           "ATTACHMENT_NOT_SENDABLE",
           "Every attachment must be ready and encrypted for this conversation membership.",
@@ -850,6 +970,7 @@ export class ConversationService {
     if (conversation.conversation_type !== "GROUP") {
       throw badRequest("GROUP_ACTION_REQUIRES_GROUP", "This action is only available for groups.");
     }
+    if (String(conversation.owner_user_id) !== userId) throw forbidden("GROUP_OWNER_REQUIRED");
     const member = await client.query(
       "SELECT 1 FROM conversation_members WHERE conversation_id = $1 AND user_id = $2 " +
       "AND member_status = 'ACTIVE' AND member_role = 'OWNER'",
@@ -868,6 +989,23 @@ export class ConversationService {
     return result.rows[0];
   }
 
+  private async requireGroupKeyReadyForMember(
+    client: QueryExecutor,
+    conversationId: string,
+    userId: string,
+  ): Promise<void> {
+    const result = await client.query<Row>("SELECT * FROM conversations WHERE id = $1", [conversationId]);
+    const conversation = result.rows[0];
+    if (!conversation) throw notFound("CONVERSATION_NOT_FOUND");
+    if (conversation.conversation_type !== ConversationType.GROUP || conversation.conversation_status === "CLOSED" ||
+        String(conversation.owner_user_id).toLowerCase() === userId.toLowerCase()) return;
+
+    const state = await this.keyState(client, conversation);
+    if (!state.keyReady) {
+      throw conflict("CONVERSATION_KEYS_NOT_READY", "The group key is still being set up.");
+    }
+  }
+
   private async lockConversation(client: QueryExecutor, conversationId: string): Promise<Row> {
     const result = await client.query<Row>("SELECT * FROM conversations WHERE id = $1 FOR UPDATE", [conversationId]);
     if (!result.rows[0]) throw notFound("CONVERSATION_NOT_FOUND");
@@ -882,10 +1020,20 @@ export class ConversationService {
     if (!result.rowCount) throw notFound("ACTIVE_USER_NOT_FOUND");
   }
 
+  private async lockUserAccounts(client: QueryExecutor, userIds: string[]): Promise<void> {
+    const orderedIds = [...new Set(userIds.map((userId) => userId.toLowerCase()))].sort();
+    const result = await client.query<{ id: string }>(
+      "SELECT id FROM user_accounts WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE",
+      [orderedIds],
+    );
+    if (result.rowCount !== orderedIds.length) throw notFound("ACTIVE_USER_NOT_FOUND");
+  }
+
   private async areAcceptedFriends(client: QueryExecutor, first: string, second: string): Promise<boolean> {
     const [low, high] = this.orderedPair(first, second);
     const result = await client.query(
-      "SELECT 1 FROM friendships WHERE user_low_id = $1 AND user_high_id = $2 AND friendship_status = 'ACCEPTED'",
+      "SELECT 1 FROM friendships WHERE user_low_id = $1 AND user_high_id = $2 " +
+      "AND friendship_status = 'ACCEPTED' FOR SHARE",
       [low, high],
     );
     return !!result.rowCount;
@@ -918,17 +1066,45 @@ export class ConversationService {
       "ORDER BY conversation_member.created_at ASC, conversation_member.user_id ASC",
       [conversation.id],
     );
+    const keyState = await this.keyState(client, conversation);
+    return {
+      id: conversation.id,
+      type: conversation.conversation_type,
+      title: conversation.title,
+      groupAvatarId: conversation.group_avatar_id ?? null,
+      ownerUserId: conversation.owner_user_id,
+      membershipVersion: Number(conversation.membership_version),
+      status: conversation.conversation_status,
+      keyReady: keyState.keyReady,
+      keySetupRequired: keyState.keySetupRequired,
+      members: result.rows.map((member) => ({
+        userId: member.user_id,
+        role: member.member_role,
+        status: member.member_status,
+        handle: member.handle,
+        displayName: member.display_name,
+      })),
+    };
+  }
+
+  private async keyState(client: QueryExecutor, conversation: Row): Promise<{
+    keyReady: boolean;
+    keySetupRequired: boolean;
+  }> {
     const keyState = await client.query<{
-      expected_members: string; members_with_devices: string; expected: string; acknowledged: string;
+      expected_members: string; members_with_devices: string; expected: string; acknowledged: string; enveloped: string;
     }>(
       "SELECT count(DISTINCT m.user_id)::text AS expected_members, " +
       "count(DISTINCT d.user_id)::text AS members_with_devices, " +
-      "count(DISTINCT d.id)::text AS expected, count(DISTINCT a.device_id)::text AS acknowledged " +
+      "count(DISTINCT d.id)::text AS expected, count(DISTINCT a.device_id)::text AS acknowledged, " +
+      "count(DISTINCT k.recipient_device_id)::text AS enveloped " +
       "FROM conversation_key_epochs e " +
       "JOIN conversation_members m ON m.conversation_id = e.conversation_id AND m.member_status = 'ACTIVE' " +
       "LEFT JOIN devices d ON d.user_id = m.user_id AND d.device_status = 'ACTIVE' " +
       "LEFT JOIN conversation_key_acks a ON a.conversation_id = e.conversation_id " +
       "AND a.membership_version = e.membership_version AND a.device_id = d.id " +
+      "LEFT JOIN conversation_key_envelopes k ON k.conversation_id = e.conversation_id " +
+      "AND k.membership_version = e.membership_version AND k.recipient_device_id = d.id " +
       "WHERE e.conversation_id = $1 AND e.membership_version = $2 " +
       "GROUP BY e.conversation_id, e.membership_version",
       [conversation.id, Number(conversation.membership_version)],
@@ -937,23 +1113,14 @@ export class ConversationService {
     const membersWithDevices = Number(keyState.rows[0]?.members_with_devices || 0);
     const expected = Number(keyState.rows[0]?.expected || 0);
     const acknowledged = Number(keyState.rows[0]?.acknowledged || 0);
+    const enveloped = Number(keyState.rows[0]?.enveloped || 0);
+    const keyCoverageComplete = conversation.conversation_type === ConversationType.GROUP
+      ? expected > 0 && expected === enveloped
+      : expected > 0 && expected === acknowledged;
     return {
-      id: conversation.id,
-      type: conversation.conversation_type,
-      title: conversation.title,
-      ownerUserId: conversation.owner_user_id,
-      membershipVersion: Number(conversation.membership_version),
-      status: conversation.conversation_status,
       keyReady: expectedMembers > 0 && membersWithDevices === expectedMembers &&
-        expected > 0 && expected === acknowledged,
+        keyCoverageComplete,
       keySetupRequired: keyState.rowCount === 0,
-      members: result.rows.map((member) => ({
-        userId: member.user_id,
-        role: member.member_role,
-        status: member.member_status,
-        handle: member.handle,
-        displayName: member.display_name,
-      })),
     };
   }
 }
@@ -1001,6 +1168,15 @@ export class ConversationController {
     @Param("conversationId", new ParseUUIDPipe({ version: "4" })) conversationId: string,
   ): Promise<void> {
     return this.conversations.close(requestActor(request), conversationId.toLowerCase());
+  }
+
+  @Post(":conversationId/leave")
+  @HttpCode(HttpStatus.NO_CONTENT)
+  leaveGroup(
+    @Req() request: Request,
+    @Param("conversationId", new ParseUUIDPipe({ version: "4" })) conversationId: string,
+  ): Promise<void> {
+    return this.conversations.leaveGroup(requestActor(request), conversationId.toLowerCase());
   }
 
   @Get(":conversationId/recipient-devices")
