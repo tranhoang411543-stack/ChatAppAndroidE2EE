@@ -1,5 +1,7 @@
 # Kế hoạch triển khai: lưu cục bộ và đồng bộ offline-first
 
+> Thiết kế ngoại tuyến trước khi thống nhất mã hóa. Hợp đồng gói tin và schema đang sử dụng được mô tả trong [giao thức hiện hành](protocol.md).
+
 **Trạng thái:** v1 offline-first đã được triển khai. Phần v2 ở mục 11 đã được tích hợp vào Android code, gồm cache-first UI, hành vi offline cho thao tác cần mạng và hàng đợi text E2EE. Lượt triển khai này chưa xác minh build Android hoặc luồng offline/online trên emulator/thiết bị; xem trạng thái và giới hạn ở mục 11.10.
 
 ## Kết quả triển khai v1
@@ -53,7 +55,7 @@ Tham chiếu mã chính:
 - `backend/src/friendships.ts`: snapshot bạn bè/lời mời và thay đổi trạng thái friendship.
 - `backend/src/realtime.ts`: các loại event đang phát.
 - `android/app/src/main/java/com/chatapp/android/storage/ConversationKeyStore.java`: khóa hội thoại được bọc bằng Android Keystore, lưu dưới vùng `noBackupFilesDir`.
-- `docs/architecture.md`, `docs/threat-model.md`, `docs/protocol-v1.md`: các bất biến E2EE, membership và giới hạn khôi phục thiết bị hiện tại.
+- `docs/architecture.md`, `docs/threat-model.md`, `docs/protocol.md`: các bất biến E2EE, membership và giới hạn khôi phục thiết bị hiện tại.
 
 ## 3. Kiến trúc đích
 
@@ -241,7 +243,7 @@ Các agent chỉ sửa vùng sở hữu bên dưới. Một agent làm integrati
 - Android Room: <https://developer.android.com/training/data-storage/room?authuser=96>
 - Android WorkManager/persistent work: <https://developer.android.com/develop/background-work/background-tasks/persistent?hl=en>
 - Android backup security: <https://developer.android.com/privacy-and-security/risks/backup-best-practices?authuser=14>
-- Repo contracts: `docs/architecture.md`, `docs/threat-model.md`, `docs/protocol-v1.md`.
+- Repo contracts: `docs/architecture.md`, `docs/threat-model.md`, `docs/protocol.md`.
 
 ## 11. Kế hoạch tiếp nối: offline-first trên toàn app (v2)
 

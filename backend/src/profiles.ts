@@ -22,7 +22,6 @@ import {
   IsArray,
   IsDateString,
   IsEnum,
-  IsInt,
   IsOptional,
   IsString,
   IsUUID,
@@ -30,7 +29,6 @@ import {
   Length,
   MaxLength,
   Matches,
-  Min,
   ValidateIf,
 } from "class-validator";
 import { Type } from "class-transformer";
@@ -63,6 +61,7 @@ import {
 import { PhoneVerificationConfirmDto, PhoneVerificationRequestDto } from "./auth.dto";
 import { AuthenticatedActor } from "./common";
 import { RealtimeService } from "./realtime";
+import { groupEnvelopeFields, requireChatFields } from "./chat-keys";
 
 enum Gender {
   FEMALE = "FEMALE",
@@ -101,16 +100,8 @@ export class DeviceSyncKeyEnvelopeDto {
   @IsUUID()
   conversationId!: string;
 
-  @IsInt()
-  @Min(1)
-  membershipVersion!: number;
-
   @IsUUID()
-  epochId!: string;
-
-  @IsString()
-  @Length(1, 2048)
-  ephemeralPublicKey!: string;
+  keyId!: string;
 
   @IsString()
   @Length(1, 128)
@@ -131,48 +122,6 @@ export class ApproveDeviceSyncDto {
   @ValidateNested({ each: true })
   @Type(() => DeviceSyncKeyEnvelopeDto)
   conversationKeys!: DeviceSyncKeyEnvelopeDto[];
-}
-
-class DeviceSyncEnvelopeFieldsDto {
-  @IsString()
-  @Length(1, 2048)
-  ephemeralPublicKey!: string;
-
-  @IsString()
-  @Length(1, 128)
-  hkdfSalt!: string;
-
-  @IsString()
-  @Length(1, 128)
-  nonce!: string;
-
-  @IsString()
-  @Length(1, 2048)
-  encryptedContentKey!: string;
-}
-
-export class DeviceSyncMessageEnvelopeDto extends DeviceSyncEnvelopeFieldsDto {
-  @IsUUID()
-  messageId!: string;
-}
-
-export class DeviceSyncAttachmentEnvelopeDto extends DeviceSyncEnvelopeFieldsDto {
-  @IsUUID()
-  attachmentId!: string;
-}
-
-export class DeviceSyncLegacyEnvelopeBatchDto {
-  @IsArray()
-  @ArrayMaxSize(100)
-  @ValidateNested({ each: true })
-  @Type(() => DeviceSyncMessageEnvelopeDto)
-  messageEnvelopes!: DeviceSyncMessageEnvelopeDto[];
-
-  @IsArray()
-  @ArrayMaxSize(100)
-  @ValidateNested({ each: true })
-  @Type(() => DeviceSyncAttachmentEnvelopeDto)
-  attachmentEnvelopes!: DeviceSyncAttachmentEnvelopeDto[];
 }
 
 interface Row extends Record<string, unknown> {
@@ -617,68 +566,19 @@ export class ProfileService {
     }));
   }
 
-  async listConversationKeyVersions(actor: AuthenticatedActor): Promise<Array<Record<string, unknown>>> {
+  async listGroupKeysForDeviceSync(actor: AuthenticatedActor): Promise<Array<Record<string, unknown>>> {
     const result = await this.db.query<Row>(
-      "SELECT e.conversation_id, e.membership_version, e.epoch_id FROM conversation_key_epochs e " +
+      "SELECT e.conversation_id, e.key_id FROM conversation_keys e " +
       "JOIN conversation_members m ON m.conversation_id = e.conversation_id AND m.user_id = $1 " +
-      "JOIN conversation_key_envelopes ke ON ke.conversation_id = e.conversation_id " +
-      "AND ke.membership_version = e.membership_version AND ke.recipient_device_id = $2 " +
-      "WHERE m.member_status = 'ACTIVE' AND m.joined_membership_version <= e.membership_version " +
-      "AND (m.left_membership_version IS NULL OR m.left_membership_version > e.membership_version) " +
-      "ORDER BY e.conversation_id, e.membership_version",
+      "JOIN conversation_key_envelopes ke ON ke.key_id = e.key_id AND ke.recipient_device_id = $2 " +
+      "WHERE e.conversation_type='GROUP' AND m.member_status = 'ACTIVE' " +
+
+      "ORDER BY e.conversation_id",
       [actor.userId, actor.deviceId],
     );
     return result.rows.map((row) => ({
       conversationId: row.conversation_id,
-      membershipVersion: Number(row.membership_version),
-      epochId: row.epoch_id,
-    }));
-  }
-
-  async legacyMessageKeyPage(actor: AuthenticatedActor, afterId?: string): Promise<Array<Record<string, unknown>>> {
-    const result = await this.db.query<Row>(
-      "SELECT m.id, m.conversation_id, m.client_message_id, m.sender_device_id, m.membership_version, " +
-      "m.packet_kind, e.ephemeral_public_key, e.hkdf_salt, e.nonce, e.encrypted_content_key " +
-      "FROM encrypted_messages m " +
-      "JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = $1 " +
-      "JOIN message_key_envelopes e ON e.message_id = m.id AND e.recipient_device_id = $2 " +
-      "WHERE m.protocol_version = 1 AND ($3::uuid IS NULL OR m.id > $3::uuid) " +
-      "AND cm.member_status = 'ACTIVE' AND cm.joined_membership_version <= m.membership_version " +
-      "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > m.membership_version) " +
-      "ORDER BY m.id ASC LIMIT 100",
-      [actor.userId, actor.deviceId, afterId || null],
-    );
-    return result.rows.map((row) => ({
-      messageId: row.id,
-      conversationId: row.conversation_id,
-      clientMessageId: row.client_message_id,
-      senderDeviceId: row.sender_device_id,
-      membershipVersion: Number(row.membership_version),
-      packetKind: row.packet_kind,
-      recipientEnvelope: this.syncEnvelopeResponse(row),
-    }));
-  }
-
-  async legacyAttachmentKeyPage(actor: AuthenticatedActor, afterId?: string): Promise<Array<Record<string, unknown>>> {
-    const result = await this.db.query<Row>(
-      "SELECT a.id, a.conversation_id, a.uploader_device_id, a.membership_version, " +
-      "e.ephemeral_public_key, e.hkdf_salt, e.nonce, e.encrypted_file_key " +
-      "FROM attachments a " +
-      "JOIN conversation_members cm ON cm.conversation_id = a.conversation_id AND cm.user_id = $1 " +
-      "JOIN attachment_key_envelopes e ON e.attachment_id = a.id AND e.recipient_device_id = $2 " +
-      "WHERE a.protocol_version = 1 AND a.attachment_status = 'READY' " +
-      "AND ($3::uuid IS NULL OR a.id > $3::uuid) " +
-      "AND cm.member_status = 'ACTIVE' AND cm.joined_membership_version <= a.membership_version " +
-      "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > a.membership_version) " +
-      "ORDER BY a.id ASC LIMIT 100",
-      [actor.userId, actor.deviceId, afterId || null],
-    );
-    return result.rows.map((row) => ({
-      attachmentId: row.id,
-      conversationId: row.conversation_id,
-      uploaderDeviceId: row.uploader_device_id,
-      membershipVersion: Number(row.membership_version),
-      recipientEnvelope: this.syncEnvelopeResponse(row, "encrypted_file_key"),
+      keyId: row.key_id,
     }));
   }
 
@@ -719,118 +619,33 @@ export class ProfileService {
         [switchResult.rows[0].id],
       );
       const expectedResult = await client.query<Row>(
-        "SELECT e.conversation_id, e.membership_version, e.epoch_id FROM conversation_key_epochs e " +
+        "SELECT e.conversation_id, e.key_id FROM conversation_keys e " +
         "JOIN conversation_members m ON m.conversation_id = e.conversation_id AND m.user_id = $1 " +
-        "WHERE m.member_status = 'ACTIVE' AND m.joined_membership_version <= e.membership_version " +
-        "AND (m.left_membership_version IS NULL OR m.left_membership_version > e.membership_version) " +
-        "ORDER BY e.conversation_id, e.membership_version",
+        "WHERE e.conversation_type='GROUP' AND m.member_status = 'ACTIVE' " +
+
+        "ORDER BY e.conversation_id",
         [actor.userId],
       );
-      const expected = new Map(expectedResult.rows.map((row) => [
-        String(row.conversation_id) + ":" + Number(row.membership_version),
-        String(row.epoch_id),
-      ]));
+      const expected = new Map(expectedResult.rows.map((row) => [String(row.key_id), row]));
       const supplied = request.conversationKeys || [];
-      const seen = new Set<string>();
       if (supplied.length !== expected.size) {
-        throw badRequest("DEVICE_SYNC_KEYS_INCOMPLETE", "Device sync must include every conversation key version.");
+        throw badRequest("DEVICE_SYNC_KEYS_INCOMPLETE", "Device sync must include each authorized group key.");
       }
       for (const item of supplied) {
-        const conversationId = item.conversationId.toLowerCase();
-        const key = conversationId + ":" + item.membershipVersion;
-        if (seen.has(key) || expected.get(key) !== item.epochId.toLowerCase()) {
-          throw badRequest("DEVICE_SYNC_KEYS_INVALID", "Device sync keys do not match the required conversation key versions.");
+        const keyId = item.keyId.toLowerCase();
+        const row = expected.get(keyId);
+        if (!row || row.conversation_id !== item.conversationId.toLowerCase()) {
+          throw badRequest("DEVICE_SYNC_KEYS_INVALID", "Device sync keys do not match the authorized group keys.");
         }
-        seen.add(key);
-        const ephemeral = decodeBase64Url(item.ephemeralPublicKey, 2048, "ephemeralPublicKey");
-        const salt = decodeExact(item.hkdfSalt, 32, "hkdfSalt");
-        const nonce = decodeExact(item.nonce, 12, "nonce");
-        const encryptedKey = decodeBase64Url(item.encryptedContentKey, 128, "encryptedContentKey");
-        if (encryptedKey.length !== 48) {
-          throw badRequest("DEVICE_SYNC_KEY_ENVELOPE_INVALID", "The device sync key envelope is invalid.");
-        }
+        expected.delete(keyId);
         await client.query(
-          "INSERT INTO conversation_key_envelopes (conversation_id, membership_version, recipient_device_id, " +
-          "sender_device_id, ephemeral_public_key, hkdf_salt, nonce, encrypted_conversation_key, created_at) " +
-          "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now()) " +
-          "ON CONFLICT (conversation_id, membership_version, recipient_device_id) DO UPDATE SET " +
-          "sender_device_id = EXCLUDED.sender_device_id, ephemeral_public_key = EXCLUDED.ephemeral_public_key, " +
-          "hkdf_salt = EXCLUDED.hkdf_salt, nonce = EXCLUDED.nonce, " +
-          "encrypted_conversation_key = EXCLUDED.encrypted_conversation_key, created_at = EXCLUDED.created_at",
-          [conversationId, item.membershipVersion, deviceId, actor.deviceId, ephemeral, salt, nonce, encryptedKey],
+          "INSERT INTO conversation_key_envelopes(key_id,recipient_device_id,sender_device_id,hkdf_salt,nonce,encrypted_conversation_key) " +
+          "VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT(key_id,recipient_device_id) DO UPDATE SET " +
+          "sender_device_id=EXCLUDED.sender_device_id,hkdf_salt=EXCLUDED.hkdf_salt," +
+          "nonce=EXCLUDED.nonce,encrypted_conversation_key=EXCLUDED.encrypted_conversation_key",
+          [keyId, deviceId, actor.deviceId, ...groupEnvelopeFields(item)],
         );
-      }
-    });
-  }
-
-  async saveLegacyDeviceSyncEnvelopes(
-    actor: AuthenticatedActor,
-    deviceId: string,
-    request: DeviceSyncLegacyEnvelopeBatchDto,
-  ): Promise<void> {
-    if (deviceId === actor.deviceId) throw badRequest("DEVICE_SYNC_TARGET_IS_CURRENT", "The current device cannot be its own sync target.");
-    const messageEnvelopes = request.messageEnvelopes || [];
-    const attachmentEnvelopes = request.attachmentEnvelopes || [];
-    if (new Set(messageEnvelopes.map((item) => item.messageId.toLowerCase())).size !== messageEnvelopes.length ||
-        new Set(attachmentEnvelopes.map((item) => item.attachmentId.toLowerCase())).size !== attachmentEnvelopes.length) {
-      throw badRequest("DEVICE_SYNC_DUPLICATE_LEGACY_KEY", "Each legacy key can be transferred only once per batch.");
-    }
-    await this.db.tx(async (client) => {
-      await this.requireQrDeviceSyncAuthorization(client, actor, deviceId);
-      const target = await client.query(
-        "SELECT id FROM devices WHERE id = $1 AND user_id = $2 AND device_status = 'PENDING_SYNC' FOR UPDATE",
-        [deviceId, actor.userId],
-      );
-      if (!target.rowCount) throw notFound("PENDING_DEVICE_NOT_FOUND");
-      const switchRequest = await client.query(
-        "SELECT id FROM device_switch_requests WHERE user_id = $1 AND source_device_id = $2 " +
-        "AND target_device_id = $3 AND status = 'TRANSFERRING_KEYS' FOR UPDATE",
-        [actor.userId, actor.deviceId, deviceId],
-      );
-      if (!switchRequest.rowCount) throw notFound("DEVICE_SWITCH_REQUEST_NOT_FOUND");
-      for (const item of messageEnvelopes) {
-        const messageId = item.messageId.toLowerCase();
-        const allowed = await client.query(
-          "SELECT 1 FROM encrypted_messages m " +
-          "JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = $2 " +
-          "JOIN message_key_envelopes source ON source.message_id = m.id AND source.recipient_device_id = $3 " +
-          "WHERE m.id = $1 AND m.protocol_version = 1 " +
-          "AND cm.member_status = 'ACTIVE' AND cm.joined_membership_version <= m.membership_version " +
-          "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > m.membership_version)",
-          [messageId, actor.userId, actor.deviceId],
-        );
-        if (!allowed.rowCount) throw forbidden("LEGACY_MESSAGE_KEY_SYNC_DENIED");
-        const envelope = this.decodeSyncEnvelope(item);
-        await client.query(
-          "INSERT INTO message_key_envelopes (id, message_id, recipient_device_id, ephemeral_public_key, " +
-          "hkdf_salt, nonce, encrypted_content_key, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, now()) " +
-          "ON CONFLICT (message_id, recipient_device_id) DO UPDATE SET " +
-          "ephemeral_public_key = EXCLUDED.ephemeral_public_key, hkdf_salt = EXCLUDED.hkdf_salt, " +
-          "nonce = EXCLUDED.nonce, encrypted_content_key = EXCLUDED.encrypted_content_key, created_at = EXCLUDED.created_at",
-          [randomUUID(), messageId, deviceId, envelope.ephemeral, envelope.salt, envelope.nonce, envelope.key],
-        );
-      }
-      for (const item of attachmentEnvelopes) {
-        const attachmentId = item.attachmentId.toLowerCase();
-        const allowed = await client.query(
-          "SELECT 1 FROM attachments a " +
-          "JOIN conversation_members cm ON cm.conversation_id = a.conversation_id AND cm.user_id = $2 " +
-          "JOIN attachment_key_envelopes source ON source.attachment_id = a.id AND source.recipient_device_id = $3 " +
-          "WHERE a.id = $1 AND a.protocol_version = 1 AND a.attachment_status = 'READY' " +
-          "AND cm.member_status = 'ACTIVE' AND cm.joined_membership_version <= a.membership_version " +
-          "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > a.membership_version)",
-          [attachmentId, actor.userId, actor.deviceId],
-        );
-        if (!allowed.rowCount) throw forbidden("LEGACY_ATTACHMENT_KEY_SYNC_DENIED");
-        const envelope = this.decodeSyncEnvelope(item);
-        await client.query(
-          "INSERT INTO attachment_key_envelopes (id, attachment_id, recipient_device_id, ephemeral_public_key, " +
-          "hkdf_salt, nonce, encrypted_file_key, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, now()) " +
-          "ON CONFLICT (attachment_id, recipient_device_id) DO UPDATE SET " +
-          "ephemeral_public_key = EXCLUDED.ephemeral_public_key, hkdf_salt = EXCLUDED.hkdf_salt, " +
-          "nonce = EXCLUDED.nonce, encrypted_file_key = EXCLUDED.encrypted_file_key, created_at = EXCLUDED.created_at",
-          [randomUUID(), attachmentId, deviceId, envelope.ephemeral, envelope.salt, envelope.nonce, envelope.key],
-        );
+        await client.query("DELETE FROM conversation_key_acks WHERE key_id=$1 AND device_id=$2", [keyId,deviceId]);
       }
     });
   }
@@ -1005,111 +820,23 @@ export class ProfileService {
     return normalized;
   }
 
-  private async requireSourceDeviceKeyCoverage(
-    client: SqlClient,
-    actor: AuthenticatedActor,
-  ): Promise<void> {
-    const epochs = await client.query<{ expected: string; available: string }>(
-      "SELECT count(*)::text AS expected, count(source.recipient_device_id)::text AS available " +
-      "FROM conversation_key_epochs e " +
-      "JOIN conversation_members cm ON cm.conversation_id = e.conversation_id AND cm.user_id = $1 " +
-      "LEFT JOIN conversation_key_envelopes source ON source.conversation_id = e.conversation_id " +
-      "AND source.membership_version = e.membership_version AND source.recipient_device_id = $2 " +
-      "WHERE cm.member_status = 'ACTIVE' AND cm.joined_membership_version <= e.membership_version " +
-      "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > e.membership_version)",
-      [actor.userId, actor.deviceId],
-    );
-    const messages = await client.query<{ expected: string; available: string }>(
-      "SELECT count(*)::text AS expected, count(source.message_id)::text AS available " +
-      "FROM encrypted_messages m " +
-      "JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = $1 " +
-      "LEFT JOIN message_key_envelopes source ON source.message_id = m.id AND source.recipient_device_id = $2 " +
-      "WHERE m.protocol_version = 1 AND cm.member_status = 'ACTIVE' " +
-      "AND cm.joined_membership_version <= m.membership_version " +
-      "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > m.membership_version)",
-      [actor.userId, actor.deviceId],
-    );
-    const attachments = await client.query<{ expected: string; available: string }>(
-      "SELECT count(*)::text AS expected, count(source.attachment_id)::text AS available " +
-      "FROM attachments a " +
-      "JOIN conversation_members cm ON cm.conversation_id = a.conversation_id AND cm.user_id = $1 " +
-      "LEFT JOIN attachment_key_envelopes source ON source.attachment_id = a.id AND source.recipient_device_id = $2 " +
-      "WHERE a.protocol_version = 1 AND a.attachment_status = 'READY' AND cm.member_status = 'ACTIVE' " +
-      "AND cm.joined_membership_version <= a.membership_version " +
-      "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > a.membership_version)",
-      [actor.userId, actor.deviceId],
-    );
-    const complete = [epochs.rows[0], messages.rows[0], attachments.rows[0]]
-      .every((row) => row && row.expected === row.available);
-    if (!complete) {
-      throw conflict("DEVICE_SYNC_SOURCE_KEYS_INCOMPLETE",
-        "Thiết bị hiện tại không giữ đủ khóa lịch sử. Hãy dùng thiết bị đang giữ các khóa còn thiếu.");
-    }
+  private async requireSourceDeviceKeyCoverage(client: SqlClient, actor: AuthenticatedActor): Promise<void> {
+    await this.requireGroupEnvelopeCoverage(client, actor.userId, actor.deviceId, "DEVICE_SYNC_SOURCE_KEYS_INCOMPLETE");
   }
 
   private async requireCompleteDeviceSync(client: SqlClient, actor: AuthenticatedActor, deviceId: string): Promise<void> {
-    const epochs = await client.query<{ expected: string; transferred: string }>(
-      "SELECT count(*)::text AS expected, count(target.recipient_device_id)::text AS transferred " +
-      "FROM conversation_key_epochs e " +
-      "JOIN conversation_members cm ON cm.conversation_id = e.conversation_id AND cm.user_id = $1 " +
-      "LEFT JOIN conversation_key_envelopes target ON target.conversation_id = e.conversation_id " +
-      "AND target.membership_version = e.membership_version AND target.recipient_device_id = $2 " +
-      "WHERE cm.member_status = 'ACTIVE' AND cm.joined_membership_version <= e.membership_version " +
-      "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > e.membership_version)",
-      [actor.userId, deviceId],
-    );
-    const messageKeys = await client.query<{ expected: string; transferred: string }>(
-      "SELECT count(*)::text AS expected, count(target.message_id)::text AS transferred " +
-      "FROM encrypted_messages m " +
-      "JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = $1 " +
-      "LEFT JOIN message_key_envelopes target ON target.message_id = m.id AND target.recipient_device_id = $2 " +
-      "WHERE m.protocol_version = 1 AND cm.member_status = 'ACTIVE' " +
-      "AND cm.joined_membership_version <= m.membership_version " +
-      "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > m.membership_version)",
-      [actor.userId, deviceId],
-    );
-    const attachmentKeys = await client.query<{ expected: string; transferred: string }>(
-      "SELECT count(*)::text AS expected, count(target.attachment_id)::text AS transferred " +
-      "FROM attachments a " +
-      "JOIN conversation_members cm ON cm.conversation_id = a.conversation_id AND cm.user_id = $1 " +
-      "LEFT JOIN attachment_key_envelopes target ON target.attachment_id = a.id AND target.recipient_device_id = $2 " +
-      "WHERE a.protocol_version = 1 AND a.attachment_status = 'READY' AND cm.member_status = 'ACTIVE' " +
-      "AND cm.joined_membership_version <= a.membership_version " +
-      "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > a.membership_version)",
-      [actor.userId, deviceId],
-    );
-    const epochsExpected = Number(epochs.rows[0]?.expected || 0);
-    const epochsTransferred = Number(epochs.rows[0]?.transferred || 0);
-    const messagesExpected = Number(messageKeys.rows[0]?.expected || 0);
-    const messagesTransferred = Number(messageKeys.rows[0]?.transferred || 0);
-    const attachmentsExpected = Number(attachmentKeys.rows[0]?.expected || 0);
-    const attachmentsTransferred = Number(attachmentKeys.rows[0]?.transferred || 0);
-    if (epochsExpected !== epochsTransferred || messagesExpected !== messagesTransferred ||
-        attachmentsExpected !== attachmentsTransferred) {
-      throw conflict("DEVICE_SYNC_KEYS_INCOMPLETE", "The device must receive all authorized conversation and legacy message keys before activation.");
-    }
+    await this.requireGroupEnvelopeCoverage(client, actor.userId, deviceId, "DEVICE_SYNC_KEYS_INCOMPLETE");
   }
 
-  private decodeSyncEnvelope(envelope: DeviceSyncEnvelopeFieldsDto): {
-    ephemeral: Buffer; salt: Buffer; nonce: Buffer; key: Buffer;
-  } {
-    const ephemeral = decodeBase64Url(envelope.ephemeralPublicKey, 2048, "ephemeralPublicKey");
-    const salt = decodeExact(envelope.hkdfSalt, 32, "hkdfSalt");
-    const nonce = decodeExact(envelope.nonce, 12, "envelopeNonce");
-    const key = decodeBase64Url(envelope.encryptedContentKey, 128, "encryptedContentKey");
-    if (key.length !== 48) {
-      throw badRequest("DEVICE_SYNC_KEY_ENVELOPE_INVALID", "The device sync key envelope is invalid.");
-    }
-    return { ephemeral, salt, nonce, key };
-  }
-
-  private syncEnvelopeResponse(row: Row, encryptedKeyColumn = "encrypted_content_key"): Record<string, string> {
-    return {
-      ephemeralPublicKey: Buffer.from(row.ephemeral_public_key as Buffer).toString("base64url"),
-      hkdfSalt: Buffer.from(row.hkdf_salt as Buffer).toString("base64url"),
-      nonce: Buffer.from(row.nonce as Buffer).toString("base64url"),
-      encryptedContentKey: Buffer.from(row[encryptedKeyColumn] as Buffer).toString("base64url"),
-    };
+  private async requireGroupEnvelopeCoverage(client: SqlClient, userId: string, deviceId: string, code: string): Promise<void> {
+    const missing = await client.query(
+      "SELECT 1 FROM conversation_keys e " +
+      "JOIN conversation_members m ON m.conversation_id=e.conversation_id AND m.user_id=$1 " +
+      "LEFT JOIN conversation_key_envelopes k ON k.key_id=e.key_id AND k.recipient_device_id=$2 " +
+      "WHERE e.conversation_type='GROUP' AND m.member_status='ACTIVE' " +
+      "AND k.recipient_device_id IS NULL LIMIT 1", [userId, deviceId],
+    );
+    if (missing.rowCount) throw conflict(code, "Thi\u1ebft b\u1ecb ch\u01b0a nh\u1eadn \u0111\u1ee7 kh\xf3a nh\xf3m.");
   }
 
   private positiveInteger(name: string, fallback: number): number {
@@ -1209,17 +936,11 @@ export class ProfileController {
     @Param("deviceId", new ParseUUIDPipe({ version: "4" })) deviceId: string,
     @Body() body: ApproveDeviceSyncDto,
   ): Promise<void> {
+    requireChatFields(request.body, ["conversationKeys"]);
+    for (const key of request.body.conversationKeys) {
+      requireChatFields(key, ["conversationId", "keyId", "hkdfSalt", "nonce", "encryptedContentKey"]);
+    }
     return this.profiles.approveDeviceSync(requestActor(request), deviceId.toLowerCase(), body);
-  }
-
-  @Post("me/devices/:deviceId/sync-legacy-keys")
-  @HttpCode(HttpStatus.NO_CONTENT)
-  syncLegacyDeviceKeys(
-    @Req() request: Request,
-    @Param("deviceId", new ParseUUIDPipe({ version: "4" })) deviceId: string,
-    @Body() body: DeviceSyncLegacyEnvelopeBatchDto,
-  ): Promise<void> {
-    return this.profiles.saveLegacyDeviceSyncEnvelopes(requestActor(request), deviceId.toLowerCase(), body);
   }
 
   @Post("me/devices/:deviceId/complete-sync")
@@ -1240,33 +961,9 @@ export class ProfileController {
     return this.profiles.rejectDeviceSync(requestActor(request), deviceId.toLowerCase());
   }
 
-  @Get("me/key-sync-versions")
-  keySyncVersions(@Req() request: Request): Promise<Array<Record<string, unknown>>> {
-    return this.profiles.listConversationKeyVersions(requestActor(request));
-  }
-
-  @Get("me/key-sync/legacy-messages")
-  legacyMessageKeyPage(
-    @Req() request: Request,
-    @Query("afterId") afterId: string | undefined,
-  ): Promise<Array<Record<string, unknown>>> {
-    const cursor = afterId?.trim().toLowerCase();
-    if (cursor && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(cursor)) {
-      throw badRequest("VALIDATION_FAILED", "The request is invalid.");
-    }
-    return this.profiles.legacyMessageKeyPage(requestActor(request), cursor);
-  }
-
-  @Get("me/key-sync/legacy-attachments")
-  legacyAttachmentKeyPage(
-    @Req() request: Request,
-    @Query("afterId") afterId: string | undefined,
-  ): Promise<Array<Record<string, unknown>>> {
-    const cursor = afterId?.trim().toLowerCase();
-    if (cursor && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(cursor)) {
-      throw badRequest("VALIDATION_FAILED", "The request is invalid.");
-    }
-    return this.profiles.legacyAttachmentKeyPage(requestActor(request), cursor);
+  @Get("me/device-sync/group-keys")
+  groupKeysForDeviceSync(@Req() request: Request): Promise<Array<Record<string, unknown>>> {
+    return this.profiles.listGroupKeysForDeviceSync(requestActor(request));
   }
 
   @Put("me/avatar")

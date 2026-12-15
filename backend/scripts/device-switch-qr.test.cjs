@@ -23,7 +23,11 @@ const { EmailOtpOutboxWorker } = require("../src/otp-outbox.ts");
 const { encryptTotpSecret } = require("../src/totp.ts");
 const { ProfileService } = require("../src/profiles.ts");
 
+const { isolatedDatabaseConfig, chatMigrations, applyChatMigration } = require("./chat-test-database.cjs");
+
 function localDatabaseConfig() {
+  const isolated = isolatedDatabaseConfig();
+  if (isolated) return isolated;
   const env = dotenv.parse(fs.readFileSync(path.join(__dirname, "../.env")));
   const url = new URL((env.CHATAPP_DB_URL || "jdbc:postgresql://localhost:5434/chatapp").replace(/^jdbc:/, ""));
   if (!["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
@@ -64,18 +68,9 @@ test("OTP-gated QR authorization binds a single source session and target reques
     await client.query(`CREATE SCHEMA "${schema}"`);
     await client.query(`SET LOCAL search_path TO "${schema}"`);
     assert.equal((await client.query("SELECT current_schema() AS name")).rows[0].name, schema);
-    for (const file of ["V1__initial_schema.sql", "V2__verified_email_and_phone_login.sql",
-      "V3__expand_account_status_for_email_verification.sql", "V4__profile_metadata_avatar_and_multi_device.sql",
-      "V5__six_digit_password_reset_codes.sql", "V6__durable_email_otp_outbox.sql",
-      "V7__conversation_key_epochs_and_device_approval.sql", "V8__device_approximate_location.sql",
-      "V9__authenticator_mfa.sql", "V10__single_device_switch_policy.sql",
-      "V14__account_ecdh_key_and_qr_device_switch.sql", "V15__device_push_tokens.sql",
-      "V20__pending_registration_without_device.sql"]) {
-      let sql = fs.readFileSync(path.join(__dirname, "../src/main/resources/db/migration", file), "utf8");
-      // V10's historical reset is intentionally not executed, even in the isolated test schema.
-      if (file.startsWith("V10")) sql = sql.replace("TRUNCATE TABLE user_accounts CASCADE;", "");
-      await client.query(sql);
-    }
+    const migrations = chatMigrations();
+    const qrMigration = migrations.indexOf("V22__device_switch_qr_authorization.sql");
+    for (const file of migrations.slice(0, qrMigration)) await applyChatMigration(client, file);
     await client.query("INSERT INTO user_accounts(id,email,handle,display_name,password_hash,account_status) " +
       "VALUES($1,'switch@fixture.invalid','switchfixture','Fixture','fixture','ACTIVE')", [user]);
     for (const [id, status] of [[source, "ACTIVE"], [target, "PENDING_SYNC"]]) {
@@ -89,7 +84,8 @@ test("OTP-gated QR authorization binds a single source session and target reques
       [id, user, source, crypto.randomBytes(32), crypto.randomBytes(32)]);
     }
     // Apply V22 to a populated prior schema and check the account survives.
-    await client.query(fs.readFileSync(path.join(__dirname, "../src/main/resources/db/migration/V22__device_switch_qr_authorization.sql"), "utf8"));
+    await applyChatMigration(client, migrations[qrMigration]);
+    for (const file of migrations.slice(qrMigration + 1)) await applyChatMigration(client, file, schema + "_archive");
     assert.equal((await client.query("SELECT count(*)::int AS n FROM user_accounts")).rows[0].n, 1);
     const db = { query: (...args) => client.query(...args), tx: callback => callback(client) };
     const auth = new AuthService(db);
@@ -175,8 +171,6 @@ test("OTP-gated QR authorization binds a single source session and target reques
       [emailChallenge.challengeId]);
     assert.equal((await auth.sourceDeviceSwitchQrStatus(actor, emailChallenge.challengeId)).requestId, requestId);
     await profiles.approveDeviceSync(actor, target, { conversationKeys: [] });
-    await assert.rejects(profiles.saveLegacyDeviceSyncEnvelopes({ ...actor, sessionId: otherSessionId }, target,
-      { messageEnvelopes: [], attachmentEnvelopes: [] }), rejected("DEVICE_SWITCH_REQUEST_NOT_FOUND"));
     await assert.rejects(profiles.completeDeviceSync({ ...actor, sessionId: otherSessionId }, target),
       rejected("DEVICE_SWITCH_REQUEST_NOT_FOUND"));
     await profiles.completeDeviceSync(actor, target);
@@ -269,33 +263,42 @@ test("OTP-gated QR authorization binds a single source session and target reques
 
     // Reproduce a transferred history with one missing target acknowledgement.
     // Source and target already have both encrypted key envelopes.
-    const conversations = [crypto.randomUUID(), crypto.randomUUID()];
-    for (const [index, conversationId] of conversations.entries()) {
-      const peer = crypto.randomUUID();
-      await client.query("INSERT INTO user_accounts(id,email,handle,display_name,password_hash,account_status) " +
-        "VALUES($1,$2,$3,'Fixture','fixture','ACTIVE')", [peer, `switch-peer-${index}@fixture.invalid`, `switchpeer${index}`]);
-      await client.query("INSERT INTO conversations(id,conversation_type,owner_user_id,direct_user_low_id,direct_user_high_id) " +
-        "VALUES($1,'DIRECT',$2,LEAST($2::uuid,$3::uuid),GREATEST($2::uuid,$3::uuid))", [conversationId, user, peer]);
-      await client.query("INSERT INTO conversation_members(conversation_id,user_id,member_role,joined_membership_version) " +
-        "VALUES($1,$2,'MEMBER',1)", [conversationId, user]);
-      await client.query("INSERT INTO conversation_key_epochs(conversation_id,membership_version,epoch_id,created_by_device_id) " +
-        "VALUES($1,1,$2,$3)", [conversationId, crypto.randomUUID(), source]);
+    const groupKeys = [crypto.randomUUID(), crypto.randomUUID()];
+    for (const keyId of groupKeys) {
+      const groupId = crypto.randomUUID();
+      await client.query("INSERT INTO conversations(id,conversation_type,title,owner_user_id) " +
+        "VALUES($1,'GROUP','Switch fixture',$2)", [groupId, user]);
+      await client.query("INSERT INTO conversation_members(conversation_id,user_id,member_role) " +
+        "VALUES($1,$2,'OWNER')", [groupId, user]);
+      await client.query("INSERT INTO conversation_keys(conversation_id,conversation_type,key_id,created_by_device_id) " +
+        "VALUES($1,'GROUP',$2,$3)", [groupId, keyId, source]);
+      await client.query("UPDATE conversations SET active_key_id=$2 WHERE id=$1", [groupId, keyId]);
       for (const recipient of [source, target]) {
-        await client.query("INSERT INTO conversation_key_envelopes(conversation_id,membership_version,recipient_device_id," +
-          "sender_device_id,ephemeral_public_key,hkdf_salt,nonce,encrypted_conversation_key) " +
-          "VALUES($1,1,$2,$3,$4,$4,$4,$4)", [conversationId, recipient, source, Buffer.from("fixture")]);
+        await client.query("INSERT INTO conversation_key_envelopes(key_id,recipient_device_id,sender_device_id," +
+          "hkdf_salt,nonce,encrypted_conversation_key) VALUES($1,$2,$3,$4,$5,$6)",
+        [keyId, recipient, source, crypto.randomBytes(32), crypto.randomBytes(12), crypto.randomBytes(32)]);
       }
-      if (index === 0) await client.query("INSERT INTO conversation_key_acks(conversation_id,membership_version,device_id) " +
-        "VALUES($1,1,$2)", [conversationId, target]);
     }
+    await client.query("INSERT INTO conversation_key_acks(key_id,device_id) VALUES($1,$2)", [groupKeys[0], target]);
+
+    // A direct context carries public parameters only and does not require a transferred envelope.
+    const peer = crypto.randomUUID(), directId = crypto.randomUUID();
+    await client.query("INSERT INTO user_accounts(id,email,handle,display_name,password_hash,account_status) " +
+      "VALUES($1,'switch-peer@fixture.invalid','switchpeer','Fixture','fixture','ACTIVE')", [peer]);
+    await client.query("INSERT INTO conversations(id,conversation_type,owner_user_id,direct_user_low_id,direct_user_high_id) " +
+      "VALUES($1,'DIRECT',$2,LEAST($2::uuid,$3::uuid),GREATEST($2::uuid,$3::uuid))", [directId, user, peer]);
+    await client.query("INSERT INTO conversation_members(conversation_id,user_id,member_role) " +
+      "VALUES($1,$2,'MEMBER')", [directId, user]);
+    await client.query("INSERT INTO conversation_keys(conversation_id,conversation_type,key_id,created_by_device_id," +
+      "direct_salt,direct_accounts) VALUES($1,'DIRECT',$2,$3,$4,'[]')",
+    [directId, crypto.randomUUID(), source, crypto.randomBytes(32)]);
     await profiles.completeDeviceSync(actor, target);
     await assert.rejects(auth.completeDeviceSwitch(lastTargetActor, { history: [] }),
       rejected("DEVICE_SWITCH_KEYS_INCOMPLETE"));
     const waitingDevices = await client.query("SELECT id,device_status FROM devices WHERE id=ANY($1::uuid[])", [[source, target]]);
     assert.equal(waitingDevices.rows.find(row => row.id === source).device_status, "ACTIVE");
     assert.equal(waitingDevices.rows.find(row => row.id === target).device_status, "PENDING_SYNC");
-    await client.query("INSERT INTO conversation_key_acks(conversation_id,membership_version,device_id) VALUES($1,1,$2)",
-      [conversations[1], target]);
+    await client.query("INSERT INTO conversation_key_acks(key_id,device_id) VALUES($1,$2)", [groupKeys[1], target]);
     const switched = await auth.completeDeviceSwitch(lastTargetActor, { history: [] });
     assert.equal(switched.userId, user);
     assert.equal(switched.deviceId, target);

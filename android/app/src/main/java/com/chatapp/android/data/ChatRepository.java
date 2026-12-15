@@ -283,7 +283,7 @@ public final class ChatRepository implements AutoCloseable {
 
     private void markOutboxSendFailed(String accountId, String messageId, Exception failure) {
         String code = failure instanceof ApiClient.ApiFailure apiFailure ? apiFailure.code() : "SEND_FAILED";
-        boolean staleKey = "MEMBERSHIP_VERSION_STALE".equals(code)
+        boolean staleKey = "CHAT_KEY_CHANGED".equals(code) || "CHAT_NONCE_NOT_RESERVED".equals(code)
                 || "CONVERSATION_KEYS_NOT_READY".equals(code);
         try {
             localStore.database().messageOutboxDao().updateStateAndRetryAt(accountId, messageId,
@@ -412,8 +412,8 @@ public final class ChatRepository implements AutoCloseable {
         });
     }
 
-    /** Force-refreshes conversation metadata and latest encrypted previews without loading history. */
-    public void syncConversations(String accountId, Callback<Void> callback) {
+    /** Forces a refresh and returns the saved snapshot, or null if superseded by a newer request. */
+    public void syncConversations(String accountId, Callback<List<Models.Conversation>> callback) {
         syncCoordinator.syncConversations(accountId, callback);
     }
 
@@ -487,7 +487,7 @@ public final class ChatRepository implements AutoCloseable {
                 // A first message can create a direct conversation while the recipient is offline.
                 // Refresh metadata first so the new chat appears before its encrypted page is saved.
                 syncConversations(accountId, new Callback<>() {
-                    @Override public void onSuccess(Void ignored) {
+                    @Override public void onSuccess(List<Models.Conversation> ignored) {
                         syncConversation(accountId, conversationId, null);
                     }
 

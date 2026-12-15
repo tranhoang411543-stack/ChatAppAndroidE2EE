@@ -11,19 +11,16 @@ import com.chatapp.android.crypto.Base64Url;
 import com.chatapp.android.crypto.ConversationKeyManager;
 import com.chatapp.android.crypto.DeviceIdentityManager;
 import com.chatapp.android.crypto.DeviceTrustStore;
-import com.chatapp.android.crypto.FriendshipKeyManager;
 import com.chatapp.android.crypto.MessageCrypto;
 import com.chatapp.android.model.Models;
 import com.chatapp.android.model.Session;
 import com.chatapp.android.network.ApiClient;
 import com.chatapp.android.storage.ConversationKeyStore;
-import com.chatapp.android.storage.FriendshipKeyStore;
 import com.chatapp.android.storage.SecureSessionStore;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.net.URI;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.security.MessageDigest;
@@ -37,8 +34,6 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -51,7 +46,6 @@ public final class DemoSeedInstrumentation extends Instrumentation {
     private Session session;
     private DeviceIdentityManager.DeviceIdentity identity;
     private ConversationKeyManager conversationKeys;
-    private FriendshipKeyManager friendshipKeys;
     private JSONArray dialogues;
 
     @Override public void onCreate(Bundle arguments) {
@@ -90,16 +84,14 @@ public final class DemoSeedInstrumentation extends Instrumentation {
                 throw new IllegalStateException("The account encryption key is unavailable on this device.");
             }
             DeviceTrustStore trust = new DeviceTrustStore(context);
-            conversationKeys = new ConversationKeyManager(api, identities, trust, new ConversationKeyStore(context));
-            friendshipKeys = new FriendshipKeyManager(api, identities, accounts, trust,
-                    new FriendshipKeyStore(context), conversationKeys);
+            conversationKeys = new ConversationKeyManager(context, api, identities, accounts, trust, new ConversationKeyStore(context));
             dialogues = new JSONArray(new String(assetBytes("demo_seed_dialogues.json"), StandardCharsets.UTF_8));
             if (dialogues.length() == 0) throw new IllegalStateException("Demo conversations are unavailable.");
             String mode = required("mode");
             if ("accept".equals(mode)) acceptFriends(parseIds(required("ids")));
             else if ("request".equals(mode)) sendFriendRequests(parseIds(required("ids")));
             else if ("send".equals(mode)) sendReplies(parseIds(required("ids")), Integer.parseInt(required("count")));
-            else if ("check".equals(mode)) verifyNodeInterop();
+            else if ("check".equals(mode)) verifyNodeInterop(getContext());
             else throw new IllegalArgumentException("Unsupported demo action.");
             report.putString("status", "PASS");
             report.putString("stream", "PASS: local demo action completed.\n");
@@ -124,7 +116,7 @@ public final class DemoSeedInstrumentation extends Instrumentation {
         }
     }
 
-    private static void verifyExistingDeviceKeys(Context context, UUID deviceId) throws Exception {
+    static void verifyExistingDeviceKeys(Context context, UUID deviceId) throws Exception {
         String stored = context.getSharedPreferences("chatapp_device_identity", Context.MODE_PRIVATE)
                 .getString("device_id", null);
         KeyStore keyStore = KeyStore.getInstance("AndroidKeyStore");
@@ -136,44 +128,8 @@ public final class DemoSeedInstrumentation extends Instrumentation {
         }
     }
 
-    static void verifyNodeInterop() throws Exception {
-        try {
-            ApiClient.class.getMethod("friendAction", UUID.class, String.class, String.class, ApiClient.Callback.class);
-            ApiClient.class.getMethod("initiateAttachment", UUID.class, UUID.class, long.class, long.class, int.class,
-                    String.class, int.class, List.class, String.class, ApiClient.Callback.class);
-            ApiClient.class.getMethod("uploadAttachmentChunk", UUID.class, int.class, String.class, byte[].class,
-                    String.class, ApiClient.Callback.class);
-            ApiClient.class.getMethod("finalizeAttachment", UUID.class, String.class, ApiClient.Callback.class);
-            ApiClient.class.getMethod("attachmentManifest", UUID.class, String.class, ApiClient.Callback.class);
-            ApiClient.class.getMethod("sendOutboxMessage", String.class, UUID.class, MessageCrypto.EncryptedPacket.class,
-                    List.class, ApiClient.Callback.class);
-        } catch (NoSuchMethodException staleApp) {
-            throw new IllegalStateException("Cần cập nhật ứng dụng debug trên thiết bị trước khi tạo dữ liệu mẫu.");
-        }
-        byte[] root = Base64Url.decode("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8");
-        UUID conversation = UUID.fromString("11111111-1111-4111-8111-111111111111");
-        UUID sender = UUID.fromString("22222222-2222-4222-8222-222222222222");
-        UUID message = UUID.fromString("33333333-3333-4333-8333-333333333333");
-        try {
-            String group = MessageCrypto.decryptConversationPayload(root, conversation, sender, message, 1, "TEXT",
-                    "AgICAgICAgICAgIC", "26unvaTAY8Y5p1K301zfTo42veP_Jyq3zsutKy-6VZuPMjG6ZXiD");
-            String direct = MessageCrypto.decryptDirectConversationPayload(root, conversation, sender, message, 1, "TEXT",
-                    "AwMDAwMDAwMDAwMD", "c6LVmTFfw57yyAEDHVX1Nw854x6aywoSkL_0ADoepGmXEvLStSpL");
-            if (!"Mã hóa tương thích".equals(group) || !group.equals(direct)) {
-                throw new IllegalStateException("Demo encryption is incompatible with the Android app.");
-            }
-            UUID attachment = ownAttachmentId(conversation, 1);
-            if (!"52c0ca89-147c-413c-a563-98ef90031aca".equals(attachment.toString())) {
-                throw new IllegalStateException("Demo attachment identity is incompatible with the script.");
-            }
-            byte[] wire = attachmentWire(conversation, 1, attachment, root,
-                    "synthetic-demo-attachment".getBytes(StandardCharsets.UTF_8));
-            if (!"_x7vnTrD_pQUeprTuWTC74yxNj6FfyG2CgxutyPE-dRx4f7REG7zgYvnkywELdK4tWaF0aQ".equals(Base64Url.encode(wire))) {
-                throw new IllegalStateException("Demo attachment encryption is incompatible with the script.");
-            }
-        } finally {
-            Arrays.fill(root, (byte) 0);
-        }
+    static void verifyNodeInterop(Context context) throws Exception {
+        UnifiedChatFixture.verify(context);
     }
 
     private void acceptFriends(List<UUID> ids) throws Exception {
@@ -190,8 +146,6 @@ public final class DemoSeedInstrumentation extends Instrumentation {
                 if (!incoming.contains(id)) throw new IllegalStateException("A demo friend request is missing.");
                 DemoSeedInstrumentation.<Void>request(callback -> api.friendAction(id, "accept", session.userId().toString(), callback));
             }
-            byte[] key = friendshipKey(id);
-            Arrays.fill(key, (byte) 0);
             progress("Đã thiết lập bạn bè " + (++completed) + "/" + ids.size());
         }
     }
@@ -227,41 +181,36 @@ public final class DemoSeedInstrumentation extends Instrumentation {
     }
 
     private void sendConversation(Models.Conversation conversation, int count) throws Exception {
-        byte[] root = conversationKey(conversation);
-        try {
-            List<Models.WireMessage> existing = request(callback -> api.latestMessages(conversation.id, 100, callback));
-            Set<Integer> present = new HashSet<>();
-            for (Models.WireMessage message : existing) {
-                if (!session.userId().equals(message.senderUserId)) continue;
-                String plain = decrypt(conversation, root, message);
-                int index = ownMessageIndex(conversation, message, plain);
-                if (!present.add(index)) {
-                    throw new IllegalStateException("A demo conversation contains unexpected target messages.");
-                }
+        List<Models.WireMessage> existing = request(callback -> api.latestMessages(conversation.id, 100, callback));
+        Set<Integer> present = new HashSet<>();
+        for (Models.WireMessage message : existing) {
+            if (!session.userId().equals(message.senderUserId)) continue;
+            byte[] key = request(callback -> conversationKeys.keyForId(conversation.id, message.keyId, identity, callback));
+            try {
+                String plain = MessageCrypto.decrypt(conversation.id, message.keyId,
+                        message.senderDeviceId, message.clientMessageId, message.packetKind, message.attachmentIds,
+                        message.nonce, message.ciphertext, key);
+                if (!present.add(ownMessageIndex(conversation, message, plain))) throw new IllegalStateException("Duplicate demo message.");
+            } finally { Arrays.fill(key, (byte) 0); }
+        }
+        int missing = 0;
+        for (int index = 0; index < count; index++) if (!present.contains(index)) missing++;
+        if (existing.size() + missing > SIDE_COUNT * 2) throw new IllegalStateException("Unexpected additional demo messages.");
+        for (int index = 0; index < count; index++) {
+            if (present.contains(index)) continue;
+            requireCurrentSession();
+            boolean attachment = index == 1 || index == 2;
+            ConversationKeyManager.PreparedSend prepared = request(callback ->
+                    conversationKeys.prepareSend(conversation, session.userId(), identity, attachment, callback));
+            try (ConversationKeyManager.WriteKey key = prepared.key()) {
+                String plain = attachment ? uploadAttachment(conversation, prepared, index == 1) : ownText(index, conversation.id);
+                MessageCrypto.EncryptedPacket packet = MessageCrypto.encrypt(conversation.id, key.keyId(),
+                        identity.deviceId(), prepared.messageId(), prepared.attachmentId(),
+                        plain, prepared.nonces().get(0), key.bytes());
+                DemoSeedInstrumentation.<Models.WireMessage>request(callback -> api.sendOutboxMessage(
+                        session.userId().toString(), conversation.id, packet,
+                        attachment ? List.of(prepared.attachmentId()) : List.of(), callback));
             }
-            int missing = 0;
-            for (int index = 0; index < count; index++) if (!present.contains(index)) missing++;
-            if (existing.size() + missing > SIDE_COUNT * 2) {
-                throw new IllegalStateException("A demo conversation already contains extra messages.");
-            }
-            for (int index = 0; index < count; index++) {
-                if (present.contains(index)) continue;
-                requireCurrentSession();
-                if (index == 1 || index == 2) {
-                    sendAttachment(conversation, root, index);
-                    continue;
-                }
-                String plain = ownText(index, conversation.id);
-                MessageCrypto.EncryptedPacket packet = "DIRECT".equals(conversation.type)
-                        ? MessageCrypto.encryptDirectConversationPayload(identity.deviceId(), conversation.id,
-                                conversation.membershipVersion, "TEXT", plain, root)
-                        : MessageCrypto.encryptConversationPayload(identity.deviceId(), conversation.id,
-                                conversation.membershipVersion, "TEXT", plain, root);
-                DemoSeedInstrumentation.<Models.WireMessage>request(callback ->
-                        api.sendOutboxMessage(session.userId().toString(), conversation.id, packet, callback));
-            }
-        } finally {
-            Arrays.fill(root, (byte) 0);
         }
     }
 
@@ -281,22 +230,14 @@ public final class DemoSeedInstrumentation extends Instrumentation {
             JSONObject metadata = new JSONObject(plain);
             JSONArray files = metadata.getJSONArray("files");
             if ("attachment".equals(metadata.optString("kind")) && files.length() == 1 && message.attachmentIds.size() == 1) {
-                for (int index : new int[] {1, 2}) {
-                    UUID id = ownAttachmentId(conversation.id, index);
-                    if (id.equals(message.attachmentIds.get(0)) && id.toString().equals(files.getJSONObject(0).optString("attachmentId"))) return index;
+                JSONObject file = files.getJSONObject(0);
+                if (message.attachmentIds.get(0).toString().equals(file.getString("attachmentId"))) {
+                    if ("image/jpeg".equals(file.getString("mimeType"))) return 1;
+                    if ("text/plain".equals(file.getString("mimeType"))) return 2;
                 }
             }
         }
-        throw new IllegalStateException("A demo conversation contains an unexpected target message.");
-    }
-
-    private static UUID ownAttachmentId(UUID conversationId, int index) throws Exception {
-        byte[] hash = MessageDigest.getInstance("SHA-256").digest(
-                ("chatapp-demo-v3|own-attachment|" + conversationId + "|" + index).getBytes(StandardCharsets.UTF_8));
-        hash[6] = (byte) ((hash[6] & 15) | 64);
-        hash[8] = (byte) ((hash[8] & 63) | 128);
-        ByteBuffer bytes = ByteBuffer.wrap(hash);
-        return new UUID(bytes.getLong(), bytes.getLong());
+        throw new IllegalStateException("Unexpected demo history.");
     }
 
     private byte[] assetBytes(String name) throws Exception {
@@ -326,108 +267,30 @@ public final class DemoSeedInstrumentation extends Instrumentation {
         }
     }
 
-    private static byte[] attachmentWire(UUID conversationId, long version, UUID id, byte[] root, byte[] plain) throws Exception {
-        byte[] fileKey = MessageCrypto.deriveFileKey(root, conversationId, id, version);
-        try {
-            Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec(root, "HmacSHA256"));
-            mac.update(("chatapp-demo-v3|own-attachment-nonce|" + id + "|").getBytes(StandardCharsets.UTF_8));
-            byte[] nonce = Arrays.copyOf(mac.doFinal(MessageDigest.getInstance("SHA-256").digest(plain)), 12);
-            byte[] encrypted = MessageCrypto.aesGcmEncrypt(fileKey, nonce, MessageCrypto.fileChunkAad(id, version, 0), plain);
-            byte[] wire = new byte[nonce.length + encrypted.length];
-            System.arraycopy(nonce, 0, wire, 0, nonce.length);
-            System.arraycopy(encrypted, 0, wire, nonce.length, encrypted.length);
-            return wire;
-        } finally { Arrays.fill(fileKey, (byte) 0); }
-    }
-
-    private void sendAttachment(Models.Conversation conversation, byte[] root, int index) throws Exception {
-        UUID id = ownAttachmentId(conversation.id, index);
-        boolean image = index == 1;
+    private String uploadAttachment(Models.Conversation conversation, ConversationKeyManager.PreparedSend prepared,
+            boolean image) throws Exception {
+        UUID id = prepared.attachmentId();
+        ConversationKeyManager.WriteKey key = prepared.key();
         byte[] plain = image ? assetBytes("demo_seed_sample.jpg")
                 : "Ghi chú của mình\nMình đã xem thông tin và sẽ trao đổi thêm với mọi người.\n".getBytes(StandardCharsets.UTF_8);
         try {
-            byte[] wire = attachmentWire(conversation.id, conversation.membershipVersion, id, root, plain);
+            byte[] nonce = Base64Url.decode(prepared.nonces().get(1));
+            byte[] ciphertext = MessageCrypto.aesGcmEncrypt(key.bytes(), nonce, MessageCrypto.fileChunkAad(
+                    conversation.id, key.keyId(), identity.deviceId(), id, 0), plain);
+            byte[] wire = new byte[nonce.length + ciphertext.length];
+            System.arraycopy(nonce, 0, wire, 0, nonce.length);
+            System.arraycopy(ciphertext, 0, wire, nonce.length, ciphertext.length);
             String digest = Base64Url.encode(MessageDigest.getInstance("SHA-256").digest(wire));
             String accountId = session.userId().toString();
-            int protocol = "DIRECT".equals(conversation.type) ? MessageCrypto.DIRECT_PROTOCOL_VERSION : MessageCrypto.PROTOCOL_VERSION;
-            try {
-                DemoSeedInstrumentation.<Void>request(callback -> api.initiateAttachment(conversation.id, id,
-                        conversation.membershipVersion, wire.length, 1, digest, protocol, List.of(), accountId, callback));
-            } catch (DemoRequestException failure) {
-                if (!"ATTACHMENT_ID_ALREADY_USED".equals(failure.code)) throw failure;
-            }
-            try {
-                requireCurrentSession();
-                DemoSeedInstrumentation.<Void>request(callback -> api.uploadAttachmentChunk(id, 0, digest, wire, accountId, callback));
-                DemoSeedInstrumentation.<Void>request(callback -> api.finalizeAttachment(id, accountId, callback));
-            } catch (DemoRequestException failure) {
-                if (!"ATTACHMENT_NOT_UPLOADABLE".equals(failure.code)) throw failure;
-                Models.AttachmentManifest existing = request(callback -> api.attachmentManifest(id, accountId, callback));
-                if (!conversation.id.equals(existing.conversationId) || !identity.deviceId().equals(existing.uploaderDeviceId)
-                        || !digest.equals(existing.ciphertextSha256)) throw new IllegalStateException("Existing demo attachment differs.");
-            }
-            JSONObject file = new JSONObject().put("attachmentId", id.toString())
-                    .put("name", image ? "anh_ky_niem.jpg" : "ghi_chu_cua_minh.txt")
-                    .put("mimeType", image ? "image/jpeg" : "text/plain").put("originalSize", plain.length);
-            String metadata = new JSONObject().put("kind", "attachment").put("files", new JSONArray().put(file)).toString();
-            MessageCrypto.EncryptedPacket packet = "DIRECT".equals(conversation.type)
-                    ? MessageCrypto.encryptDirectConversationPayload(identity.deviceId(), conversation.id, conversation.membershipVersion, "ATTACHMENT", metadata, root)
-                    : MessageCrypto.encryptConversationPayload(identity.deviceId(), conversation.id, conversation.membershipVersion, "ATTACHMENT", metadata, root);
-            requireCurrentSession();
-            DemoSeedInstrumentation.<Models.WireMessage>request(callback -> api.sendOutboxMessage(accountId, conversation.id, packet, List.of(id), callback));
-        } finally {
-            Arrays.fill(plain, (byte) 0);
-        }
-    }
-
-    private String decrypt(Models.Conversation conversation, byte[] root, Models.WireMessage message) throws Exception {
-        if ("DIRECT".equals(conversation.type) && message.protocolVersion == MessageCrypto.DIRECT_PROTOCOL_VERSION) {
-            return MessageCrypto.decryptDirectConversationPayload(root, conversation.id, message.senderDeviceId,
-                    message.clientMessageId, message.membershipVersion, message.packetKind, message.nonce, message.ciphertext);
-        }
-        if ("GROUP".equals(conversation.type) && message.protocolVersion == MessageCrypto.PROTOCOL_VERSION) {
-            return MessageCrypto.decryptConversationPayload(root, conversation.id, message.senderDeviceId,
-                    message.clientMessageId, message.membershipVersion, message.packetKind, message.nonce, message.ciphertext);
-        }
-        throw new IllegalStateException("A demo conversation has an unexpected encryption protocol.");
-    }
-
-    private byte[] friendshipKey(UUID friend) throws Exception {
-        CountDownLatch done = new CountDownLatch(1);
-        AtomicReference<byte[]> value = new AtomicReference<>();
-        AtomicReference<String> failure = new AtomicReference<>();
-        friendshipKeys.ensureFriendshipKey(session.userId(), friend, identity, new FriendshipKeyManager.Callback() {
-            @Override public void onSuccess(byte[] key) { value.set(key); done.countDown(); }
-            @Override public void onFailure(ApiClient.ApiFailure error) { failure.set(error.code()); done.countDown(); }
-        });
-        if (!done.await(60, TimeUnit.SECONDS) || value.get() == null) {
-            throw new IllegalStateException("Could not establish a demo friendship key: " + failure.get());
-        }
-        return value.get();
-    }
-
-    private byte[] conversationKey(Models.Conversation conversation) throws Exception {
-        CountDownLatch done = new CountDownLatch(1);
-        AtomicReference<byte[]> value = new AtomicReference<>();
-        AtomicReference<String> failure = new AtomicReference<>();
-        ConversationKeyManager.Callback callback = new ConversationKeyManager.Callback() {
-            @Override public void onSuccess(byte[] key) { value.set(key); done.countDown(); }
-            @Override public void onFailure(ApiClient.ApiFailure error) { failure.set(error.code()); done.countDown(); }
-        };
-        if ("DIRECT".equals(conversation.type)) {
-            friendshipKeys.ensureDirectConversationKey(conversation, session.userId(), identity,
-                    new FriendshipKeyManager.Callback() {
-                        @Override public void onSuccess(byte[] key) { value.set(key); done.countDown(); }
-                        @Override public void onFailure(ApiClient.ApiFailure error) { failure.set(error.code()); done.countDown(); }
-                    });
-        } else {
-            conversationKeys.ensureCurrent(conversation, session.userId(), identity, callback);
-        }
-        if (!done.await(60, TimeUnit.SECONDS) || value.get() == null) {
-            throw new IllegalStateException("Could not load a demo conversation key: " + failure.get());
-        }
-        return value.get();
+            DemoSeedInstrumentation.<Void>request(callback -> api.initiateAttachment(conversation.id, id, key.keyId(),
+                    prepared.messageId(), prepared.reservationId(), wire.length, 1, digest, accountId, callback));
+            DemoSeedInstrumentation.<Void>request(callback -> api.uploadAttachmentChunk(id, 0, digest, wire, accountId, callback));
+            DemoSeedInstrumentation.<Void>request(callback -> api.finalizeAttachment(id, accountId, callback));
+            JSONObject file = new JSONObject().put("attachmentId", id.toString()).put("name", image ? "anh_cua_minh.jpg" : "ghi_chu_cua_minh.txt")
+                    .put("mimeType", image ? "image/jpeg" : "text/plain").put("originalSize", plain.length)
+                    .put("chunkCount", 1).put("ciphertextSha256", digest);
+            return new JSONObject().put("kind", "attachment").put("files", new JSONArray().put(file)).toString();
+        } finally { Arrays.fill(plain, (byte) 0); }
     }
 
     private void requireCurrentSession() {

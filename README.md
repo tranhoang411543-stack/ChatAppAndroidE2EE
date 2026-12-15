@@ -2,14 +2,14 @@
 
 Ứng dụng nhắn tin thời gian thực chạy local cho đồ án Lập trình Android nâng cao.
 
-## Phạm vi v1
+## Phạm vi
 
 - Android client: Java/XML platform widgets, API 31 trở lên.
 - Backend: TypeScript, NestJS, Node.js 20.19 trở lên, PostgreSQL.
 - Realtime: WebSocket dùng cho thông báo sự kiện; REST là nguồn đồng bộ chính.
-- E2EE: P-256 ECDH, HKDF-SHA-256, AES-128-GCM; private key không rời Android Keystore.
-- Backend chỉ lưu ciphertext, public key, encrypted key envelope và metadata định tuyến tối thiểu cho chat/tệp.
-- Một account có thể đăng nhập trên nhiều Android device. Device mới phải đăng nhập bằng mật khẩu và gửi P-256 public bundle có chữ ký riêng; nó chỉ giải mã được message/tệp được gửi sau khi đã có envelope cho device đó.
+- E2EE dùng P-256 ECDH, HKDF-SHA-256 và AES-128-GCM. Chat riêng dẫn xuất khóa chung từ cặp khóa tài khoản của hai bên. Mỗi nhóm tạo một khóa ngẫu nhiên suốt vòng đời và cấp một envelope cho mỗi thiết bị thành viên. Tin nhắn, ảnh và tệp dùng cùng định dạng và khóa hội thoại.
+- Backend lưu bản mã, nonce, khóa công khai, envelope khóa nhóm và dữ liệu định tuyến.
+- Mỗi tài khoản có một thiết bị đang hoạt động. Chuyển thiết bị bằng QR mang theo khóa riêng cấp tài khoản đã bọc và các khóa nhóm đã bọc cho máy mới.
 - Profile riêng tư cho phép sửa tên hiển thị, giới thiệu ngắn, ngày sinh, giới tính, avatar; hiển thị rõ trạng thái xác thực email/số điện thoại. Ngày sinh, giới tính, bio và avatar không nằm trong API tìm user công khai.
 - Avatar là JPEG riêng tư tối đa 512 KiB, được lưu ở bảng profile riêng và chỉ có endpoint đã xác thực của chính chủ; nó không phải ciphertext chat/tệp E2EE.
 - Màn hình Profile liệt kê các device còn phiên refresh hợp lệ và có thể thu hồi phiên của device khác. Thao tác đó không xoá private key đang nằm trong Android Keystore của device từ xa.
@@ -65,8 +65,7 @@ docs/      Giao thức, threat model, API và demo checklist
 - Không được tái sử dụng cặp AES-GCM key và nonce.
 - Password reset khôi phục quyền đăng nhập, không khôi phục E2EE private key hay lịch sử đã mất khoá.
 
-Xem [protocol-v1.md](docs/protocol-v1.md), [threat-model.md](docs/threat-model.md),
+Xem [giao thức mã hóa](docs/protocol.md), [threat-model.md](docs/threat-model.md),
 [architecture.md](docs/architecture.md) và [demo-checklist.md](docs/demo-checklist.md)
-trước khi sửa logic crypto hoặc quyền group. Xem thêm
-[implementation-plan.md](docs/implementation-plan.md) để phân biệt phần đã có trong source,
-phần cần chạy local và phần cố ý để sau v1.
+trước khi sửa mã hóa hoặc quyền nhóm. Với cơ sở dữ liệu đang có lịch sử, xem
+[quy trình chuyển đổi dữ liệu](backend/README.md#chuyển-sang-giao-thức-một-khóa-nhóm).

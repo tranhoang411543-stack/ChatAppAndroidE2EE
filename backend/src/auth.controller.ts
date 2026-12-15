@@ -95,6 +95,12 @@ export class AuthController {
     return this.auth.deviceSwitchStatus(requestActor(request));
   }
 
+  @Get("account-ecdh-key")
+  @UseGuards(AuthGuard)
+  accountEcdhKeyStatus(@Req() request: Request): Promise<{ registered: boolean }> {
+    return this.auth.accountEcdhKeyStatus(requestActor(request));
+  }
+
   @Post("account-ecdh-key")
   @UseGuards(AuthGuard)
   @HttpCode(HttpStatus.OK)

@@ -4,7 +4,6 @@ import androidx.annotation.NonNull;
 import androidx.room.Entity;
 import androidx.room.Index;
 
-import com.chatapp.android.crypto.MessageCrypto;
 import com.chatapp.android.model.Models;
 
 import org.json.JSONArray;
@@ -30,18 +29,13 @@ public final class MessageEntity {
     @NonNull public String clientMessageId = "";
     @NonNull public String senderDeviceId = "";
     @NonNull public String senderUserId = "";
-    public long membershipVersion;
+
     public long sequenceNumber;
-    public short protocolVersion;
+    @NonNull public String keyId = "";
     @NonNull public String packetKind = "";
     @NonNull public String nonce = "";
     @NonNull public String ciphertext = "";
     @NonNull public String createdAt = "";
-    public String ownEnvelopeRecipientDeviceId;
-    public String ownEnvelopeEphemeralPublicKey;
-    public String ownEnvelopeHkdfSalt;
-    public String ownEnvelopeNonce;
-    public String ownEnvelopeEncryptedContentKey;
     @NonNull public String attachmentIdsJson = "[]";
 
     public MessageEntity() {
@@ -60,48 +54,31 @@ public final class MessageEntity {
         entity.clientMessageId = wireMessage.clientMessageId.toString();
         entity.senderDeviceId = wireMessage.senderDeviceId.toString();
         entity.senderUserId = wireMessage.senderUserId.toString();
-        entity.membershipVersion = wireMessage.membershipVersion;
+
         entity.sequenceNumber = wireMessage.sequenceNumber;
-        entity.protocolVersion = wireMessage.protocolVersion;
+        entity.keyId = wireMessage.keyId.toString();
         entity.packetKind = required(wireMessage.packetKind, "packetKind");
         entity.nonce = required(wireMessage.nonce, "nonce");
         entity.ciphertext = required(wireMessage.ciphertext, "ciphertext");
         entity.createdAt = required(wireMessage.createdAt, "createdAt");
         entity.attachmentIdsJson = encodeAttachmentIds(wireMessage.attachmentIds);
-        if (wireMessage.ownEnvelope != null) {
-            entity.ownEnvelopeRecipientDeviceId = wireMessage.ownEnvelope.recipientDeviceId() == null
-                    ? null : wireMessage.ownEnvelope.recipientDeviceId().toString();
-            entity.ownEnvelopeEphemeralPublicKey = wireMessage.ownEnvelope.ephemeralPublicKey();
-            entity.ownEnvelopeHkdfSalt = wireMessage.ownEnvelope.hkdfSalt();
-            entity.ownEnvelopeNonce = wireMessage.ownEnvelope.nonce();
-            entity.ownEnvelopeEncryptedContentKey = wireMessage.ownEnvelope.encryptedContentKey();
-        }
         if (entity.sequenceNumber < 1) throw new IllegalArgumentException("Server sequence must be positive.");
         return entity;
     }
 
     public Models.WireMessage toWireMessage() {
-        MessageCrypto.KeyEnvelope ownEnvelope = ownEnvelopeRecipientDeviceId == null
-                ? null
-                : new MessageCrypto.KeyEnvelope(
-                        UUID.fromString(ownEnvelopeRecipientDeviceId),
-                        ownEnvelopeEphemeralPublicKey,
-                        ownEnvelopeHkdfSalt,
-                        ownEnvelopeNonce,
-                        ownEnvelopeEncryptedContentKey);
         return new Models.WireMessage(
                 UUID.fromString(messageId),
                 UUID.fromString(clientMessageId),
                 UUID.fromString(senderDeviceId),
                 UUID.fromString(senderUserId),
-                membershipVersion,
+
                 sequenceNumber,
-                protocolVersion,
+                UUID.fromString(keyId),
                 packetKind,
                 nonce,
                 ciphertext,
                 createdAt,
-                ownEnvelope,
                 decodeAttachmentIds(attachmentIdsJson));
     }
 

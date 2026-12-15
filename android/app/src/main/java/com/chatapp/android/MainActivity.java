@@ -72,7 +72,6 @@ import com.chatapp.android.crypto.AccountIdentityManager;
 import com.chatapp.android.crypto.DeviceSwitchKeyTransfer;
 import com.chatapp.android.crypto.DeviceTrustStore;
 import com.chatapp.android.crypto.ConversationKeyManager;
-import com.chatapp.android.crypto.FriendshipKeyManager;
 import com.chatapp.android.crypto.GroupMemberAdditionManager;
 import com.chatapp.android.crypto.MessageCrypto;
 import com.chatapp.android.data.ChatRepository;
@@ -91,7 +90,6 @@ import com.chatapp.android.storage.ProfileAvatarCache;
 import com.chatapp.android.storage.SecureSessionStore;
 import com.chatapp.android.storage.PendingRegistrationStore;
 import com.chatapp.android.storage.ConversationKeyStore;
-import com.chatapp.android.storage.FriendshipKeyStore;
 import com.google.zxing.BarcodeFormat;
 import com.google.zxing.EncodeHintType;
 import com.google.zxing.WriterException;
@@ -194,10 +192,8 @@ public final class MainActivity extends Activity {
     private AttachmentTransfer attachmentTransfer;
     private AttachmentDownloader attachmentDownloader;
     private ConversationKeyStore conversationKeyStore;
-    private FriendshipKeyStore friendshipKeyStore;
     private ConversationKeyManager conversationKeys;
     private GroupMemberAdditionManager groupMemberAdditionManager;
-    private FriendshipKeyManager friendshipKeys;
     private ChatRepository chatRepository;
     private ProfileAvatarCache profileAvatarCache;
     private PeerAvatarCache peerAvatarCache;
@@ -248,7 +244,7 @@ public final class MainActivity extends Activity {
     };
     private final Set<UUID> syncingPendingDevices = new HashSet<>();
     private Models.PendingDeviceSync selectedPendingDeviceSync;
-    private final Set<String> refreshedStaleOutboxVersions = new HashSet<>();
+    private final Set<String> refreshedStaleOutboxKeys = new HashSet<>();
     private String deviceSwitchToken;
     private String deviceSwitchAccountId;
     private Models.DeviceSwitchManifest deviceSwitchManifest;
@@ -477,18 +473,15 @@ public final class MainActivity extends Activity {
         accountIdentities = new AccountIdentityManager(this);
         trustStore = new DeviceTrustStore(this);
         conversationKeyStore = new ConversationKeyStore(this);
-        friendshipKeyStore = new FriendshipKeyStore(this);
         api = new ApiClient(this, sessionStore);
         chatRepository = new ChatRepository(this, api);
         profileAvatarCache = new ProfileAvatarCache(this);
         peerAvatarCache = new PeerAvatarCache(this);
-        conversationKeys = new ConversationKeyManager(api, identities, trustStore, conversationKeyStore);
+        conversationKeys = new ConversationKeyManager(this, api, identities, accountIdentities, trustStore, conversationKeyStore);
         groupMemberAdditionManager = new GroupMemberAdditionManager(
                 api, conversationKeys, identities, trustStore, cryptoIo);
-        friendshipKeys = new FriendshipKeyManager(
-                api, identities, accountIdentities, trustStore, friendshipKeyStore, conversationKeys);
-        attachmentTransfer = new AttachmentTransfer(this, api, identities, conversationKeys, friendshipKeys);
-        attachmentDownloader = new AttachmentDownloader(this, api, identities, conversationKeys);
+        attachmentTransfer = new AttachmentTransfer(this, api, conversationKeys);
+        attachmentDownloader = new AttachmentDownloader(this, api, conversationKeys);
         realtime = new RealtimeSocket();
         if (savedInstanceState != null && savedInstanceState.getString(CAMERA_URI_STATE) != null) {
             pendingCameraUri = Uri.parse(savedInstanceState.getString(CAMERA_URI_STATE));
@@ -2311,30 +2304,59 @@ public final class MainActivity extends Activity {
 
     private void ensureAccountEcdhKeyRegistered(Session signedIn, AccountKeyRegistrationCallback callback) {
         cryptoIo.execute(() -> {
-            byte[] publicKey = null;
-            byte[] payload = null;
-            byte[] signature = null;
             try {
-                AccountIdentityManager.AccountIdentity accountIdentity =
-                        accountIdentities.loadOrCreate(signedIn.userId());
-                publicKey = accountIdentity.publicKey();
-                payload = DeviceSwitchKeyTransfer.accountKeyPayload(signedIn.userId(), 1, publicKey);
-                signature = identities.sign(identity.deviceId(), payload);
-                String encodedPublicKey = com.chatapp.android.crypto.Base64Url.encode(publicKey);
-                String encodedSignature = com.chatapp.android.crypto.Base64Url.encode(signature);
-                mainHandler.post(() -> api.registerAccountEcdhKey(1, encodedPublicKey, encodedSignature,
-                        new ApiClient.Callback<>() {
-                            @Override public void onSuccess(Void ignored) { callback.onComplete(null); }
-                            @Override public void onFailure(ApiClient.ApiFailure failure) { callback.onComplete(failure); }
-                        }));
-            } catch (Exception exception) {
-                mainHandler.post(() -> callback.onComplete(exception));
-            } finally {
-                if (publicKey != null) java.util.Arrays.fill(publicKey, (byte) 0);
-                if (payload != null) java.util.Arrays.fill(payload, (byte) 0);
-                if (signature != null) java.util.Arrays.fill(signature, (byte) 0);
+                AccountIdentityManager.AccountIdentity existing = accountIdentities.load(signedIn.userId());
+                if (existing != null) {
+                    submitAccountEcdhKey(signedIn, existing, callback);
+                    return;
+                }
+                mainHandler.post(() -> api.accountEcdhKeyStatus(signedIn.userId().toString(), new ApiClient.Callback<>() {
+                    @Override public void onSuccess(Boolean registered) {
+                        if (registered) {
+                            callback.onComplete(new ApiClient.ApiFailure(0, "ACCOUNT_ECDH_PRIVATE_KEY_MISSING",
+                                    "Cần chuyển khóa tài khoản từ thiết bị đang giữ khóa."));
+                            return;
+                        }
+                        cryptoIo.execute(() -> {
+                            try {
+                                if (session == null || !session.userId().equals(signedIn.userId())) return;
+                                submitAccountEcdhKey(signedIn, accountIdentities.loadOrCreate(signedIn.userId()), callback);
+                            } catch (Exception failure) {
+                                mainHandler.post(() -> callback.onComplete(failure));
+                            }
+                        });
+                    }
+                    @Override public void onFailure(ApiClient.ApiFailure failure) { callback.onComplete(failure); }
+                }));
+            } catch (Exception failure) {
+                mainHandler.post(() -> callback.onComplete(failure));
             }
         });
+    }
+
+    private void submitAccountEcdhKey(Session signedIn, AccountIdentityManager.AccountIdentity accountIdentity,
+            AccountKeyRegistrationCallback callback) {
+        byte[] publicKey = null;
+        byte[] payload = null;
+        byte[] signature = null;
+        try {
+            publicKey = accountIdentity.publicKey();
+            payload = DeviceSwitchKeyTransfer.accountKeyPayload(signedIn.userId(), 1, publicKey);
+            signature = identities.sign(identity.deviceId(), payload);
+            String encodedPublicKey = com.chatapp.android.crypto.Base64Url.encode(publicKey);
+            String encodedSignature = com.chatapp.android.crypto.Base64Url.encode(signature);
+            mainHandler.post(() -> api.registerAccountEcdhKey(signedIn.userId().toString(), 1, encodedPublicKey, encodedSignature,
+                    new ApiClient.Callback<>() {
+                        @Override public void onSuccess(Void ignored) { callback.onComplete(null); }
+                        @Override public void onFailure(ApiClient.ApiFailure failure) { callback.onComplete(failure); }
+                    }));
+        } catch (Exception exception) {
+            mainHandler.post(() -> callback.onComplete(exception));
+        } finally {
+            if (publicKey != null) java.util.Arrays.fill(publicKey, (byte) 0);
+            if (payload != null) java.util.Arrays.fill(payload, (byte) 0);
+            if (signature != null) java.util.Arrays.fill(signature, (byte) 0);
+        }
     }
 
     private void finishAccountKeyRegistrationFailure(Button submitButton) {
@@ -2445,13 +2467,13 @@ public final class MainActivity extends Activity {
             @Override public void onSuccess(Models.DeviceSwitchManifest manifest) {
                 if (deviceSwitchToken == null) return;
                 deviceSwitchManifest = manifest;
-                api.conversationKeyVersions(new ApiClient.Callback<>() {
-                    @Override public void onSuccess(List<Models.ConversationKeyVersion> versions) {
-                        if (versions == null || versions.size() != manifest.totalConversationKeys) {
+                api.groupKeysForDeviceSync(new ApiClient.Callback<>() {
+                    @Override public void onSuccess(List<Models.GroupKeyForSync> keys) {
+                        if (keys == null || keys.size() != manifest.totalConversationKeys) {
                             failDeviceSwitch("Chưa nhận đủ khóa cuộc trò chuyện. Hãy thử lại.");
                             return;
                         }
-                        restoreDeviceSwitchKeyVersion(versions, 0);
+                        restoreDeviceSwitchGroupKey(keys, 0);
                     }
 
                     @Override public void onFailure(ApiClient.ApiFailure failure) {
@@ -2466,24 +2488,19 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void restoreDeviceSwitchKeyVersion(List<Models.ConversationKeyVersion> versions, int index) {
+    private void restoreDeviceSwitchGroupKey(List<Models.GroupKeyForSync> keys, int index) {
         if (deviceSwitchToken == null || deviceSwitchManifest == null) return;
-        if (index >= versions.size()) {
+        if (index >= keys.size()) {
             downloadDeviceSwitchPreviews();
             return;
         }
-        Models.ConversationKeyVersion version = versions.get(index);
-        conversationKeys.ensureVersion(version.conversationId, version.membershipVersion, identity,
-                new ConversationKeyManager.Callback() {
-                    @Override public void onSuccess(byte[] rootKey) {
-                        if (rootKey != null) java.util.Arrays.fill(rootKey, (byte) 0);
-                        restoreDeviceSwitchKeyVersion(versions, index + 1);
-                    }
-
-                    @Override public void onFailure(ApiClient.ApiFailure failure) {
-                        failDeviceSwitch(failure, "Không thể lưu khóa vào thiết bị mới.");
-                    }
-                });
+        Models.GroupKeyForSync key = keys.get(index);
+        conversationKeys.restoreGroupKey(key.conversationId, key.keyId, identity, new ApiClient.Callback<>() {
+            @Override public void onSuccess(Void ignored) { restoreDeviceSwitchGroupKey(keys, index + 1); }
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                failDeviceSwitch(failure, "Không thể lưu khóa nhóm vào thiết bị mới.");
+            }
+        });
     }
 
     private void downloadDeviceSwitchPreviews() {
@@ -2604,6 +2621,7 @@ public final class MainActivity extends Activity {
         api.clearDeviceSwitchToken();
         if (clearLocalTransferData) {
             conversationKeyStore.clearAll();
+            conversationKeys.clearPublicContexts();
             if (accountId != null) {
                 try {
                     accountIdentities.clear(UUID.fromString(accountId));
@@ -3697,8 +3715,9 @@ public final class MainActivity extends Activity {
                 conversationList.setAlpha(0f);
                 result.setTranslationX(incomingStart);
                 result.setAlpha(0f);
+                List<Models.Conversation> displayedConversations = loadedConversations[0];
                 renderHomeConversations(conversationList, result,
-                        loadedConversations[0] == null ? List.of() : loadedConversations[0], "");
+                        displayedConversations == null ? List.of() : displayedConversations, "");
 
                 android.animation.AnimatorSet incoming = new android.animation.AnimatorSet();
                 incoming.playTogether(
@@ -3719,6 +3738,9 @@ public final class MainActivity extends Activity {
                         resetChatFilterTransitionView(conversationList);
                         resetChatFilterTransitionView(result);
                         chatFilterTransitionAnimator = null;
+                        if (loadedConversations[0] != displayedConversations) {
+                            renderHomeConversations(conversationList, result, loadedConversations[0], "");
+                        }
                     }
                 });
                 chatFilterTransitionAnimator = incoming;
@@ -3973,26 +3995,14 @@ public final class MainActivity extends Activity {
     private void bindLatestMessagePreview(Models.Conversation conversation,
             HomeConversationRowBinding binding, Models.WireMessage latest,
             String messageKey, long previewGeneration) {
-        if (latest.protocolVersion >= 2) {
-            conversationKeys.keyForVersion(conversation.id, latest.membershipVersion, identity,
-                    new ConversationKeyManager.Callback() {
-                        @Override
-                        public void onSuccess(byte[] conversationKey) {
-                            cryptoIo.execute(() -> decryptAndShowLatestMessage(
-                                    conversation, binding, latest,
-                                    messageKey, previewGeneration, conversationKey));
-                        }
-
-                        @Override
-                        public void onFailure(ApiClient.ApiFailure failure) {
-                            showUnavailableConversationPreview(
-                                    conversation, binding, messageKey, previewGeneration);
-                        }
-                    });
-            return;
-        }
-        cryptoIo.execute(() -> decryptAndShowLatestMessage(
-                conversation, binding, latest, messageKey, previewGeneration, null));
+        conversationKeys.keyForId(conversation.id, latest.keyId, identity, new ApiClient.Callback<>() {
+            @Override public void onSuccess(byte[] key) {
+                cryptoIo.execute(() -> decryptAndShowLatestMessage(conversation, binding, latest, messageKey, previewGeneration, key));
+            }
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                showUnavailableConversationPreview(conversation, binding, messageKey, previewGeneration);
+            }
+        });
     }
 
     private void decryptAndShowLatestMessage(Models.Conversation conversation,
@@ -4000,24 +4010,9 @@ public final class MainActivity extends Activity {
             long previewGeneration, byte[] conversationKey) {
         String summary;
         try {
-            String plaintext;
-            if (latest.protocolVersion >= 2) {
-                if (conversationKey == null) throw new IllegalStateException("Conversation key is unavailable.");
-                plaintext = latest.protocolVersion >= MessageCrypto.DIRECT_PROTOCOL_VERSION
-                        ? MessageCrypto.decryptDirectConversationPayload(
-                                conversationKey, conversation.id, latest.senderDeviceId, latest.clientMessageId,
-                                latest.membershipVersion, latest.packetKind, latest.nonce, latest.ciphertext)
-                        : MessageCrypto.decryptConversationPayload(
-                                conversationKey, conversation.id, latest.senderDeviceId, latest.clientMessageId,
-                                latest.membershipVersion, latest.packetKind, latest.nonce, latest.ciphertext);
-            } else {
-                plaintext = MessageCrypto.decryptText(
-                        identities, identity, conversation.id, latest.senderDeviceId, latest.clientMessageId,
-                        latest.membershipVersion, latest.packetKind, latest.nonce, latest.ciphertext,
-                        latest.ownEnvelope);
-            }
-            AttachmentMeta previewAttachment = "ATTACHMENT".equals(latest.packetKind)
-                    ? attachmentMeta(plaintext, latest.attachmentIds) : null;
+            String plaintext = decryptChatPacket(conversation.id, latest, conversationKey);
+            Models.AttachmentReference previewAttachment = "ATTACHMENT".equals(latest.packetKind)
+                    ? attachmentMeta(plaintext, latest) : null;
             boolean imagePreview = previewAttachment != null && isImageAttachment(previewAttachment);
             summary = (imagePreview ? "Đã gửi một ảnh"
                     : latestMessagePreviewText(latest, plaintext, previewAttachment))
@@ -4073,9 +4068,9 @@ public final class MainActivity extends Activity {
     }
 
     private String latestMessagePreviewText(
-            Models.WireMessage message, String plaintext, AttachmentMeta meta) {
+            Models.WireMessage message, String plaintext, Models.AttachmentReference meta) {
         if (!"ATTACHMENT".equals(message.packetKind)) return plaintext;
-        return meta == null ? "Đã gửi tệp" : "Đã gửi " + meta.name;
+        return meta == null ? "Đã gửi tệp" : "Đã gửi " + meta.name();
     }
 
     private void showFriendsPanel(LinearLayout content) {
@@ -4534,7 +4529,6 @@ public final class MainActivity extends Activity {
         chatRepository.syncAccount(accountId, new ChatRepository.Callback<>() {
             @Override
             public void onSuccess(Void ignored) {
-                bootstrapAcceptedFriendKeys();
                 syncRecentConversationMessages(accountId);
                 finishHomeSyncAttempt(accountId, null);
             }
@@ -4546,39 +4540,10 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void bootstrapAcceptedFriendKeys() {
-        Session activeSession = session;
-        DeviceIdentityManager.DeviceIdentity activeIdentity = identity;
-        if (activeSession == null || activeIdentity == null || !networkAvailable) return;
-        api.friends(new ApiClient.Callback<>() {
-            @Override public void onSuccess(List<Models.Friend> friends) {
-                if (session == null || !activeSession.userId().equals(session.userId())) return;
-                if (friends == null) return;
-                for (Models.Friend friend : friends) {
-                    if (friend == null || friend.userId == null || !"ACCEPTED".equals(friend.status)) continue;
-                    friendshipKeys.ensureFriendshipKey(activeSession.userId(), friend.userId, activeIdentity,
-                            new FriendshipKeyManager.Callback() {
-                                @Override public void onSuccess(byte[] key) {
-                                    if (key != null) java.util.Arrays.fill(key, (byte) 0);
-                                }
-
-                                @Override public void onFailure(ApiClient.ApiFailure failure) {
-                                    handleAuthFailure(failure);
-                                }
-                            });
-                }
-            }
-
-            @Override public void onFailure(ApiClient.ApiFailure failure) {
-                handleAuthFailure(failure);
-            }
-        });
-    }
-
     private void syncRecentConversationMessages(String accountId) {
         if (!networkAvailable || !accountId.equals(currentAccountId())) return;
         long requestGeneration = ++recentConversationSyncGeneration;
-        api.conversations(new ApiClient.Callback<>() {
+        chatRepository.syncConversations(accountId, new ChatRepository.Callback<>() {
             @Override public void onSuccess(List<Models.Conversation> conversations) {
                 if (requestGeneration != recentConversationSyncGeneration
                         || !accountId.equals(currentAccountId()) || conversations == null) return;
@@ -4609,36 +4574,28 @@ public final class MainActivity extends Activity {
                 }
             }
 
-            @Override public void onFailure(ApiClient.ApiFailure failure) {
+            @Override public void onFailure(Exception failure) {
                 if (requestGeneration == recentConversationSyncGeneration
-                        && accountId.equals(currentAccountId())) handleAuthFailure(failure);
+                        && accountId.equals(currentAccountId())
+                        && failure instanceof ApiClient.ApiFailure apiFailure) handleAuthFailure(apiFailure);
             }
         });
     }
 
     private void bootstrapGroupConversationKey(String accountId, UUID userId,
             DeviceIdentityManager.DeviceIdentity activeIdentity, Models.Conversation conversation) {
-        boolean memberNeedsToCreate = conversation.keySetupRequired
-                && (userId.equals(conversation.ownerUserId) || conversation.membershipVersion > 1);
-        if (conversation.keySetupRequired && !memberNeedsToCreate) return;
-        ConversationKeyManager.Callback callback = new ConversationKeyManager.Callback() {
-            @Override public void onSuccess(byte[] rootKey) {
-                if (rootKey != null) java.util.Arrays.fill(rootKey, (byte) 0);
-                if (memberNeedsToCreate && accountId.equals(currentAccountId())) {
-                    refreshConversationCache();
+        if (!conversation.keySetupRequired) return;
+        conversationKeys.ensureCurrent(conversation, userId, activeIdentity, new ApiClient.Callback<>() {
+            @Override public void onSuccess(ConversationKeyManager.WriteKey key) {
+                key.close();
+                if (accountId.equals(currentAccountId())) {
                     syncRecentConversationMessages(accountId);
                 }
             }
-
             @Override public void onFailure(ApiClient.ApiFailure failure) {
                 if (accountId.equals(currentAccountId())) handleAuthFailure(failure);
             }
-        };
-        if (memberNeedsToCreate) {
-            conversationKeys.ensureCurrent(conversation, userId, activeIdentity, callback);
-        } else {
-            conversationKeys.keyForVersion(conversation.id, conversation.membershipVersion, activeIdentity, callback);
-        }
+        });
     }
 
     private void finishHomeSyncAttempt(String accountId, Exception failure) {
@@ -8063,11 +8020,11 @@ public final class MainActivity extends Activity {
     }
 
     private void startWrappingConversationKeysForDevice(Models.PendingDeviceSync request, boolean refreshProfile) {
-        api.conversationKeyVersions(new ApiClient.Callback<>() {
+        api.groupKeysForDeviceSync(new ApiClient.Callback<>() {
             @Override
-            public void onSuccess(List<Models.ConversationKeyVersion> versions) {
-                List<Models.ConversationKeyEnvelope> wrapped = new ArrayList<>();
-                wrapNextConversationKeyForDevice(request, versions, 0, wrapped, refreshProfile);
+            public void onSuccess(List<Models.GroupKeyForSync> groupKeys) {
+                List<Models.GroupKeyTransfer> wrapped = new ArrayList<>();
+                wrapNextConversationKeyForDevice(request, groupKeys, 0, wrapped, refreshProfile);
             }
 
             @Override
@@ -8078,13 +8035,13 @@ public final class MainActivity extends Activity {
     }
 
     private void wrapNextConversationKeyForDevice(Models.PendingDeviceSync request,
-            List<Models.ConversationKeyVersion> versions, int index,
-            List<Models.ConversationKeyEnvelope> wrapped, boolean refreshProfile) {
-        if (index >= versions.size()) {
+            List<Models.GroupKeyForSync> groupKeys, int index,
+            List<Models.GroupKeyTransfer> wrapped, boolean refreshProfile) {
+        if (index >= groupKeys.size()) {
             api.approveDeviceSync(request.deviceId, wrapped, new ApiClient.Callback<>() {
                 @Override
                 public void onSuccess(Void ignored) {
-                    syncLegacyMessageKeysForDevice(request, null, refreshProfile);
+                    finishWrappingGroupKeys(request, refreshProfile);
                 }
 
                 @Override
@@ -8094,23 +8051,22 @@ public final class MainActivity extends Activity {
             });
             return;
         }
-        Models.ConversationKeyVersion version = versions.get(index);
-        conversationKeys.keyForVersion(version.conversationId, version.membershipVersion, identity,
-                new ConversationKeyManager.Callback() {
+        Models.GroupKeyForSync groupKey = groupKeys.get(index);
+        conversationKeys.keyForId(groupKey.conversationId, groupKey.keyId, identity,
+                new ApiClient.Callback<>() {
                     @Override
                     public void onSuccess(byte[] rootKey) {
                         cryptoIo.execute(() -> {
                             try {
-                                List<MessageCrypto.KeyEnvelope> envelopes = MessageCrypto.createConversationKeyEnvelopes(
-                                        rootKey, identity, version.conversationId, version.epochId,
-                                        version.membershipVersion, List.of(request.toRecipientDevice()));
-                                Models.ConversationKeyEnvelope transfer = new Models.ConversationKeyEnvelope(
-                                        version.conversationId, version.membershipVersion, version.epochId,
-                                        identity.deviceId(), envelopes.get(0));
+                                List<MessageCrypto.KeyEnvelope> envelopes = MessageCrypto.wrapGroupKey(
+                                        rootKey, identities, identity, groupKey.conversationId, groupKey.keyId,
+                                        List.of(request.toRecipientDevice()));
+                                Models.GroupKeyTransfer transfer = new Models.GroupKeyTransfer(
+                                        groupKey.conversationId, groupKey.keyId, envelopes.get(0));
                                 java.util.Arrays.fill(rootKey, (byte) 0);
                                 wrapped.add(transfer);
                                 mainHandler.post(() -> wrapNextConversationKeyForDevice(
-                                        request, versions, index + 1, wrapped, refreshProfile));
+                                        request, groupKeys, index + 1, wrapped, refreshProfile));
                             } catch (Exception exception) {
                                 java.util.Arrays.fill(rootKey, (byte) 0);
                                 mainHandler.post(() -> {
@@ -8127,125 +8083,35 @@ public final class MainActivity extends Activity {
                 });
     }
 
-    private void syncLegacyMessageKeysForDevice(Models.PendingDeviceSync request, UUID afterId,
-            boolean refreshProfile) {
-        api.legacyMessageKeyPage(afterId, new ApiClient.Callback<>() {
+    private void finishWrappingGroupKeys(Models.PendingDeviceSync request, boolean refreshProfile) {
+        api.completeDeviceSync(request.deviceId, new ApiClient.Callback<>() {
             @Override
-            public void onSuccess(List<Models.LegacyMessageKey> page) {
-                if (page.isEmpty()) {
-                    syncLegacyAttachmentKeysForDevice(request, null, refreshProfile);
-                    return;
-                }
-                cryptoIo.execute(() -> {
-                    try {
-                        MessageCrypto.RecipientDevice target = request.toRecipientDevice();
-                        List<Models.WrappedLegacyKey> wrapped = new ArrayList<>(page.size());
-                        for (Models.LegacyMessageKey legacy : page) {
-                            MessageCrypto.KeyEnvelope envelope = MessageCrypto.rewrapLegacyMessageKey(
-                                    identities, identity, legacy.conversationId, legacy.clientMessageId,
-                                    legacy.senderDeviceId, legacy.membershipVersion, legacy.packetKind,
-                                    legacy.sourceEnvelope, target);
-                            wrapped.add(new Models.WrappedLegacyKey(legacy.messageId, envelope));
-                        }
-                        UUID nextAfterId = page.get(page.size() - 1).messageId;
-                        mainHandler.post(() -> api.saveLegacyDeviceSyncKeys(request.deviceId, wrapped, List.of(),
-                                new ApiClient.Callback<>() {
-                                    @Override
-                                    public void onSuccess(Void ignored) {
-                                        syncLegacyMessageKeysForDevice(request, nextAfterId, refreshProfile);
-                                    }
-
-                                    @Override
-                                    public void onFailure(ApiClient.ApiFailure failure) {
-                                        failDeviceSync(request, failure, "Không lưu được khóa tin nhắn cũ.");
-                                    }
-                                }));
-                    } catch (Exception exception) {
-                        mainHandler.post(() -> {
-                            failDeviceSyncLocally(request, "Không thể bọc lại khóa của tin nhắn cũ.");
-                        });
+            public void onSuccess(Void ignored) {
+                syncingPendingDevices.remove(request.deviceId);
+                if (request.requestId.equals(sourceQrTargetRequestId)) {
+                    sourceQrTransferInFlight = false;
+                    sourceQrTransferCompleted = true;
+                    sourceQrFinalizationStartedAt = android.os.SystemClock.elapsedRealtime();
+                    sourceQrFinalizationNoticeShown = false;
+                    if (sourceQrProgressLabel != null) {
+                        sourceQrProgressLabel.setText("Đang hoàn tất chuyển đổi thiết bị");
                     }
-                });
+                    mainHandler.postDelayed(sourceQrPoll, 2500);
+                } else {
+                    showToast("Đang chờ thiết bị mới tải khóa và lịch sử.");
+                }
+                if (refreshProfile && (profileDestination == ProfileDestination.DEVICES
+                        || profileDestination == ProfileDestination.DEVICE_SYNC)) {
+                    showProfileDestination(profileDestination);
+                }
             }
 
             @Override
             public void onFailure(ApiClient.ApiFailure failure) {
-                failDeviceSync(request, failure, "Không thể tải đủ khóa tin nhắn cũ.");
+                failDeviceSync(request, failure, "Chưa thể hoàn tất đồng bộ khóa.");
             }
         });
-    }
 
-    private void syncLegacyAttachmentKeysForDevice(Models.PendingDeviceSync request, UUID afterId,
-            boolean refreshProfile) {
-        api.legacyAttachmentKeyPage(afterId, new ApiClient.Callback<>() {
-            @Override
-            public void onSuccess(List<Models.LegacyAttachmentKey> page) {
-                if (page.isEmpty()) {
-                    api.completeDeviceSync(request.deviceId, new ApiClient.Callback<>() {
-                        @Override
-                        public void onSuccess(Void ignored) {
-                            syncingPendingDevices.remove(request.deviceId);
-                            if (request.requestId.equals(sourceQrTargetRequestId)) {
-                                sourceQrTransferInFlight = false;
-                                sourceQrTransferCompleted = true;
-                                sourceQrFinalizationStartedAt = android.os.SystemClock.elapsedRealtime();
-                                sourceQrFinalizationNoticeShown = false;
-                                if (sourceQrProgressLabel != null) {
-                                    sourceQrProgressLabel.setText("Đang hoàn tất chuyển đổi thiết bị");
-                                }
-                                mainHandler.postDelayed(sourceQrPoll, 2500);
-                            } else {
-                                showToast("Đang chờ thiết bị mới tải khóa và lịch sử.");
-                            }
-                            if (refreshProfile && (profileDestination == ProfileDestination.DEVICES
-                                    || profileDestination == ProfileDestination.DEVICE_SYNC)) {
-                                showProfileDestination(profileDestination);
-                            }
-                        }
-
-                        @Override
-                        public void onFailure(ApiClient.ApiFailure failure) {
-                            failDeviceSync(request, failure, "Chưa thể hoàn tất đồng bộ khóa.");
-                        }
-                    });
-                    return;
-                }
-                cryptoIo.execute(() -> {
-                    try {
-                        MessageCrypto.RecipientDevice target = request.toRecipientDevice();
-                        List<Models.WrappedLegacyKey> wrapped = new ArrayList<>(page.size());
-                        for (Models.LegacyAttachmentKey legacy : page) {
-                            MessageCrypto.KeyEnvelope envelope = MessageCrypto.rewrapLegacyFileKey(
-                                    identities, identity, legacy.conversationId, legacy.attachmentId,
-                                    legacy.uploaderDeviceId, legacy.membershipVersion, legacy.sourceEnvelope, target);
-                            wrapped.add(new Models.WrappedLegacyKey(legacy.attachmentId, envelope));
-                        }
-                        UUID nextAfterId = page.get(page.size() - 1).attachmentId;
-                        mainHandler.post(() -> api.saveLegacyDeviceSyncKeys(request.deviceId, List.of(), wrapped,
-                                new ApiClient.Callback<>() {
-                                    @Override
-                                    public void onSuccess(Void ignored) {
-                                        syncLegacyAttachmentKeysForDevice(request, nextAfterId, refreshProfile);
-                                    }
-
-                                    @Override
-                                    public void onFailure(ApiClient.ApiFailure failure) {
-                                        failDeviceSync(request, failure, "Không lưu được khóa tệp cũ.");
-                                    }
-                                }));
-                    } catch (Exception exception) {
-                        mainHandler.post(() -> {
-                            failDeviceSyncLocally(request, "Không thể bọc lại khóa của tệp cũ.");
-                        });
-                    }
-                });
-            }
-
-            @Override
-            public void onFailure(ApiClient.ApiFailure failure) {
-                failDeviceSync(request, failure, "Không thể tải đủ khóa tệp cũ.");
-            }
-        });
     }
 
     private void failDeviceSync(Models.PendingDeviceSync request, ApiClient.ApiFailure failure, String fallback) {
@@ -8573,13 +8439,6 @@ public final class MainActivity extends Activity {
     }
 
     private void showConversation(Models.Conversation conversation) {
-        if (conversation != null && "GROUP".equals(conversation.type) && !isClosedGroup(conversation)
-                && conversation.membershipVersion == 1
-                && !conversation.keyReady
-                && (session == null || !session.userId().equals(conversation.ownerUserId))) {
-            showToast("Khóa nhóm đang được thiết lập. Hãy thử lại sau.");
-            return;
-        }
         boolean draftConversation = isPendingDirectConversation(conversation.id);
         groupMembersReturnConversation = null;
         if (!draftConversation && pendingDirectConversationId != null) {
@@ -8873,53 +8732,24 @@ public final class MainActivity extends Activity {
 
     private void prepareConversationActions(Models.Conversation conversation, View send, View attach, View image) {
         if (!networkAvailable || session == null || identity == null) return;
-        if ("DIRECT".equals(conversation.type)) {
-            friendshipKeys.ensureDirectConversationKey(conversation, session.userId(), identity,
-                    new FriendshipKeyManager.Callback() {
-                        @Override public void onSuccess(byte[] rootKey) {
-                            java.util.Arrays.fill(rootKey, (byte) 0);
-                            if (selectedConversation != null && selectedConversation.id.equals(conversation.id)) {
-                                send.setEnabled(true);
-                                attach.setEnabled(true);
-                                image.setEnabled(true);
-                            }
-                        }
-
-                        @Override public void onFailure(ApiClient.ApiFailure failure) {
-                            runOnUiThread(() -> {
-                                if (selectedConversation != null && selectedConversation.id.equals(conversation.id)) {
-                                    setChatStatus("Chưa thiết lập được khóa chat. Hãy kết nối mạng để thử lại.");
-                                    send.setEnabled(true);
-                                    attach.setEnabled(!networkAvailable);
-                                    image.setEnabled(!networkAvailable);
-                                }
-                                handleAuthFailure(failure);
-                            });
-                        }
-                    });
-        } else {
-            conversationKeys.ensureCurrent(conversation, session.userId(), identity, new ConversationKeyManager.Callback() {
-                @Override public void onSuccess(byte[] rootKey) {
-                    java.util.Arrays.fill(rootKey, (byte) 0);
-                    refreshConversationReadiness(conversation, send, attach, image);
+        conversationKeys.ensureCurrent(conversation, session.userId(), identity, new ApiClient.Callback<>() {
+            @Override public void onSuccess(ConversationKeyManager.WriteKey key) {
+                key.close();
+                if (selectedConversation == null || !selectedConversation.id.equals(conversation.id)) return;
+                if ("GROUP".equals(conversation.type)) refreshConversationReadiness(conversation, send, attach, image);
+                else {
+                    send.setEnabled(true);
+                    attach.setEnabled(true);
+                    image.setEnabled(true);
                 }
-
-                @Override public void onFailure(ApiClient.ApiFailure failure) {
-                    runOnUiThread(() -> {
-                        if (selectedConversation != null && selectedConversation.id.equals(conversation.id)) {
-                            if (!networkAvailable || "NO_NETWORK".equals(failure.code())) {
-                                send.setEnabled(true);
-                                attach.setEnabled(true);
-                                image.setEnabled(true);
-                            } else {
-                                setChatStatus("Chưa sẵn sàng: cần hoàn tất thiết lập khóa trên các thiết bị thành viên.");
-                            }
-                        }
-                        handleAuthFailure(failure);
-                    });
-                }
-            });
-        }
+            }
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                if (selectedConversation == null || !selectedConversation.id.equals(conversation.id)) return;
+                send.setEnabled(!"CHAT_FINGERPRINT_CHANGED".equals(failure.code()));
+                showFailureToast(failure, "Chưa mở được khóa chat.");
+                handleAuthFailure(failure);
+            }
+        });
     }
 
     private Button toolbarTextButton(String label) {
@@ -9048,47 +8878,24 @@ public final class MainActivity extends Activity {
                     plaintext, sendingAccountId);
             return;
         }
-        UUID sendingUserId = sendingSession.userId();
-        UUID sendingDeviceId = sendingIdentity.deviceId();
-        boolean directV3 = "DIRECT".equals(conversation.type);
+        prepareTextSend(conversation, text, send, plaintext, sendingSession, sendingIdentity);
+    }
+
+    private void prepareTextSend(Models.Conversation conversation, EditText text, View send, String plaintext,
+            Session sendingSession, DeviceIdentityManager.DeviceIdentity sendingIdentity) {
         send.setEnabled(false);
-        setChatStatus("Đang mã hóa bằng khóa cuộc trò chuyện…");
-        if (!networkAvailable) {
-            send.setEnabled(true);
-            showToast("Không có kết nối mạng");
-            return;
-        }
-        if (directV3) friendshipKeys.ensureDirectConversationKey(conversation, sendingUserId, sendingIdentity,
-                new FriendshipKeyManager.Callback() {
-                    @Override public void onSuccess(byte[] conversationKey) {
-                        runOnUiThread(() -> {
-                            if (selectedConversation != null && selectedConversation.id.equals(conversation.id)) {
-                                if (conversationAttachButton != null) conversationAttachButton.setEnabled(true);
-                                if (conversationImageButton != null) conversationImageButton.setEnabled(true);
-                            }
-                        });
-                        enqueueEncryptedTextMessage(conversation, text, send, plaintext, conversationKey,
-                                sendingAccountId, sendingUserId, sendingDeviceId, true);
-                    }
-
-                    @Override public void onFailure(ApiClient.ApiFailure failure) {
-                        send.setEnabled(true);
-                        setChatStatus("");
-                        showFailureToast(failure);
-                        handleAuthFailure(failure);
-                    }
-                });
-        else conversationKeys.ensureCurrent(conversation, sendingUserId, sendingIdentity,
-                new ConversationKeyManager.Callback() {
-            @Override
-            public void onSuccess(byte[] conversationKey) {
-                enqueueEncryptedTextMessage(conversation, text, send, plaintext, conversationKey,
-                        sendingAccountId, sendingUserId, sendingDeviceId, false);
+        setChatStatus("Đang chuẩn bị gửi tin nhắn…");
+        conversationKeys.prepareSend(conversation, sendingSession.userId(), sendingIdentity, false, new ApiClient.Callback<>() {
+            @Override public void onSuccess(ConversationKeyManager.PreparedSend prepared) {
+                if (selectedConversation != null && selectedConversation.id.equals(conversation.id)) {
+                    if (conversationAttachButton != null) conversationAttachButton.setEnabled(true);
+                    if (conversationImageButton != null) conversationImageButton.setEnabled(true);
+                }
+                enqueueEncryptedTextMessage(conversation, text, send, plaintext, prepared,
+                        sendingSession.userId().toString(), sendingSession.userId(), sendingIdentity.deviceId());
             }
-
-            @Override
-            public void onFailure(ApiClient.ApiFailure failure) {
-                send.setEnabled(true);
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                send.setEnabled(!"CHAT_FINGERPRINT_CHANGED".equals(failure.code()));
                 setChatStatus("");
                 showFailureToast(failure);
                 handleAuthFailure(failure);
@@ -9156,40 +8963,7 @@ public final class MainActivity extends Activity {
                     conversationInitialScrollPending = true;
                     loadMessages(conversation, false);
 
-                    friendshipKeys.ensureDirectConversationKey(conversation, sendingSession.userId(), sendingIdentity,
-                            new FriendshipKeyManager.Callback() {
-                                @Override public void onSuccess(byte[] conversationKey) {
-                                    if (!accountId.equals(currentAccountId())) {
-                                        java.util.Arrays.fill(conversationKey, (byte) 0);
-                                        return;
-                                    }
-                                    runOnUiThread(() -> {
-                                        if (selectedConversation != null
-                                                && selectedConversation.id.equals(conversation.id)) {
-                                            if (attach != null) attach.setEnabled(true);
-                                            if (image != null) image.setEnabled(true);
-                                            setChatStatus(realtimeConnected
-                                                    ? "● realtime · khóa đã sẵn sàng"
-                                                    : "○ REST · khóa đã sẵn sàng");
-                                        }
-                                        enqueueEncryptedTextMessage(conversation, text, send, plaintext,
-                                                conversationKey, accountId, sendingSession.userId(),
-                                                sendingIdentity.deviceId(), true);
-                                    });
-                                }
-
-                                @Override public void onFailure(ApiClient.ApiFailure failure) {
-                                    runOnUiThread(() -> {
-                                        if (selectedConversation != null
-                                                && selectedConversation.id.equals(conversation.id)) {
-                                            send.setEnabled(true);
-                                            setChatStatus("Chưa thiết lập được khóa chat. Hãy thử gửi lại khi có mạng.");
-                                        }
-                                        showFailureToast(failure);
-                                        handleAuthFailure(failure);
-                                    });
-                                }
-                            });
+                    prepareTextSend(conversation, text, send, plaintext, sendingSession, sendingIdentity);
                 });
             }
 
@@ -9208,25 +8982,22 @@ public final class MainActivity extends Activity {
     }
 
     private void enqueueEncryptedTextMessage(Models.Conversation conversation, EditText text, View send,
-            String plaintext, byte[] conversationKey, String accountId,
-            UUID senderUserId, UUID senderDeviceId, boolean directV3) {
+            String plaintext, ConversationKeyManager.PreparedSend prepared, String accountId,
+            UUID senderUserId, UUID senderDeviceId) {
         cryptoIo.execute(() -> {
-            try {
-                MessageCrypto.EncryptedPacket packet = directV3
-                        ? MessageCrypto.encryptDirectConversationPayload(senderDeviceId, conversation.id,
-                                conversation.membershipVersion, "TEXT", plaintext, conversationKey)
-                        : MessageCrypto.encryptConversationPayload(senderDeviceId, conversation.id,
-                                conversation.membershipVersion, "TEXT", plaintext, conversationKey);
-                java.util.Arrays.fill(conversationKey, (byte) 0);
+            try (ConversationKeyManager.WriteKey key = prepared.key()) {
+                MessageCrypto.EncryptedPacket packet = MessageCrypto.encrypt(conversation.id, key.keyId(),
+                        senderDeviceId, prepared.messageId(), null, plaintext,
+                        prepared.nonces().get(0), key.bytes());
                 runOnUiThread(() -> {
-                    if (!requireNetworkForAction()) {
+                    if (!accountId.equals(currentAccountId()) || !requireNetworkForAction()) {
                         send.setEnabled(true);
                         return;
                     }
                     chatRepository.enqueueTextMessage(accountId, conversation.id, senderDeviceId,
                         senderUserId, packet, new ChatRepository.Callback<>() {
                             @Override public void onSuccess(Void ignored) {
-                                text.setText("");
+                                if (plaintext.contentEquals(text.getText().toString().trim())) text.setText("");
                                 send.setEnabled(true);
                                 if (selectedConversation != null
                                         && selectedConversation.id.equals(conversation.id)) {
@@ -9237,9 +9008,7 @@ public final class MainActivity extends Activity {
                                         @Override public void onSuccess(Void sent) {
                                             if (selectedConversation != null
                                                     && selectedConversation.id.equals(conversation.id)) {
-                                                setChatStatus(realtimeConnected
-                                                        ? "● realtime · đã gửi tin nhắn"
-                                                        : "Đã gửi tin nhắn");
+                                                setChatStatus("");
                                                 showToast("Đã gửi tin nhắn.");
                                             }
                                         }
@@ -9265,7 +9034,6 @@ public final class MainActivity extends Activity {
                         });
                 });
             } catch (Exception exception) {
-                java.util.Arrays.fill(conversationKey, (byte) 0);
                 runOnUiThread(() -> {
                     send.setEnabled(true);
                     setChatStatus("");
@@ -9388,7 +9156,7 @@ public final class MainActivity extends Activity {
     private void processConversationSearchPage(Models.Conversation conversation, int generation,
             List<Models.WireMessage> page, String normalizedQuery,
             ConversationHistorySearch.Callback callback) {
-        Map<Long, byte[]> keys = new LinkedHashMap<>();
+        Map<UUID, byte[]> keys = new LinkedHashMap<>();
         ensureSearchHistoryKeys(conversation, generation, page, 0, keys, () -> cryptoIo.execute(() -> {
             ArrayList<ConversationHistorySearch.Match> matches = new ArrayList<>();
             int unreadable = 0;
@@ -9414,14 +9182,14 @@ public final class MainActivity extends Activity {
     }
 
     private void ensureSearchHistoryKeys(Models.Conversation conversation, int generation,
-            List<Models.WireMessage> messages, int index, Map<Long, byte[]> keys, Runnable completion) {
+            List<Models.WireMessage> messages, int index, Map<UUID, byte[]> keys, Runnable completion) {
         if (!isCurrentConversationSearch(conversation, generation)) {
             for (byte[] key : keys.values()) if (key != null) java.util.Arrays.fill(key, (byte) 0);
             return;
         }
         while (index < messages.size()) {
             Models.WireMessage message = messages.get(index);
-            if (message.protocolVersion >= 2 && !keys.containsKey(message.membershipVersion)) break;
+            if (!keys.containsKey(message.keyId)) break;
             index++;
         }
         if (index >= messages.size()) {
@@ -9430,15 +9198,15 @@ public final class MainActivity extends Activity {
         }
         Models.WireMessage message = messages.get(index);
         int nextIndex = index + 1;
-        conversationKeys.keyForVersion(conversation.id, message.membershipVersion, identity,
-                new ConversationKeyManager.Callback() {
+        conversationKeys.keyForId(conversation.id, message.keyId, identity,
+                new ApiClient.Callback<>() {
                     @Override public void onSuccess(byte[] rootKey) {
-                        keys.put(message.membershipVersion, rootKey);
+                        keys.put(message.keyId, rootKey);
                         ensureSearchHistoryKeys(conversation, generation, messages, nextIndex, keys, completion);
                     }
 
                     @Override public void onFailure(ApiClient.ApiFailure failure) {
-                        keys.put(message.membershipVersion, null);
+                        keys.put(message.keyId, null);
                         handleAuthFailure(failure);
                         ensureSearchHistoryKeys(conversation, generation, messages, nextIndex, keys, completion);
                     }
@@ -9447,8 +9215,8 @@ public final class MainActivity extends Activity {
 
     private String searchMessageText(DecryptedMessage message) {
         if (!"ATTACHMENT".equals(message.wire.packetKind)) return message.plaintext;
-        AttachmentMeta meta = attachmentMeta(message.plaintext, message.wire.attachmentIds);
-        return meta == null ? "" : meta.name;
+        Models.AttachmentReference meta = attachmentMeta(message.plaintext, message.wire);
+        return meta == null ? "" : meta.name();
     }
 
     private String searchSenderName(Models.WireMessage message, Models.Conversation conversation) {
@@ -9624,13 +9392,12 @@ public final class MainActivity extends Activity {
         chatRepository.syncConversation(accountId, conversation.id, null);
     }
 
-    private void addUniqueMessages(List<DecryptedMessage> destination, List<DecryptedMessage> additions) {
-        Set<Long> sequences = new HashSet<>();
-        for (DecryptedMessage existing : destination) sequences.add(existing.wire.sequenceNumber);
-        for (DecryptedMessage addition : additions) {
-            if (sequences.add(addition.wire.sequenceNumber)) destination.add(addition);
-        }
-        destination.sort((left, right) -> Long.compare(left.wire.sequenceNumber, right.wire.sequenceNumber));
+    private void mergeMessagesBySequence(List<DecryptedMessage> destination, List<DecryptedMessage> updates) {
+        Map<Long, DecryptedMessage> bySequence = new java.util.TreeMap<>();
+        for (DecryptedMessage existing : destination) bySequence.put(existing.wire.sequenceNumber, existing);
+        for (DecryptedMessage update : updates) bySequence.put(update.wire.sequenceNumber, update);
+        destination.clear();
+        destination.addAll(bySequence.values());
     }
 
     private void loadMessages(Models.Conversation conversation, boolean append) {
@@ -9698,21 +9465,12 @@ public final class MainActivity extends Activity {
                 for (MessageOutboxEntity row : safeRows) {
                     byte[] key = null;
                     try {
-                        key = row.protocolVersion >= MessageCrypto.DIRECT_PROTOCOL_VERSION
-                                ? conversationKeyStore.load(conversation.id, row.membershipVersion)
-                                : conversationKeyStore.loadAcknowledged(conversation.id, row.membershipVersion);
-                        if (key == null) continue;
                         Models.WireMessage wire = row.toPendingWireMessage();
-                        String plaintext = wire.protocolVersion >= MessageCrypto.DIRECT_PROTOCOL_VERSION
-                                ? MessageCrypto.decryptDirectConversationPayload(
-                                        key, conversation.id, wire.senderDeviceId, wire.clientMessageId,
-                                        wire.membershipVersion, wire.packetKind, wire.nonce, wire.ciphertext)
-                                : MessageCrypto.decryptConversationPayload(
-                                        key, conversation.id, wire.senderDeviceId, wire.clientMessageId,
-                                        wire.membershipVersion, wire.packetKind, wire.nonce, wire.ciphertext);
+                        key = conversationKeys.loadLocal(conversation.id, wire.keyId, identity, UUID.fromString(accountId));
+                        String plaintext = decryptChatPacket(conversation.id, wire, key);
                         decrypted.add(new DecryptedMessage(wire, plaintext, true, row.state));
                     } catch (Exception exception) {
-                        // A queued item stays encrypted and visible as unavailable if its local key is gone.
+                        decrypted.add(new DecryptedMessage(row.toPendingWireMessage(), "", true, row.state, true));
                     } finally {
                         if (key != null) java.util.Arrays.fill(key, (byte) 0);
                     }
@@ -9735,19 +9493,19 @@ public final class MainActivity extends Activity {
             Models.Conversation cachedConversation, List<MessageOutboxEntity> rows) {
         if (!networkAvailable || !accountId.equals(currentAccountId())
                 || selectedConversation == null || !selectedConversation.id.equals(cachedConversation.id)) return;
-        boolean staleVersionWaiting = false;
+        boolean staleKeyWaiting = false;
         for (MessageOutboxEntity row : rows) {
             if (MessageOutboxEntity.WAITING_FOR_KEY_REFRESH.equals(row.state)
-                    && row.membershipVersion == cachedConversation.membershipVersion) {
-                staleVersionWaiting = true;
+                    && (cachedConversation.keyId == null || row.keyId.equals(cachedConversation.keyId.toString()))) {
+                staleKeyWaiting = true;
                 break;
             }
         }
-        if (!staleVersionWaiting) return;
-        String refreshKey = accountId + ":" + cachedConversation.id + ":" + cachedConversation.membershipVersion;
-        if (!refreshedStaleOutboxVersions.add(refreshKey)) return;
+        if (!staleKeyWaiting) return;
+        String refreshKey = accountId + ":" + cachedConversation.id + ":" + cachedConversation.keyId;
+        if (!refreshedStaleOutboxKeys.add(refreshKey)) return;
         chatRepository.syncConversations(accountId, new ChatRepository.Callback<>() {
-            @Override public void onSuccess(Void ignored) {
+            @Override public void onSuccess(List<Models.Conversation> ignored) {
                 if (!accountId.equals(currentAccountId())) return;
                 LiveData<List<Models.Conversation>> source = chatRepository.observeConversations(accountId);
                 source.observeForever(new Observer<>() {
@@ -9772,7 +9530,7 @@ public final class MainActivity extends Activity {
             }
 
             @Override public void onFailure(Exception failure) {
-                refreshedStaleOutboxVersions.remove(refreshKey);
+                refreshedStaleOutboxKeys.remove(refreshKey);
                 if (failure instanceof ApiClient.ApiFailure apiFailure) handleAuthFailure(apiFailure);
             }
         });
@@ -9837,27 +9595,23 @@ public final class MainActivity extends Activity {
     }
 
     private void ensureHistoryKeys(Models.Conversation conversation, boolean append,
-            List<Models.WireMessage> messages, int index, Map<Long, byte[]> keys, int viewGeneration) {
+            List<Models.WireMessage> messages, int index, Map<UUID, byte[]> keys, int viewGeneration) {
         if (viewGeneration != conversationViewGeneration) {
             zeroHistoryKeys(keys);
             return;
         }
-        while (index < messages.size() && messages.get(index).protocolVersion < 2) index++;
+        while (index < messages.size() && keys.containsKey(messages.get(index).keyId)) index++;
         if (index >= messages.size()) {
             cryptoIo.execute(() -> decryptAndRender(conversation, append, messages, keys, viewGeneration));
             return;
         }
         Models.WireMessage message = messages.get(index);
-        if (keys.containsKey(message.membershipVersion)) {
-            ensureHistoryKeys(conversation, append, messages, index + 1, keys, viewGeneration);
-            return;
-        }
         int nextIndex = index + 1;
-        conversationKeys.keyForVersion(conversation.id, message.membershipVersion, identity,
-                new ConversationKeyManager.Callback() {
+        conversationKeys.keyForId(conversation.id, message.keyId, identity,
+                new ApiClient.Callback<>() {
                     @Override
                     public void onSuccess(byte[] rootKey) {
-                        keys.put(message.membershipVersion, rootKey);
+                        keys.put(message.keyId, rootKey);
                         ensureHistoryKeys(conversation, append, messages, nextIndex, keys, viewGeneration);
                     }
 
@@ -9867,19 +9621,20 @@ public final class MainActivity extends Activity {
                             zeroHistoryKeys(keys);
                             return;
                         }
-                        cryptoIo.execute(() -> decryptAndRender(conversation, append, messages, keys, viewGeneration));
+                        keys.put(message.keyId, null);
+                        ensureHistoryKeys(conversation, append, messages, nextIndex, keys, viewGeneration);
                         handleAuthFailure(failure);
                     }
                 });
     }
 
-    private static void zeroHistoryKeys(Map<Long, byte[]> keys) {
+    private static void zeroHistoryKeys(Map<UUID, byte[]> keys) {
         for (byte[] key : keys.values()) if (key != null) java.util.Arrays.fill(key, (byte) 0);
         keys.clear();
     }
 
     private void decryptAndRender(Models.Conversation conversation, boolean append,
-            List<Models.WireMessage> messages, Map<Long, byte[]> conversationKeyByVersion, int viewGeneration) {
+            List<Models.WireMessage> messages, Map<UUID, byte[]> conversationKeyByVersion, int viewGeneration) {
         if (viewGeneration != conversationViewGeneration) {
             zeroHistoryKeys(conversationKeyByVersion);
             return;
@@ -9896,7 +9651,7 @@ public final class MainActivity extends Activity {
                 return;
             }
             if (conversationHistoryContextMode && conversationSearchActive) return;
-            addUniqueMessages(conversationMessages, decrypted);
+            mergeMessagesBySequence(conversationMessages, decrypted);
             lastMessageSequence = Math.max(lastMessageSequence, finalNewest);
             if (!conversationHistoryContextMode) {
                 setChatStatus(realtimeConnected ? "● realtime · đã đồng bộ" : "○ REST · đã đồng bộ");
@@ -9907,35 +9662,25 @@ public final class MainActivity extends Activity {
     }
 
     private List<DecryptedMessage> decryptMessages(Models.Conversation conversation,
-            List<Models.WireMessage> messages, Map<Long, byte[]> conversationKeyByVersion) {
+            List<Models.WireMessage> messages, Map<UUID, byte[]> conversationKeyByVersion) {
         List<DecryptedMessage> decrypted = new ArrayList<>();
         for (Models.WireMessage message : messages) {
             String plaintext;
             boolean decryptionFailed = false;
             try {
-                if (message.protocolVersion >= 2) {
-                    byte[] key = conversationKeyByVersion.get(message.membershipVersion);
-                    if (key == null) throw new IllegalStateException("Conversation key is unavailable.");
-                    plaintext = message.protocolVersion >= MessageCrypto.DIRECT_PROTOCOL_VERSION
-                            ? MessageCrypto.decryptDirectConversationPayload(
-                                    key, conversation.id, message.senderDeviceId, message.clientMessageId,
-                                    message.membershipVersion, message.packetKind, message.nonce, message.ciphertext)
-                            : MessageCrypto.decryptConversationPayload(
-                                    key, conversation.id, message.senderDeviceId, message.clientMessageId,
-                                    message.membershipVersion, message.packetKind, message.nonce, message.ciphertext);
-                } else {
-                    plaintext = MessageCrypto.decryptText(
-                            identities, identity, conversation.id, message.senderDeviceId, message.clientMessageId,
-                            message.membershipVersion, message.packetKind, message.nonce, message.ciphertext,
-                            message.ownEnvelope);
-                }
+                plaintext = decryptChatPacket(conversation.id, message, conversationKeyByVersion.get(message.keyId));
             } catch (Exception exception) {
-                plaintext = "Không thể mở khoá nội dung bằng thiết bị hiện tại.";
+                plaintext = "";
                 decryptionFailed = true;
             }
             decrypted.add(new DecryptedMessage(message, plaintext, false, null, decryptionFailed));
         }
         return decrypted;
+    }
+
+    private static String decryptChatPacket(UUID conversationId, Models.WireMessage message, byte[] key) throws Exception {
+        return MessageCrypto.decrypt(conversationId, message.keyId, message.senderDeviceId,
+                message.clientMessageId, message.packetKind, message.attachmentIds, message.nonce, message.ciphertext, key);
     }
 
     private void renderConversationTimeline() {
@@ -10197,13 +9942,16 @@ public final class MainActivity extends Activity {
             senderLabel.setMaxLines(1);
             senderLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
         }
-        AttachmentMeta attachment = "ATTACHMENT".equals(message.wire.packetKind)
-                ? attachmentMeta(message.plaintext, message.wire.attachmentIds) : null;
+        Models.AttachmentReference attachment = !message.decryptionFailed && "ATTACHMENT".equals(message.wire.packetKind)
+                ? attachmentMeta(message.plaintext, message.wire) : null;
         View bubble;
         if (attachment != null) {
             bubble = attachmentMessageBubble(message, attachment, own, payloadMaxWidth, groupIncoming);
         } else {
             TextView textBubble = Ui.body(this, displayMessageText(message));
+            if (message.decryptionFailed) {
+                textBubble.setTypeface(textBubble.getTypeface(), android.graphics.Typeface.ITALIC);
+            }
             textBubble.setTextSize(16);
             textBubble.setTextColor(own ? Color.WHITE : getColor(R.color.ink));
             if (!groupIncoming) {
@@ -10257,14 +10005,14 @@ public final class MainActivity extends Activity {
         }
         if (attachment != null && !isImageAttachment(attachment)) {
             bubble.setOnClickListener(view -> downloadAttachment(attachment));
-            bubble.setContentDescription("Tải tệp " + attachment.name + ", "
-                    + formatAttachmentSize(attachment.originalSize));
+            bubble.setContentDescription("Tải tệp " + attachment.name() + ", "
+                    + formatAttachmentSize(attachment.originalSize()));
         }
         return outer;
     }
 
     private View attachmentMessageBubble(
-            DecryptedMessage message, AttachmentMeta attachment, boolean own, int maxWidth,
+            DecryptedMessage message, Models.AttachmentReference attachment, boolean own, int maxWidth,
             boolean groupIncoming) {
         if (isImageAttachment(attachment)) return imageAttachmentBubble(attachment, maxWidth);
 
@@ -10287,12 +10035,12 @@ public final class MainActivity extends Activity {
         fileCard.addView(fileIcon, new LinearLayout.LayoutParams(Ui.dp(this, 24), Ui.dp(this, 24)));
 
         LinearLayout fileDetails = Ui.column(this, 2);
-        TextView fileName = Ui.body(this, attachment.name);
+        TextView fileName = Ui.body(this, attachment.name());
         fileName.setTextSize(16);
         fileName.setMaxLines(1);
         fileName.setEllipsize(android.text.TextUtils.TruncateAt.END);
         fileName.setMaxWidth(Math.max(Ui.dp(this, 76), maxWidth - Ui.dp(this, 88)));
-        TextView fileSize = Ui.muted(this, formatAttachmentSize(attachment.originalSize));
+        TextView fileSize = Ui.muted(this, formatAttachmentSize(attachment.originalSize()));
         fileSize.setTextSize(12);
         fileSize.setMaxLines(1);
         fileSize.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -10300,13 +10048,13 @@ public final class MainActivity extends Activity {
         fileDetails.addView(fileSize, Ui.matchWidthWrap());
         fileCard.addView(fileDetails, Ui.wrap());
         messageSurface.addView(fileCard, Ui.wrap());
-        messageSurface.setContentDescription("Tệp " + attachment.name + ", "
-                + formatAttachmentSize(attachment.originalSize));
+        messageSurface.setContentDescription("Tệp " + attachment.name() + ", "
+                + formatAttachmentSize(attachment.originalSize()));
         return messageSurface;
     }
 
-    private View imageAttachmentBubble(AttachmentMeta attachment, int maxWidth) {
-        Bitmap preview = attachmentPreviewBitmaps.get(attachment.attachmentId);
+    private View imageAttachmentBubble(Models.AttachmentReference attachment, int maxWidth) {
+        Bitmap preview = attachmentPreviewBitmaps.get(attachment.attachmentId());
         if (preview != null && !preview.isRecycled()) {
             int imageWidth = Math.max(Ui.dp(this, 172), Math.min(maxWidth, Ui.dp(this, 280)));
             float imageAspectRatio = (float) preview.getHeight() / Math.max(1, preview.getWidth());
@@ -10320,7 +10068,7 @@ public final class MainActivity extends Activity {
             FrameLayout imageFrame = new FrameLayout(this);
             imageFrame.setBackgroundResource(R.drawable.bg_attachment_image);
             imageFrame.setClipToOutline(true);
-            imageFrame.setContentDescription("Ảnh: " + attachment.name);
+            imageFrame.setContentDescription("Ảnh: " + attachment.name());
 
             ImageView image = new ImageView(this);
             image.setImageBitmap(preview);
@@ -10333,14 +10081,14 @@ public final class MainActivity extends Activity {
         FrameLayout previewFrame = new FrameLayout(this);
         previewFrame.setBackgroundResource(R.drawable.bg_attachment_image);
         previewFrame.setClipToOutline(true);
-        if (!networkAvailable && !imagePreviewDownloads.contains(attachment.attachmentId)) {
-            imagePreviewFailures.add(attachment.attachmentId);
-            imagePreviewOfflineFailures.add(attachment.attachmentId);
+        if (!networkAvailable && !imagePreviewDownloads.contains(attachment.attachmentId())) {
+            imagePreviewFailures.add(attachment.attachmentId());
+            imagePreviewOfflineFailures.add(attachment.attachmentId());
         }
-        boolean failed = imagePreviewFailures.contains(attachment.attachmentId);
-        String failureMessage = imagePreviewOfflineFailures.contains(attachment.attachmentId)
+        boolean failed = imagePreviewFailures.contains(attachment.attachmentId());
+        String failureMessage = imagePreviewOfflineFailures.contains(attachment.attachmentId())
                 ? "Cần kết nối mạng để tải ảnh"
-                : imagePreviewServerFailures.contains(attachment.attachmentId)
+                : imagePreviewServerFailures.contains(attachment.attachmentId())
                         ? "Không kết nối được máy chủ · chạm để thử lại"
                         : "Không tải được ảnh · chạm để thử lại";
         TextView state = Ui.muted(this, failed ? failureMessage : "");
@@ -10349,12 +10097,12 @@ public final class MainActivity extends Activity {
         state.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
         previewFrame.addView(state, new FrameLayout.LayoutParams(
                 previewWidth, Ui.dp(this, 180), Gravity.CENTER));
-        previewFrame.setContentDescription("Ảnh trong tin nhắn: " + attachment.name);
-        if (failed && !imagePreviewOfflineFailures.contains(attachment.attachmentId)) {
+        previewFrame.setContentDescription("Ảnh trong tin nhắn: " + attachment.name());
+        if (failed && !imagePreviewOfflineFailures.contains(attachment.attachmentId())) {
             previewFrame.setOnClickListener(view -> {
-                imagePreviewFailures.remove(attachment.attachmentId);
-                imagePreviewOfflineFailures.remove(attachment.attachmentId);
-                imagePreviewServerFailures.remove(attachment.attachmentId);
+                imagePreviewFailures.remove(attachment.attachmentId());
+                imagePreviewOfflineFailures.remove(attachment.attachmentId());
+                imagePreviewServerFailures.remove(attachment.attachmentId());
                 ensureAttachmentImagePreview(attachment);
                 if (conversationTimelineAdapter != null) conversationTimelineAdapter.notifyDataSetChanged();
             });
@@ -10364,8 +10112,8 @@ public final class MainActivity extends Activity {
         return previewFrame;
     }
 
-    private void ensureAttachmentImagePreview(AttachmentMeta attachment) {
-        UUID attachmentId = attachment.attachmentId;
+    private void ensureAttachmentImagePreview(Models.AttachmentReference attachment) {
+        UUID attachmentId = attachment.attachmentId();
         if (identity == null || attachmentDownloader == null
                 || attachmentPreviewBitmaps.get(attachmentId) != null
                 || imagePreviewDownloads.contains(attachmentId)
@@ -10373,8 +10121,9 @@ public final class MainActivity extends Activity {
 
         String requestedAccountId = currentAccountId();
         UUID requestedConversationId = selectedConversation == null ? null : selectedConversation.id;
+        if (requestedConversationId == null) return;
         imagePreviewDownloads.add(attachmentId);
-        attachmentDownloader.downloadAndDecryptPreview(attachmentId, identity, attachment.name,
+        attachmentDownloader.downloadAndDecryptPreview(requestedConversationId, attachment, identity,
                 new AttachmentDownloader.Callback() {
                     @Override
                     public void onProgress(String ignored) {
@@ -10457,11 +10206,11 @@ public final class MainActivity extends Activity {
         return BitmapFactory.decodeFile(file.getAbsolutePath(), options);
     }
 
-    private boolean isImageAttachment(AttachmentMeta attachment) {
-        if (attachment.mimeType != null && attachment.mimeType.toLowerCase(Locale.ROOT).startsWith("image/")) {
+    private boolean isImageAttachment(Models.AttachmentReference attachment) {
+        if (attachment.mimeType() != null && attachment.mimeType().toLowerCase(Locale.ROOT).startsWith("image/")) {
             return true;
         }
-        String name = attachment.name == null ? "" : attachment.name.toLowerCase(Locale.ROOT);
+        String name = attachment.name() == null ? "" : attachment.name().toLowerCase(Locale.ROOT);
         return name.endsWith(".jpg") || name.endsWith(".jpeg") || name.endsWith(".png")
                 || name.endsWith(".gif") || name.endsWith(".webp") || name.endsWith(".bmp")
                 || name.endsWith(".heic") || name.endsWith(".heif") || name.endsWith(".avif");
@@ -10618,35 +10367,37 @@ public final class MainActivity extends Activity {
     }
 
     private String displayMessageText(DecryptedMessage message) {
+        if (message.decryptionFailed) return "Không thể giải mã tin nhắn.";
         if (!"ATTACHMENT".equals(message.wire.packetKind)) {
             return message.plaintext;
         }
-        AttachmentMeta meta = attachmentMeta(message.plaintext, message.wire.attachmentIds);
-        return meta == null ? "Tệp đính kèm" : meta.name;
+        Models.AttachmentReference meta = attachmentMeta(message.plaintext, message.wire);
+        return meta == null ? "Tệp đính kèm" : meta.name();
     }
 
-    private AttachmentMeta attachmentMeta(String plaintext, List<UUID> attachmentIds) {
+    private Models.AttachmentReference attachmentMeta(String plaintext, Models.WireMessage message) {
         try {
             JSONObject payload = new JSONObject(plaintext);
             JSONArray files = payload.getJSONArray("files");
-            if (files.length() == 0) {
-                return null;
-            }
+            if (!"attachment".equals(payload.getString("kind")) || files.length() != 1 || message.attachmentIds.size() != 1) return null;
             JSONObject file = files.getJSONObject(0);
-            UUID attachmentId = UUID.fromString(file.optString("attachmentId",
-                    attachmentIds.isEmpty() ? "" : attachmentIds.get(0).toString()));
-            long originalSize = file.has("originalSize") ? file.optLong("originalSize", -1) : -1;
-            return new AttachmentMeta(attachmentId, file.optString("name", "Tệp đã mã hoá"),
-                    file.optString("mimeType", null), originalSize);
+            UUID id = UUID.fromString(file.getString("attachmentId"));
+            long size = file.getLong("originalSize");
+            int count = file.getInt("chunkCount");
+            String digest = file.getString("ciphertextSha256");
+            if (!id.equals(message.attachmentIds.get(0)) || size < 1 || size > 25 * 1024 * 1024
+                    || count < 1 || count > 25 || com.chatapp.android.crypto.Base64Url.decode(digest).length != 32) return null;
+            return new Models.AttachmentReference(id, message.keyId, message.senderDeviceId,
+                    file.getString("name"), file.getString("mimeType"), size, count, digest);
         } catch (Exception ignored) {
-            return attachmentIds.isEmpty() ? null
-                    : new AttachmentMeta(attachmentIds.get(0), "Tệp đã mã hoá", null, -1);
+            return null;
         }
     }
 
-    private void downloadAttachment(AttachmentMeta meta) {
-        setChatStatus("Đang tải và giải mã " + meta.name + "…");
-        attachmentDownloader.downloadAndDecrypt(meta.attachmentId, identity, meta.name, new AttachmentDownloader.Callback() {
+    private void downloadAttachment(Models.AttachmentReference meta) {
+        setChatStatus("Đang tải và giải mã " + meta.name() + "…");
+        if (selectedConversation == null) return;
+        attachmentDownloader.downloadAndDecrypt(selectedConversation.id, meta, identity, new AttachmentDownloader.Callback() {
             @Override
             public void onProgress(String status) {
                 runOnUiThread(() -> setChatStatus(status));
@@ -10788,6 +10539,15 @@ public final class MainActivity extends Activity {
             }
 
             @Override
+            public void onFailure(ApiClient.ApiFailure failure) {
+                runOnUiThread(() -> {
+                    setChatStatus("");
+                    showFailureToast(failure, "Không thể gửi tệp. Hãy thử lại.");
+                    handleAuthFailure(failure);
+                });
+            }
+
+            @Override
             public void onFailure(String userMessage) {
                 runOnUiThread(() -> {
                     setChatStatus("");
@@ -10849,7 +10609,7 @@ public final class MainActivity extends Activity {
         pendingDirectFriend = friend;
         pendingDirectCreationInProgress = false;
         Models.Conversation draft = new Models.Conversation(
-                draftId, "DIRECT", friendName, ownerId, 1, "ACTIVE", false, true,
+                draftId, "DIRECT", friendName, ownerId, null, "ACTIVE", false, true,
                 List.of(ownerId, friend.userId), names, 0, null);
         showConversation(draft);
     }
@@ -11203,7 +10963,7 @@ public final class MainActivity extends Activity {
                                 }
                                 Models.Conversation updated = new Models.Conversation(
                                         conversation.id, conversation.type, conversation.title, conversation.ownerUserId,
-                                        conversation.membershipVersion, conversation.status, conversation.keyReady,
+                                        conversation.keyId, conversation.status, conversation.keyReady,
                                         conversation.keySetupRequired, updatedMemberIds, updatedMemberNames,
                                         conversation.latestSequence, conversation.latestMessage, conversation.groupAvatarId);
                                 showConversation(updated);
@@ -11215,7 +10975,7 @@ public final class MainActivity extends Activity {
                             runOnUiThread(() -> {
                                 if (!isCurrentScreen()) return;
                                 groupAdditionRequestInFlight = false;
-                                if ("MEMBERSHIP_VERSION_STALE".equals(failure.code())
+                                if ("GROUP_ADDITION_CHANGED".equals(failure.code())
                                         || "GROUP_MEMBER_ALREADY_PRESENT".equals(failure.code())
                                         || "GROUP_MEMBER_LIMIT_EXCEEDED".equals(failure.code())) {
                                     groupAdditionReturnConversation = null;
@@ -11226,8 +10986,7 @@ public final class MainActivity extends Activity {
                                     return;
                                 }
                                 if ("GROUP_ADDITION_EXPIRED".equals(failure.code())
-                                        || "GROUP_RECIPIENT_DEVICES_CHANGED".equals(failure.code())
-                                        || "GROUP_HISTORY_KEYS_INCOMPLETE".equals(failure.code())) {
+                                        || "GROUP_RECIPIENT_DEVICES_CHANGED".equals(failure.code())) {
                                     operationId[0] = null;
                                     operationSelection[0] = null;
                                 }
@@ -11577,9 +11336,9 @@ public final class MainActivity extends Activity {
                         return;
                     }
                     conversationKeys.ensureCurrent(conversation, creatorSession.userId(), creatorIdentity,
-                            new ConversationKeyManager.Callback() {
-                                @Override public void onSuccess(byte[] rootKey) {
-                                    if (rootKey != null) java.util.Arrays.fill(rootKey, (byte) 0);
+                            new ApiClient.Callback<>() {
+                                @Override public void onSuccess(ConversationKeyManager.WriteKey key) {
+                                    key.close();
                                     runOnUiThread(() -> {
                                         groupCreationRequestInFlight = false;
                                         refreshConversationCache();
@@ -12101,9 +11860,9 @@ public final class MainActivity extends Activity {
                             return;
                         }
                         conversationKeys.ensureCurrent(conversation, creatorSession.userId(), creatorIdentity,
-                                new ConversationKeyManager.Callback() {
-                                    @Override public void onSuccess(byte[] rootKey) {
-                                        if (rootKey != null) java.util.Arrays.fill(rootKey, (byte) 0);
+                                new ApiClient.Callback<>() {
+                                @Override public void onSuccess(ConversationKeyManager.WriteKey key) {
+                                    key.close();
                                         runOnUiThread(() -> {
                                             refreshConversationCache();
                                             if (creatorSession.userId().equals(session == null ? null : session.userId())) {
@@ -12411,7 +12170,7 @@ public final class MainActivity extends Activity {
                             if (selectedConversation != null && selectedConversation.id.equals(conversation.id)) {
                                 Models.Conversation current = selectedConversation;
                                 selectedConversation = new Models.Conversation(current.id, current.type, current.title,
-                                        current.ownerUserId, current.membershipVersion, "CLOSED", current.keyReady,
+                                        current.ownerUserId, current.keyId, "CLOSED", current.keyReady,
                                         current.keySetupRequired, current.memberUserIds, current.memberDisplayNames,
                                         current.latestSequence, current.latestMessage, current.groupAvatarId);
                                 showClosedGroupHistory();
@@ -12441,7 +12200,6 @@ public final class MainActivity extends Activity {
                 if ("accept".equals(action)) {
                     refreshConversationCache();
                     showToast("Đã đồng ý lời mời kết bạn.");
-                    startAcceptedFriendKeySetup(userId);
                 } else {
                     showToast("Đã xoá lời mời kết bạn.");
                 }
@@ -12465,22 +12223,6 @@ public final class MainActivity extends Activity {
         renderHomeFriendList(homeIncomingFriendList, cachedHomeIncomingFriends, true);
     }
 
-    private void startAcceptedFriendKeySetup(UUID friendId) {
-        if (session == null || identity == null) return;
-        UUID ownUserId = session.userId();
-        friendshipKeys.ensureFriendshipKey(ownUserId, friendId, identity,
-                new FriendshipKeyManager.Callback() {
-                    @Override public void onSuccess(byte[] pairKey) {
-                        if (pairKey != null) java.util.Arrays.fill(pairKey, (byte) 0);
-                    }
-
-                    @Override public void onFailure(ApiClient.ApiFailure failure) {
-                        runOnUiThread(() -> showFailureToast(failure,
-                                "Chưa thiết lập được khóa. App sẽ thử lại khi đồng bộ."));
-                        handleAuthFailure(failure);
-                    }
-                });
-    }
 
     private void confirmLogout() {
         new AlertDialog.Builder(this)
@@ -12542,9 +12284,9 @@ public final class MainActivity extends Activity {
         if (accountId != null) clearPeerAvatarViewer(accountId);
         if (clearSwitchedOutDeviceData) {
             conversationKeyStore.clearAll();
+            conversationKeys.clearPublicContexts();
             if (accountId != null) {
                 try {
-                    friendshipKeyStore.clearAll();
                     accountIdentities.clear(UUID.fromString(accountId));
                 } catch (Exception exception) {
                     showToast("Không thể xoá toàn bộ khóa đã lưu trên thiết bị cũ.");
@@ -12763,10 +12505,9 @@ public final class MainActivity extends Activity {
                 if (!isCurrentRealtimeConnection(connectionGeneration, connectionSession)) return;
                 chatRepository.handleRealtimeEvent(connectionSession.userId().toString(), event);
                 if (event != null && "conversation.members.changed".equals(event.type)) {
-                    syncCurrentAccount();
+                    syncRecentConversationMessages(connectionSession.userId().toString());
                 }
                 if (event != null && "friendship.changed".equals(event.type)) {
-                    bootstrapAcceptedFriendKeys();
                     if (refreshOpenSearchProfile != null) refreshOpenSearchProfile.run();
                     if (globalSearchField != null && globalSearchField.isAttachedToWindow()
                             && homeSearchResults != null && globalUserSearchQuery.trim().length() >= 2) {
@@ -12894,10 +12635,25 @@ public final class MainActivity extends Activity {
     }
 
     private void showFailureToast(ApiClient.ApiFailure failure, String fallback) {
+        if (failure != null && "CHAT_FINGERPRINT_CHANGED".equals(failure.code())) {
+            if (!isFinishing()) new AlertDialog.Builder(this)
+                    .setTitle("Khóa bảo mật đã thay đổi")
+                    .setMessage("Hãy xác minh khóa với người bạn đang trò chuyện trước khi tiếp tục.")
+                    .setPositiveButton("Đóng", null)
+                    .show();
+            return;
+        }
+
+        if (failure == null) {
+            showToast(fallback);
+            return;
+        }
         int status = failure.httpStatus();
         String message;
         if (failure.requiresSignIn()) {
             message = "Phiên đã hết hạn. Hãy đăng nhập lại.";
+        } else if ("GROUP_NONCE_LIMIT_REACHED".equals(failure.code())) {
+            message = "Nhóm đã hết hạn mức gửi.";
         } else if ("NO_NETWORK".equals(failure.code())) {
             message = "Không có kết nối mạng.";
         } else if (status == 0 && "NETWORK_OR_PROTOCOL_ERROR".equals(failure.code())) {
@@ -13079,20 +12835,6 @@ public final class MainActivity extends Activity {
 
         static TimelineRow groupClosed() {
             return new TimelineRow("group:closed", null, false, "Trưởng nhóm đã xoá nhóm");
-        }
-    }
-
-    private static final class AttachmentMeta {
-        private final UUID attachmentId;
-        private final String name;
-        private final String mimeType;
-        private final long originalSize;
-
-        private AttachmentMeta(UUID attachmentId, String name, String mimeType, long originalSize) {
-            this.attachmentId = attachmentId;
-            this.name = name;
-            this.mimeType = mimeType;
-            this.originalSize = originalSize;
         }
     }
 

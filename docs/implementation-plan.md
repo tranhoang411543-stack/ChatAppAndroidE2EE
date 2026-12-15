@@ -1,5 +1,7 @@
 # Kế hoạch triển khai và trạng thái v1
 
+> Kế hoạch khởi tạo dự án. Thiết kế mã hóa hiện hành nằm trong [giao thức chung](protocol.md).
+
 ## Pha 1 — Nền tảng local và dữ liệu: hoàn thành trong source
 
 - Docker Compose cho PostgreSQL 17 và Mailpit local.

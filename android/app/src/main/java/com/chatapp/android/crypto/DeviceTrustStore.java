@@ -51,4 +51,16 @@ public final class DeviceTrustStore {
         }
         return newlyPinned;
     }
+    public synchronized void verifyAndPinAccountKey(java.util.UUID ownId, java.util.UUID peerId, byte[] publicKey)
+            throws GeneralSecurityException {
+        String key = "account-key." + ownId + "." + peerId;
+        String fingerprint = Base64Url.encode(java.security.MessageDigest.getInstance("SHA-256").digest(publicKey));
+        String previous = preferences.getString(key, null);
+        if (previous != null && !previous.equals(fingerprint)) {
+            throw new SecurityException("Account key fingerprint changed.");
+        }
+        if (previous == null && !preferences.edit().putString(key, fingerprint).commit()) {
+            throw new GeneralSecurityException("Unable to persist account fingerprint.");
+        }
+    }
 }

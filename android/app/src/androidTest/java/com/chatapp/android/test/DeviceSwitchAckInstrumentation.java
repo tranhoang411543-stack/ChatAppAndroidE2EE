@@ -56,82 +56,65 @@ public final class DeviceSwitchAckInstrumentation {
         ApiClient api = new ApiClient(context, new SecureSessionStore(context));
         ConversationKeyStore store = new ConversationKeyStore(context);
         UUID conversation = UUID.randomUUID(), epoch = UUID.randomUUID();
-        byte[] oldRoot = new byte[32], transferredRoot = new byte[32];
+        byte[] oldRoot = new byte[16], transferredRoot = new byte[16];
         Arrays.fill(oldRoot, (byte) 0x14);
         Arrays.fill(transferredRoot, (byte) 0x53);
         try {
             source = identities.createFreshForAccount("switch-ack-source-" + UUID.randomUUID());
             target = identities.createFreshForAccount("switch-ack-target-" + UUID.randomUUID());
-            MessageCrypto.KeyEnvelope envelope = MessageCrypto.createConversationKeyEnvelopes(transferredRoot, source,
-                    conversation, epoch, 1, List.of(new MessageCrypto.RecipientDevice(
+            MessageCrypto.KeyEnvelope envelope = MessageCrypto.wrapGroupKey(transferredRoot, identities, source,
+                    conversation, epoch, List.of(new MessageCrypto.RecipientDevice(
                             target.deviceId(), target.agreementPublicKey()))).get(0);
-            store.save(conversation, 1, oldRoot);
-            ConversationKeyManager manager = new ConversationKeyManager(api, identities, new DeviceTrustStore(context), store);
-            Field field = ConversationKeyManager.class.getDeclaredField("acknowledged");
-            field.setAccessible(true);
-            ((Set<String>) field.get(manager)).add(conversation + ":1");
+            store.save(target.deviceId(), epoch, oldRoot);
+            ConversationKeyManager manager = new ConversationKeyManager(context, api, identities,
+                    new com.chatapp.android.crypto.AccountIdentityManager(context), new DeviceTrustStore(context), store);
             api.setDeviceSwitchToken("isolated-switch-test");
 
-            try (AckServer server = new AckServer(conversation, epoch, source.deviceId(), envelope, false)) {
-                CountDownLatch completed = new CountDownLatch(1);
-                AtomicReference<byte[]> actual = new AtomicReference<>();
-                AtomicReference<ApiClient.ApiFailure> failure = new AtomicReference<>();
-                manager.ensureVersion(conversation, 1, target, new ConversationKeyManager.Callback() {
-                    @Override public void onSuccess(byte[] key) { actual.set(key); completed.countDown(); }
-                    @Override public void onFailure(ApiClient.ApiFailure error) { failure.set(error); completed.countDown(); }
-                });
-                require(completed.await(8, TimeUnit.SECONDS), "Restoring the key timed out.");
-                require(failure.get() == null, "Restoring the transferred key failed.");
-                require(actual.get() != null && MessageDigest.isEqual(transferredRoot, actual.get()),
+            try (AckServer server = new AckServer(conversation, epoch, source, envelope, false)) {
+                require(restore(manager, conversation, epoch, target) == null, "Restoring the transferred group key failed.");
+                byte[] actual = store.load(target.deviceId(), epoch);
+                require(actual != null && MessageDigest.isEqual(transferredRoot, actual),
                         "Device switch reused an old local key instead of the target envelope.");
-                Arrays.fill(actual.get(), (byte) 0);
+                Arrays.fill(actual, (byte) 0);
                 require(server.complete.await(5, TimeUnit.SECONDS) && server.error.get() == null,
-                        "Device switch did not send a fresh server acknowledgement.");
+                        "Device switch did not acknowledge the target envelope.");
                 require(server.envelopes.get() == 1 && server.acks.get() == 1,
                         "Expected one target envelope and one acknowledgement.");
-                require(store.isAcknowledged(conversation, 1), "The confirmed acknowledgement was not persisted.");
             }
 
-            // A stale marker and in-memory acknowledgement must not hide a server failure.
-            store.save(conversation, 1, oldRoot);
-            try (AckServer server = new AckServer(conversation, epoch, source.deviceId(), envelope, true)) {
-                CountDownLatch completed = new CountDownLatch(1);
-                AtomicReference<ApiClient.ApiFailure> failure = new AtomicReference<>();
-                AtomicReference<byte[]> unexpected = new AtomicReference<>();
-                manager.ensureVersion(conversation, 1, target, new ConversationKeyManager.Callback() {
-                    @Override public void onSuccess(byte[] key) { unexpected.set(key); completed.countDown(); }
-                    @Override public void onFailure(ApiClient.ApiFailure error) { failure.set(error); completed.countDown(); }
-                });
-                require(completed.await(8, TimeUnit.SECONDS) && failure.get() != null && unexpected.get() == null,
-                        "A failed acknowledgement was treated as successful.");
+            try (AckServer server = new AckServer(conversation, epoch, source, envelope, true)) {
+                require(restore(manager, conversation, epoch, target) != null, "A failed acknowledgement was treated as success.");
                 require(server.complete.await(5, TimeUnit.SECONDS) && server.acks.get() == 1,
                         "The failed server acknowledgement was not attempted.");
-                require(!store.isAcknowledged(conversation, 1), "The stale acknowledgement marker survived failure.");
             }
 
             MessageCrypto.KeyEnvelope wrongRecipient = new MessageCrypto.KeyEnvelope(UUID.randomUUID(),
-                    envelope.ephemeralPublicKey(), envelope.hkdfSalt(), envelope.nonce(), envelope.encryptedContentKey());
-            try (AckServer server = new AckServer(conversation, epoch, source.deviceId(), wrongRecipient, false)) {
-                CountDownLatch completed = new CountDownLatch(1);
-                AtomicReference<ApiClient.ApiFailure> failure = new AtomicReference<>();
-                manager.ensureVersion(conversation, 1, target, new ConversationKeyManager.Callback() {
-                    @Override public void onSuccess(byte[] key) { Arrays.fill(key, (byte) 0); completed.countDown(); }
-                    @Override public void onFailure(ApiClient.ApiFailure error) { failure.set(error); completed.countDown(); }
-                });
-                require(completed.await(8, TimeUnit.SECONDS) && failure.get() != null,
-                        "An envelope for another device was accepted.");
-                require(server.envelopes.get() == 1 && server.acks.get() == 0,
-                        "An invalid target envelope was acknowledged.");
+                    envelope.hkdfSalt(), envelope.nonce(), envelope.encryptedContentKey());
+            try (AckServer server = new AckServer(conversation, epoch, source, wrongRecipient, false)) {
+                require(restore(manager, conversation, epoch, target) != null, "An envelope for another device was accepted.");
+                require(server.envelopes.get() == 1 && server.acks.get() == 0, "An invalid envelope was acknowledged.");
             }
             verifySourceWaitRecovery(instrumentation);
         } finally {
-            store.clear(conversation, 1);
+            store.clearAll();
             api.close();
             Arrays.fill(oldRoot, (byte) 0);
             Arrays.fill(transferredRoot, (byte) 0);
             if (source != null) identities.forgetDevice(source.deviceId());
             if (target != null) identities.forgetDevice(target.deviceId());
         }
+    }
+
+    private static ApiClient.ApiFailure restore(ConversationKeyManager manager, UUID conversation, UUID keyId,
+            DeviceIdentityManager.DeviceIdentity target) throws Exception {
+        CountDownLatch completed = new CountDownLatch(1);
+        AtomicReference<ApiClient.ApiFailure> failure = new AtomicReference<>();
+        manager.restoreGroupKey(conversation, keyId, target, new ApiClient.Callback<>() {
+            @Override public void onSuccess(Void ignored) { completed.countDown(); }
+            @Override public void onFailure(ApiClient.ApiFailure error) { failure.set(error); completed.countDown(); }
+        });
+        require(completed.await(8, TimeUnit.SECONDS), "Group key restore timed out.");
+        return failure.get();
     }
 
     private static final class AckServer implements AutoCloseable {
@@ -141,7 +124,7 @@ public final class DeviceSwitchAckInstrumentation {
         final AtomicReference<Throwable> error = new AtomicReference<>();
         final CountDownLatch complete = new CountDownLatch(1);
 
-        AckServer(UUID conversation, UUID epoch, UUID source, MessageCrypto.KeyEnvelope key, boolean failAck) throws Exception {
+        AckServer(UUID conversation, UUID epoch, DeviceIdentityManager.DeviceIdentity source, MessageCrypto.KeyEnvelope key, boolean failAck) throws Exception {
             server = new ServerSocket();
             server.setReuseAddress(true);
             server.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 18167), 2);
@@ -157,13 +140,18 @@ public final class DeviceSwitchAckInstrumentation {
                             while ((line = input.readLine()) != null && !line.isEmpty()) { }
                             byte[] body;
                             String status;
-                            if (request != null && request.startsWith("GET ") && request.contains("/envelope ")) {
+                            if (request != null && request.startsWith("GET ") && request.contains("/keys/" + epoch + " ")) {
                                 JSONObject recipient = new JSONObject().put("recipientDeviceId", key.recipientDeviceId())
-                                        .put("ephemeralPublicKey", key.ephemeralPublicKey()).put("hkdfSalt", key.hkdfSalt())
+                                        .put("hkdfSalt", key.hkdfSalt())
                                         .put("nonce", key.nonce()).put("encryptedContentKey", key.encryptedContentKey());
-                                body = new JSONObject().put("conversationId", conversation).put("membershipVersion", 1)
-                                        .put("epochId", epoch).put("senderDeviceId", source)
-                                        .put("envelopeScheme", 1).put("recipientEnvelope", recipient)
+                                body = new JSONObject().put("conversationId", conversation)
+                                        .put("keyId", epoch).put("type", "GROUP").put("senderDevice", new JSONObject()
+                                                .put("deviceId", source.deviceId()).put("userId", UUID.randomUUID())
+                                                .put("keyVersion", source.keyVersion()).put("fingerprint", source.fingerprint())
+                                                .put("agreementPublicKey", com.chatapp.android.crypto.Base64Url.encode(source.agreementPublicKey()))
+                                                .put("signingPublicKey", com.chatapp.android.crypto.Base64Url.encode(source.signingPublicKey()))
+                                                .put("publicKeySignature", com.chatapp.android.crypto.Base64Url.encode(source.publicKeySignature())))
+                                        .put("recipientEnvelope", recipient)
                                         .toString().getBytes(StandardCharsets.UTF_8);
                                 status = "200 OK";
                                 envelopes.incrementAndGet();

@@ -3,6 +3,7 @@ import { Pool, PoolClient, QueryResult, QueryResultRow } from "pg";
 import { readdir, readFile, rm } from "node:fs/promises";
 import { resolve, basename, dirname } from "node:path";
 import { conflict, mapPostgresConflict } from "./common";
+import { stageGroupCutover } from "./group-key-cutover";
 
 const DEFAULT_DATABASE_URL = "jdbc:postgresql://localhost:5434/chatapp";
 
@@ -128,6 +129,29 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       const startedAt = Date.now();
       await client.query("BEGIN");
       try {
+        if (version === "24" && process.env.CHATAPP_UNIFIED_CHAT_CUTOVER !== "confirmed") {
+          const data = await client.query<{ has_chat_data: boolean }>(
+            "SELECT EXISTS(SELECT 1 FROM encrypted_messages) OR EXISTS(SELECT 1 FROM attachments) " +
+            "OR EXISTS(SELECT 1 FROM conversation_key_epochs) OR EXISTS(SELECT 1 FROM device_switch_requests " +
+            "WHERE status IN ('WAITING_SOURCE_APPROVAL','TRANSFERRING_KEYS','KEYS_READY')) AS has_chat_data",
+          );
+          if (data.rows[0]?.has_chat_data) {
+            throw new Error("Back up PostgreSQL and encrypted attachment storage before setting CHATAPP_UNIFIED_CHAT_CUTOVER=confirmed.");
+          }
+        }
+        if (version === "25") {
+          const { rows: [state] } = await client.query<{ has_chat_data: boolean }>(
+            "SELECT EXISTS(SELECT 1 FROM encrypted_messages) OR EXISTS(SELECT 1 FROM attachments) " +
+            "OR EXISTS(SELECT 1 FROM conversation_key_epochs) OR EXISTS(SELECT 1 FROM device_switch_requests " +
+            "WHERE status IN ('WAITING_SOURCE_APPROVAL','TRANSFERRING_KEYS','KEYS_READY')) AS has_chat_data",
+          );
+          if (state.has_chat_data && process.env.CHATAPP_SINGLE_GROUP_KEY_CUTOVER !== "confirmed") {
+            throw new Error("Back up PostgreSQL and attachment storage before confirming CHATAPP_SINGLE_GROUP_KEY_CUTOVER.");
+          }
+          if (process.env.CHATAPP_GROUP_CUTOVER_ENVELOPES) {
+            await stageGroupCutover(client, await readFile(process.env.CHATAPP_GROUP_CUTOVER_ENVELOPES, "utf8"));
+          }
+        }
         await client.query(source);
         const maxRank = await client.query<{ rank: number | null }>(
           "SELECT COALESCE(MAX(installed_rank), 0) AS rank FROM flyway_schema_history",
@@ -169,6 +193,15 @@ export class DatabaseService implements OnModuleInit, OnModuleDestroy {
       [actionKey],
     );
     if (completed.rowCount) return;
+    for (const table of [
+      "chat_before_unified_encryption.attachment_chunks",
+      "chat_before_single_group_key.attachment_chunks",
+    ]) {
+      const archive = await client.query("SELECT to_regclass($1) AS archive", [table]);
+      if (!archive.rows[0]?.archive) continue;
+      const preserved = await client.query(`SELECT 1 FROM ${table} LIMIT 1`);
+      if (preserved.rowCount) return;
+    }
 
     const storageRoot = resolve(process.env.CHATAPP_STORAGE_ROOT || "storage");
     const attachmentsRoot = resolve(storageRoot, "attachments");

@@ -57,6 +57,9 @@ async function bootstrap(): Promise<void> {
     whitelist: true,
     forbidNonWhitelisted: false,
     exceptionFactory: (errors) => {
+      if (errors.some((error) => error.property === "keyId" && error.value == null)) {
+        return new DomainError(400, "CHAT_UPDATE_REQUIRED", "Hãy cập nhật ứng dụng để sử dụng giao thức chat hiện tại.");
+      }
       const fields: Record<string, string> = {};
       for (const error of errors) {
         const constraints = error.constraints ? Object.values(error.constraints) : [];

@@ -147,38 +147,41 @@ public final class GroupMemberLimitInstrumentation {
             KeyPair pair = generator.generateKeyPair(); recipients.add(pair);
             devices.add(new MessageCrypto.RecipientDevice(UUID.randomUUID(), pair.getPublic().getEncoded()));
         }
-        byte[] root = new byte[32]; new SecureRandom().nextBytes(root);
+        byte[] root = new byte[16]; new SecureRandom().nextBytes(root);
         UUID conversation = UUID.randomUUID(), epoch = UUID.randomUUID();
         try {
-            List<MessageCrypto.KeyEnvelope> created = MessageCrypto.createConversationKeyEnvelopes(
-                    root, sender, conversation, epoch, 1, devices);
+            List<MessageCrypto.KeyEnvelope> created = MessageCrypto.wrapGroupKey(
+                    root, identities, sender, conversation, epoch, devices);
             require(created.size() == 100, "Group creation did not generate 100 envelopes.");
-            byte[] own = MessageCrypto.unwrapConversationKey(identities, sender, conversation, epoch, sender.deviceId(), 1, created.get(0));
+            byte[] own = MessageCrypto.unwrapGroupKey(identities, sender.deviceId(), devices.get(0), conversation, epoch, created.get(0));
             require(Arrays.equals(root, own), "The creator cannot unwrap the group key."); Arrays.fill(own, (byte) 0);
-            List<MessageCrypto.KeyEnvelope> added = MessageCrypto.wrapGroupKeyForNewMembers(
-                    root, identities, sender, conversation, epoch, 1, devices.subList(1, devices.size()));
+            List<MessageCrypto.KeyEnvelope> added = MessageCrypto.wrapGroupKey(
+                    root, identities, sender, conversation, epoch, devices.subList(1, devices.size()));
             require(added.size() == 99, "Member addition did not generate 99 envelopes.");
             for (int index = 0; index < recipients.size(); index++) {
-                assertRecipientKey(root, recipients.get(index), devices.get(index + 1), created.get(index + 1), conversation, epoch, sender.deviceId());
-                assertRecipientKey(root, recipients.get(index), devices.get(index + 1), added.get(index), conversation, epoch, sender.deviceId());
+                assertRecipientKey(root, recipients.get(index), devices.get(index + 1), created.get(index + 1), conversation, epoch, devices.get(0));
+                assertRecipientKey(root, recipients.get(index), devices.get(index + 1), added.get(index), conversation, epoch, devices.get(0));
             }
         } finally { Arrays.fill(root, (byte) 0); }
     }
 
     private static void assertRecipientKey(byte[] root, KeyPair pair, MessageCrypto.RecipientDevice recipient,
-            MessageCrypto.KeyEnvelope envelope, UUID conversation, UUID epoch, UUID sender) throws Exception {
+            MessageCrypto.KeyEnvelope envelope, UUID conversation, UUID epoch, MessageCrypto.RecipientDevice sender) throws Exception {
         require(recipient.deviceId().equals(envelope.recipientDeviceId()), "A group envelope is for the wrong device.");
         KeyAgreement agreement = KeyAgreement.getInstance("ECDH"); agreement.init(pair.getPrivate());
         agreement.doPhase(KeyFactory.getInstance("EC").generatePublic(
-                new X509EncodedKeySpec(Base64Url.decode(envelope.ephemeralPublicKey()))), true);
+                new X509EncodedKeySpec(sender.agreementPublicKey())), true);
         byte[] shared = agreement.generateSecret();
-        String scope = conversation + "|" + epoch + "|" + sender + "|1|" + recipient.deviceId();
-        byte[] key = HkdfSha256.derive(shared, Base64Url.decode(envelope.hkdfSalt()),
-                ("chatapp-v1|conversation-key|" + scope).getBytes(StandardCharsets.UTF_8), 16);
+        byte[] label = "chatapp|group-envelope".getBytes(StandardCharsets.UTF_8);
+        java.nio.ByteBuffer context = java.nio.ByteBuffer.allocate(label.length + 4 * 16).put(label);
+        context.putLong(conversation.getMostSignificantBits()).putLong(conversation.getLeastSignificantBits());
+        context.putLong(epoch.getMostSignificantBits()).putLong(epoch.getLeastSignificantBits());
+        context.putLong(sender.deviceId().getMostSignificantBits()).putLong(sender.deviceId().getLeastSignificantBits());
+        context.putLong(recipient.deviceId().getMostSignificantBits()).putLong(recipient.deviceId().getLeastSignificantBits());
+        byte[] key = HkdfSha256.derive(shared, Base64Url.decode(envelope.hkdfSalt()), context.array(), 16);
         try {
             byte[] actual = MessageCrypto.aesGcmDecrypt(key, Base64Url.decode(envelope.nonce()),
-                    ("chatapp-v1|conversation-envelope|" + scope).getBytes(StandardCharsets.UTF_8),
-                    Base64Url.decode(envelope.encryptedContentKey()));
+                    context.array(), Base64Url.decode(envelope.encryptedContentKey()));
             require(Arrays.equals(root, actual), "A recipient could not decrypt the group key.");
             Arrays.fill(actual, (byte) 0);
         } finally { Arrays.fill(shared, (byte) 0); Arrays.fill(key, (byte) 0); }
@@ -187,13 +190,13 @@ public final class GroupMemberLimitInstrumentation {
     private static Models.Conversation conversation(int count) {
         ArrayList<UUID> members = new ArrayList<>();
         for (int i = 0; i < count; i++) members.add(UUID.randomUUID());
-        return new Models.Conversation(UUID.randomUUID(), "GROUP", "Nhóm thử", members.get(0), 1,
+        return new Models.Conversation(UUID.randomUUID(), "GROUP", "Nhóm thử", members.get(0), null,
                 "ACTIVE", true, false, members, Map.of(), null);
     }
 
     private static Models.Conversation conversationWithOwnerAndMember(UUID member) {
         UUID owner = UUID.randomUUID();
-        return new Models.Conversation(UUID.randomUUID(), "GROUP", "Nhóm thử", owner, 1,
+        return new Models.Conversation(UUID.randomUUID(), "GROUP", "Nhóm thử", owner, null,
                 "ACTIVE", true, false, List.of(owner, member), Map.of(), null);
     }
 

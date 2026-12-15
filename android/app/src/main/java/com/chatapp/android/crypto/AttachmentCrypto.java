@@ -12,7 +12,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
-import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -32,7 +31,6 @@ public final class AttachmentCrypto {
     private static final int GCM_TAG_BYTES = 16;
     private static final int PLAINTEXT_CHUNK_BYTES =
             MAX_CIPHERTEXT_CHUNK_BYTES - MessageCrypto.GCM_NONCE_BYTES - GCM_TAG_BYTES;
-    private static final SecureRandom RANDOM = new SecureRandom();
 
     private AttachmentCrypto() {
     }
@@ -40,16 +38,14 @@ public final class AttachmentCrypto {
     public static PreparedAttachment encrypt(
             Context context,
             Uri source,
-            UUID conversationId,
-            long membershipVersion,
-            byte[] conversationKey)
+            UUID conversationId, UUID keyId, UUID senderDeviceId,
+            UUID attachmentId, List<String> nonces, byte[] conversationKey)
             throws IOException, GeneralSecurityException {
-        UUID attachmentId = UUID.randomUUID();
-        File directory = new File(new File(context.getCacheDir(), "chatapp-upload"), attachmentId.toString());
+        if (nonces.size() != MAX_CHUNK_COUNT + 1) throw new GeneralSecurityException("Missing reserved nonces.");
+        File directory = new File(new File(context.getCacheDir(), "chat-attachment-upload"), attachmentId.toString());
         if (!directory.mkdirs() && !directory.isDirectory()) {
             throw new IOException("Unable to create private encrypted upload storage.");
         }
-        byte[] fileKey = MessageCrypto.deriveFileKey(conversationKey, conversationId, attachmentId, membershipVersion);
         try {
             List<File> chunks = new ArrayList<>();
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
@@ -67,11 +63,11 @@ public final class AttachmentCrypto {
                     if (index >= MAX_CHUNK_COUNT) {
                         throw new IOException("Tệp vượt quá giới hạn 25 MiB của bản demo local.");
                     }
-                    byte[] nonce = randomBytes(MessageCrypto.GCM_NONCE_BYTES);
+                    byte[] nonce = Base64Url.decode(nonces.get(index + 1));
                     byte[] encrypted = MessageCrypto.aesGcmEncrypt(
-                            fileKey,
+                            conversationKey,
                             nonce,
-                            MessageCrypto.fileChunkAad(attachmentId, membershipVersion, index),
+                            MessageCrypto.fileChunkAad(conversationId, keyId, senderDeviceId, attachmentId, index),
                             plaintext);
                     byte[] wireChunk = concatenate(nonce, encrypted);
                     try {
@@ -100,11 +96,9 @@ public final class AttachmentCrypto {
             }
             return new PreparedAttachment(
                     attachmentId,
-                    membershipVersion,
                     totalCiphertextBytes,
                     chunks,
                     Base64Url.encode(digest.digest()),
-                    List.of(),
                     displayName(context.getContentResolver(), source),
                     safeMimeType(context.getContentResolver(), source),
                     originalBytes,
@@ -112,15 +106,12 @@ public final class AttachmentCrypto {
         } catch (IOException | GeneralSecurityException exception) {
             deletePreparedDirectory(directory);
             throw exception;
-        } finally {
-            Arrays.fill(fileKey, (byte) 0);
         }
     }
 
     public static byte[] decryptChunk(
-            byte[] fileKey,
+            byte[] key, UUID conversationId, UUID keyId, UUID senderDeviceId,
             UUID attachmentId,
-            long membershipVersion,
             int chunkIndex,
             byte[] wireChunk) throws GeneralSecurityException {
         if (wireChunk == null || wireChunk.length <= MessageCrypto.GCM_NONCE_BYTES + GCM_TAG_BYTES) {
@@ -130,9 +121,9 @@ public final class AttachmentCrypto {
         byte[] ciphertext = Arrays.copyOfRange(wireChunk, MessageCrypto.GCM_NONCE_BYTES, wireChunk.length);
         try {
             return MessageCrypto.aesGcmDecrypt(
-                    fileKey,
+                    key,
                     nonce,
-                    MessageCrypto.fileChunkAad(attachmentId, membershipVersion, chunkIndex),
+                    MessageCrypto.fileChunkAad(conversationId, keyId, senderDeviceId, attachmentId, chunkIndex),
                     ciphertext);
         } finally {
             Arrays.fill(nonce, (byte) 0);
@@ -182,12 +173,6 @@ public final class AttachmentCrypto {
         return result;
     }
 
-    private static byte[] randomBytes(int length) {
-        byte[] result = new byte[length];
-        RANDOM.nextBytes(result);
-        return result;
-    }
-
     private static void deletePreparedDirectory(File directory) {
         File[] files = directory.listFiles();
         if (files != null) {
@@ -203,11 +188,9 @@ public final class AttachmentCrypto {
 
     public static final class PreparedAttachment {
         private final UUID attachmentId;
-        private final long membershipVersion;
         private final long ciphertextSize;
         private final List<File> chunkFiles;
         private final String ciphertextSha256;
-        private final List<MessageCrypto.KeyEnvelope> envelopes;
         private final String displayName;
         private final String mimeType;
         private final long originalSize;
@@ -215,21 +198,17 @@ public final class AttachmentCrypto {
 
         private PreparedAttachment(
                 UUID attachmentId,
-                long membershipVersion,
                 long ciphertextSize,
                 List<File> chunkFiles,
                 String ciphertextSha256,
-                List<MessageCrypto.KeyEnvelope> envelopes,
                 String displayName,
                 String mimeType,
                 long originalSize,
                 File directory) {
             this.attachmentId = attachmentId;
-            this.membershipVersion = membershipVersion;
             this.ciphertextSize = ciphertextSize;
             this.chunkFiles = List.copyOf(chunkFiles);
             this.ciphertextSha256 = ciphertextSha256;
-            this.envelopes = List.copyOf(envelopes);
             this.displayName = displayName;
             this.mimeType = mimeType;
             this.originalSize = originalSize;
@@ -238,10 +217,6 @@ public final class AttachmentCrypto {
 
         public UUID attachmentId() {
             return attachmentId;
-        }
-
-        public long membershipVersion() {
-            return membershipVersion;
         }
 
         public long ciphertextSize() {
@@ -254,10 +229,6 @@ public final class AttachmentCrypto {
 
         public String ciphertextSha256() {
             return ciphertextSha256;
-        }
-
-        public List<MessageCrypto.KeyEnvelope> envelopes() {
-            return envelopes;
         }
 
         public String displayName() {

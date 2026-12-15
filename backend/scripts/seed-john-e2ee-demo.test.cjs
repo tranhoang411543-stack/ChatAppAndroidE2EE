@@ -136,93 +136,99 @@ test("adds a missing avatar through the authenticated API and preserves an exist
   await assert.rejects(demo.ensureDemoAvatar({ index: 28 }, "demo-token", samples, request), /Không tìm thấy ảnh mẫu/);
 });
 
-test("group and direct messages use their respective authenticated encryption formats", () => {
-  const root = crypto.randomBytes(32), conversation = crypto.randomUUID(), sender = crypto.randomUUID();
-  for (const protocol of [2, 3]) {
-    const packet = demo.packet(root, conversation, sender, 1, crypto.randomUUID(), "TEXT", "Nội dung kiểm thử", protocol);
-    const wire = { ...packet, senderDeviceId: sender };
-    assert.equal(demo.verifyMessage(root, conversation, wire), "Nội dung kiểm thử");
-    assert.throws(() => demo.verifyMessage(root, conversation, { ...wire, senderDeviceId: crypto.randomUUID() }));
-    assert.throws(() => demo.verifyMessage(root, conversation, { ...wire, protocolVersion: protocol === 2 ? 3 : 2 }));
-    const tampered = Buffer.from(packet.ciphertext, "base64url");
-    tampered[0] ^= 1;
-    assert.throws(() => demo.verifyMessage(root, conversation, { ...wire, ciphertext: tampered.toString("base64url") }));
+test("the shared packet format authenticates the sender, key ID, and ciphertext", () => {
+  const key = crypto.randomBytes(16), conversation = crypto.randomUUID(), sender = crypto.randomUUID();
+  const packet = demo.packet(key, conversation, sender, crypto.randomUUID(), "TEXT", "Nội dung kiểm thử",
+    crypto.randomUUID(), crypto.randomBytes(12));
+  const wire = { ...packet, senderDeviceId: sender };
+  assert.equal(demo.verifyMessage(key, conversation, wire), "Nội dung kiểm thử");
+  assert.throws(() => demo.verifyMessage(key, conversation, { ...wire, senderDeviceId: crypto.randomUUID() }));
+  assert.throws(() => demo.verifyMessage(key, conversation, { ...wire, keyId: crypto.randomUUID() }));
+  const tampered = Buffer.from(packet.ciphertext, "base64url");
+  tampered[0] ^= 1;
+  assert.throws(() => demo.verifyMessage(key, conversation, { ...wire, ciphertext: tampered.toString("base64url") }));
+});
+
+test("Android and Node share the same ECDH and packet test vector", () => {
+  const fixture = require("../../android/app/src/androidTest/assets/unified_chat_fixture.json");
+  const publicKey = (side) => crypto.createPublicKey({ key: Buffer.from(side.spki, "base64url"), type: "spki", format: "der" });
+  const privateKey = (side) => ({ key: Buffer.from(side.pkcs8, "base64url"), type: "pkcs8", format: "der" });
+  const salt = Buffer.from(fixture.salt, "base64url");
+  const keyA = demo.directKey(privateKey(fixture.a), fixture.aId, fixture.bId,
+    publicKey(fixture.b), fixture.conversation, fixture.keyId, salt);
+  const keyB = demo.directKey(privateKey(fixture.b), fixture.bId, fixture.aId,
+    publicKey(fixture.a), fixture.conversation, fixture.keyId, salt);
+  assert.deepEqual(keyA, keyB);
+  assert.equal(keyA.toString("base64url"), fixture.key);
+  assert.equal(demo.verifyMessage(keyB, fixture.conversation, { ...fixture.text, senderDeviceId: fixture.deviceId }),
+    fixture.plainText);
+  for (const [index, chunk] of fixture.chunks.entries()) {
+    const wire = Buffer.from(chunk.wire, "base64url");
+    const context = demo.chunkAad(fixture.conversation, fixture.keyId,
+      fixture.deviceId, fixture.attachmentId, index);
+    assert.equal(demo.decrypt(keyB, wire.subarray(0, 12), context, wire.subarray(12)).toString("base64url"), chunk.plain);
   }
 });
 
-test("each group member unwraps the same root using only its own device key", () => {
-  const root = crypto.randomBytes(32), conversation = crypto.randomUUID(), epoch = crypto.randomUUID(), sender = crypto.randomUUID();
-  const recipients = Array.from({ length: 5 }, () => {
-    const pair = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-    return {
-      deviceId: crypto.randomUUID(),
-      agreementKey: pair.privateKey.export({ type: "pkcs8", format: "pem" }),
-      agreementPublicKey: pair.publicKey.export({ type: "spki", format: "der" }).toString("base64url"),
-    };
-  });
+const generateEcPrivate = () => crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" })
+  .privateKey.export({ type: "pkcs8", format: "pem" });
+
+test("each group member unwraps the same key using only its own device key", () => {
+  const key = crypto.randomBytes(16), conversation = crypto.randomUUID(), keyId = crypto.randomUUID();
+  const sender = { id: crypto.randomUUID(), deviceId: crypto.randomUUID(),
+    agreementKey: generateEcPrivate(), signingKey: generateEcPrivate() };
+  const recipients = Array.from({ length: 5 }, () => ({
+    id: crypto.randomUUID(), deviceId: crypto.randomUUID(), agreementKey: generateEcPrivate(), signingKey: generateEcPrivate(),
+  }));
+  const senderDevice = demo.wireDevice(sender);
   for (const recipient of recipients) {
-    const wrapped = demo.envelope(root, conversation, epoch, sender, 1, recipient);
-    const stored = { epochId: epoch, senderDeviceId: sender, recipientEnvelope: wrapped };
-    assert.deepEqual(demo.unwrap(recipient, conversation, 1, stored), root);
+    const recipientEnvelope = demo.envelope(key, conversation, keyId, sender, demo.wireDevice(recipient));
+    const stored = { keyId, senderDevice, recipientEnvelope };
+    assert.deepEqual(demo.unwrap(recipient, conversation, stored), key);
     const other = recipients.find(item => item.deviceId !== recipient.deviceId);
-    assert.throws(() => demo.unwrap(other, conversation, 1, stored));
-    assert.throws(() => demo.unwrap(recipient, conversation, 2, stored));
+    assert.throws(() => demo.unwrap(other, conversation, stored));
+    assert.throws(() => demo.unwrap(recipient, crypto.randomUUID(), stored));
   }
 });
 
-test("invites the selected account into an existing encrypted group through the staged API", async () => {
-  const generate = () => crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ type: "pkcs8", format: "pem" });
-  const sender = { id: crypto.randomUUID(), deviceId: crypto.randomUUID(), agreementKey: generate() };
-  const target = { id: crypto.randomUUID(), deviceId: crypto.randomUUID(), agreementKey: generate(), signingKey: generate() };
-  const bundle = demo.deviceBundle(target);
-  const remote = { userId: target.id, deviceId: target.deviceId, keyVersion: 1,
-    agreementPublicKey: bundle.agreement.toString("base64url"), signingPublicKey: bundle.signing.toString("base64url"),
-    publicKeySignature: bundle.signature.toString("base64url"), fingerprint: bundle.fingerprint };
-  const epoch = crypto.randomUUID(), root = crypto.randomBytes(32);
-  const conv = { id: crypto.randomUUID(), version: 1, root, peers: [sender], targetPresent: false };
+test("invites the selected account into an existing encrypted group in one commit with only the added device", async () => {
+  const sender = { id: crypto.randomUUID(), deviceId: crypto.randomUUID(),
+    agreementKey: generateEcPrivate(), signingKey: generateEcPrivate() };
+  const target = { id: crypto.randomUUID(), deviceId: crypto.randomUUID(),
+    agreementKey: generateEcPrivate(), signingKey: generateEcPrivate() };
+  const remote = demo.wireDevice(target);
+  const keyId = crypto.randomUUID(), root = crypto.randomBytes(16);
+  const conv = { id: crypto.randomUUID(), keyId, root, peers: [sender], targetPresent: false };
   const calls = [];
-  let staged;
+  let committed;
   const request = async (method, uri, token, body) => {
     calls.push({ method, uri, token, body });
-    if (uri.endsWith("/member-additions")) return { operationId: body.operationId, membershipVersion: 1, completed: false, devices: [remote] };
-    if (uri.includes("history?kind=EPOCH")) return [{ id: epoch, membershipVersion: 1 }];
-    if (uri.includes("history?kind=")) return [];
-    if (uri.endsWith("/envelopes")) { staged = body.envelopes; return; }
-    if (uri.endsWith("/commit")) return;
+    if (uri.endsWith("/member-additions")) return { operationId: body.operationId, keyId, completed: false, devices: [remote] };
+    if (uri.endsWith("/commit")) { committed = body; return; }
     throw Error("Unexpected request");
   };
   await demo.addTargetToGroup(conv, { run: "sample" }, target, "synthetic-token", request);
   assert.equal(conv.targetPresent, true);
-  assert.equal(staged.length, 1);
-  assert.equal(staged[0].kind, "EPOCH");
-  assert.equal(staged[0].itemId, epoch);
-  assert.deepEqual(demo.unwrap(target, conv.id, 1, { epochId: epoch, senderDeviceId: sender.deviceId, recipientEnvelope: staged[0] }), root);
+  assert.equal(committed.recipientEnvelopes.length, 1);
+  assert.equal(committed.keyId, keyId);
+  assert.deepEqual(demo.unwrap(target, conv.id, { keyId, senderDevice: demo.wireDevice(sender), recipientEnvelope: committed.recipientEnvelopes[0] }), root);
   assert.ok(calls.at(-1).uri.endsWith("/commit"));
   const before = calls.length;
   await demo.addTargetToGroup(conv, { run: "sample" }, target, "synthetic-token", request);
   assert.equal(calls.length, before);
 });
 
-test("attachment retries keep their nonce but changed contents use a different nonce", () => {
-  const peer = { secretSeed: crypto.randomBytes(32).toString("base64url") };
-  const id = crypto.randomUUID(), original = Buffer.from("Ảnh mẫu"), changed = Buffer.from("Ảnh mới");
-  assert.deepEqual(demo.attachmentNonce(peer, id, original), demo.attachmentNonce(peer, id, original));
-  assert.notDeepEqual(demo.attachmentNonce(peer, id, original), demo.attachmentNonce(peer, id, changed));
-  assert.notDeepEqual(demo.attachmentNonce(peer, id, original), demo.attachmentNonce(peer, crypto.randomUUID(), original));
-});
-
 test("resume accepts only expected participants and rejects duplicate or unrelated messages", () => {
   const target = { id: crypto.randomUUID() }, state = { run: "test-run" };
   const peers = Array.from({ length: 3 }, (_, i) => ({ id: crypto.randomUUID(), deviceId: crypto.randomUUID(), index: i + 1 }));
   for (const type of ["DIRECT", "GROUP"]) {
-    const conv = { id: crypto.randomUUID(), version: 1, root: crypto.randomBytes(32), type, peers: type === "DIRECT" ? [peers[0]] : peers };
-    const protocol = type === "GROUP" ? 2 : 3;
+    const conv = { id: crypto.randomUUID(), root: crypto.randomBytes(16), keyId: crypto.randomUUID(), type, peers: type === "DIRECT" ? [peers[0]] : peers };
     const index = 3, peer = conv.peers[index % conv.peers.length];
     const id = demo.stableUuid(`${state.run}|message|${conv.id}|${index}`);
-    const peerPacket = demo.packet(conv.root, conv.id, peer.deviceId, 1, id, "TEXT", demo.demoText(index, peer.index, conv.id), protocol);
+    const peerPacket = demo.packet(conv.root, conv.id, peer.deviceId, id, "TEXT", demo.demoText(index, peer.index, conv.id), conv.keyId, crypto.randomBytes(12));
     const sent = { ...peerPacket, senderUserId: peer.id, senderDeviceId: peer.deviceId, attachmentIds: [] };
     const targetDevice = crypto.randomUUID();
-    const ownPacket = demo.packet(conv.root, conv.id, targetDevice, 1, crypto.randomUUID(), "TEXT", demo.ownText(0, conv.id), protocol);
+    const ownPacket = demo.packet(conv.root, conv.id, targetDevice, crypto.randomUUID(), "TEXT", demo.ownText(0, conv.id), conv.keyId, crypto.randomBytes(12));
     const reply = { ...ownPacket, senderUserId: target.id, senderDeviceId: targetDevice, attachmentIds: [] };
     const result = demo.inspectHistory(conv, state, target, [sent, reply]);
     assert.equal(result.knownPeers.size, 1);
@@ -231,19 +237,19 @@ test("resume accepts only expected participants and rejects duplicate or unrelat
     assert.throws(() => demo.inspectHistory(conv, state, target, [{ ...sent, senderUserId: crypto.randomUUID() }]), /không khớp/);
     assert.throws(() => demo.inspectHistory(conv, state, target, [reply, reply]), /tin trùng/);
     const attachmentPeer = conv.peers[1 % conv.peers.length];
-    const attachmentId = demo.stableUuid(`${state.run}|attachment|${conv.id}|1`);
+    const attachmentId = crypto.randomUUID();
     const attachmentMessageId = demo.stableUuid(`${state.run}|message|${conv.id}|1`);
     const metadata = JSON.stringify({ kind: "attachment", files: [{ attachmentId }] });
-    const attachmentPacket = demo.packet(conv.root, conv.id, attachmentPeer.deviceId, 1, attachmentMessageId, "ATTACHMENT", metadata, protocol);
+    const attachmentPacket = demo.packet(conv.root, conv.id, attachmentPeer.deviceId, attachmentMessageId, "ATTACHMENT", metadata, conv.keyId, crypto.randomBytes(12), attachmentId);
     const attachmentMessage = { ...attachmentPacket, senderUserId: attachmentPeer.id, senderDeviceId: attachmentPeer.deviceId, attachmentIds: [attachmentId] };
     assert.equal(demo.inspectHistory(conv, state, target, [attachmentMessage]).knownPeers.size, 1);
-    assert.throws(() => demo.inspectHistory(conv, state, target, [{ ...attachmentMessage, attachmentIds: [crypto.randomUUID()] }]), /Tệp đính kèm/);
-    const ownId = demo.ownAttachmentId(conv.id, 1);
-    const ownMetadata = JSON.stringify({ kind: "attachment", files: [{ attachmentId: ownId }] });
-    const ownFilePacket = demo.packet(conv.root, conv.id, targetDevice, 1, crypto.randomUUID(), "ATTACHMENT", ownMetadata, protocol);
+    assert.throws(() => demo.inspectHistory(conv, state, target, [{ ...attachmentMessage, attachmentIds: [crypto.randomUUID()] }]));
+    const ownId = crypto.randomUUID();
+    const ownMetadata = JSON.stringify({ kind: "attachment", files: [{ attachmentId: ownId, mimeType: "image/jpeg" }] });
+    const ownFilePacket = demo.packet(conv.root, conv.id, targetDevice, crypto.randomUUID(), "ATTACHMENT", ownMetadata, conv.keyId, crypto.randomBytes(12), ownId);
     const ownFile = { ...ownFilePacket, senderUserId: target.id, senderDeviceId: targetDevice, attachmentIds: [ownId] };
     assert.deepEqual([...demo.inspectHistory(conv, state, target, [ownFile]).knownOwn], [1]);
-    assert.throws(() => demo.inspectHistory(conv, state, target, [{ ...ownFile, attachmentIds: [crypto.randomUUID()] }]), /không thuộc lần chạy/);
+    assert.throws(() => demo.inspectHistory(conv, state, target, [{ ...ownFile, attachmentIds: [crypto.randomUUID()] }]));
   }
 });
 
@@ -254,13 +260,14 @@ test("resumes alternating two-sided direct and group histories without duplicati
       id: crypto.randomUUID(), deviceId: crypto.randomUUID(), index: index + 1,
       secretSeed: crypto.randomBytes(32).toString("base64url"),
     }));
-    const root = crypto.randomBytes(32);
-    const conv = { id: crypto.randomUUID(), version: 1, type, root, peers,
+    const root = crypto.randomBytes(16);
+    const conv = { id: crypto.randomUUID(), keyId: crypto.randomUUID(), type, root, peers,
       peerRoots: new Map(peers.map(peer => [peer.id, root])) };
     const tokens = new Map(peers.map(peer => [peer.id, peer.id]));
     const messages = [], files = new Map();
     const request = async (method, uri, token, body) => {
       if (method === "GET" && uri.includes("/messages?")) return [...messages];
+      if (method === "POST" && uri.endsWith("/nonces")) return { reservationId: crypto.randomUUID() };
       if (method === "POST" && uri.endsWith("/attachments")) { files.set(body.attachmentId, { ...body }); return; }
       if (method === "PUT" && uri.includes("/chunks/")) {
         const id = uri.split("/")[2];
@@ -285,10 +292,10 @@ test("resumes alternating two-sided direct and group histories without duplicati
         await demo.history([conv], state, target, tokens, count, request);
         for (let index = count - 2; index < count; index++) {
           const attachment = index === 1 || index === 2;
-          const id = attachment ? demo.ownAttachmentId(conv.id, index) : null;
-          const body = attachment ? JSON.stringify({ kind: "attachment", files: [{ attachmentId: id }] })
+          const id = attachment ? crypto.randomUUID() : null;
+          const body = attachment ? JSON.stringify({ kind: "attachment", files: [{ attachmentId: id, mimeType: index === 1 ? "image/jpeg" : "text/plain" }] })
             : demo.ownText(index, conv.id);
-          const message = demo.packet(root, conv.id, targetDevice, 1, crypto.randomUUID(), attachment ? "ATTACHMENT" : "TEXT", body, type === "GROUP" ? 2 : 3);
+          const message = demo.packet(root, conv.id, targetDevice, crypto.randomUUID(), attachment ? "ATTACHMENT" : "TEXT", body, conv.keyId, crypto.randomBytes(12), id);
           messages.push({ ...message, senderUserId: target.id, senderDeviceId: targetDevice, attachmentIds: id ? [id] : [] });
         }
       }
@@ -302,7 +309,7 @@ test("resumes alternating two-sided direct and group histories without duplicati
       }
       await demo.history([conv], state, target, tokens, demo.SIDE_COUNT, request);
       assert.equal(messages.length, 56);
-      const extra = demo.packet(root, conv.id, targetDevice, 1, crypto.randomUUID(), "TEXT", "Tin ngoài kế hoạch", type === "GROUP" ? 2 : 3);
+      const extra = demo.packet(root, conv.id, targetDevice, crypto.randomUUID(), "TEXT", "Tin ngoài kế hoạch", conv.keyId, crypto.randomBytes(12));
       messages.push({ ...extra, senderUserId: target.id, senderDeviceId: targetDevice, attachmentIds: [] });
       await assert.rejects(demo.history([conv], state, target, tokens, demo.SIDE_COUNT, request), /không thuộc lần chạy/);
     } finally { console.log = originalLog; root.fill(0); }

@@ -125,63 +125,6 @@ export class FriendshipService {
     return this.list(actor.userId, "PENDING", true);
   }
 
-  async keyBundle(actor: AuthenticatedActor, friendUserId: string): Promise<Record<string, unknown>> {
-    if (friendUserId === actor.userId) throw badRequest("SELF_FRIEND_KEY", "Không thể lấy khóa của chính tài khoản này.");
-    // Publish account-scoped ECDH only when both sides registered it, so both peers select the same protocol.
-    const result = await this.db.query<Row>(
-      "SELECT d.id AS device_id, d.user_id, d.key_version, d.fingerprint, d.agreement_public_key, " +
-      "d.signing_public_key, d.public_key_signature, " +
-      "CASE WHEN own.account_ecdh_public_key IS NOT NULL THEN u.account_ecdh_public_key END " +
-      "AS account_ecdh_public_key, " +
-      "CASE WHEN own.account_ecdh_public_key IS NOT NULL THEN u.account_ecdh_key_version END " +
-      "AS account_ecdh_key_version, " +
-      "CASE WHEN own.account_ecdh_public_key IS NOT NULL THEN u.account_ecdh_signature END " +
-      "AS account_ecdh_signature, " +
-      "CASE WHEN own.account_ecdh_public_key IS NOT NULL THEN u.account_ecdh_signing_public_key END " +
-      "AS account_ecdh_signing_public_key, " +
-      "CASE WHEN own.account_ecdh_public_key IS NOT NULL THEN u.account_ecdh_signer_device_id END " +
-      "AS account_ecdh_signer_device_id, signer.key_version AS account_signer_key_version, " +
-      "signer.fingerprint AS account_signer_fingerprint, signer.agreement_public_key AS account_signer_agreement_public_key, " +
-      "signer.signing_public_key AS account_signer_signing_public_key, " +
-      "signer.public_key_signature AS account_signer_public_key_signature " +
-      "FROM friendships f JOIN user_accounts own ON own.id = $1 AND own.account_status = 'ACTIVE' " +
-      "JOIN user_accounts u ON u.id = $2 AND u.account_status = 'ACTIVE' " +
-      "JOIN devices d ON d.user_id = u.id AND d.device_status = 'ACTIVE' " +
-      "LEFT JOIN devices signer ON signer.id = CASE WHEN own.account_ecdh_public_key IS NOT NULL " +
-      "THEN u.account_ecdh_signer_device_id END AND signer.user_id = u.id " +
-      "WHERE f.user_low_id = LEAST($1::uuid, $2::uuid) " +
-      "AND f.user_high_id = GREATEST($1::uuid, $2::uuid) AND f.friendship_status = 'ACCEPTED'",
-      [actor.userId, friendUserId],
-    );
-    const row = result.rows[0];
-    if (!row) throw notFound("FRIEND_KEY_BUNDLE_NOT_FOUND");
-    return {
-      deviceId: row.device_id,
-      userId: row.user_id,
-      keyVersion: Number(row.key_version),
-      fingerprint: row.fingerprint,
-      agreementPublicKey: Buffer.from(row.agreement_public_key as Buffer).toString("base64url"),
-      signingPublicKey: Buffer.from(row.signing_public_key as Buffer).toString("base64url"),
-      publicKeySignature: Buffer.from(row.public_key_signature as Buffer).toString("base64url"),
-      accountPublicKey: row.account_ecdh_public_key
-        ? Buffer.from(row.account_ecdh_public_key as Buffer).toString("base64url") : null,
-      accountKeyVersion: row.account_ecdh_key_version == null ? null : Number(row.account_ecdh_key_version),
-      accountKeySignature: row.account_ecdh_signature
-        ? Buffer.from(row.account_ecdh_signature as Buffer).toString("base64url") : null,
-      accountKeySigningPublicKey: row.account_ecdh_signing_public_key
-        ? Buffer.from(row.account_ecdh_signing_public_key as Buffer).toString("base64url") : null,
-      accountKeySignerDeviceId: row.account_ecdh_signer_device_id || null,
-      accountKeySignerDevice: row.account_ecdh_signer_device_id ? {
-        deviceId: row.account_ecdh_signer_device_id,
-        userId: row.user_id,
-        keyVersion: Number(row.account_signer_key_version),
-        fingerprint: row.account_signer_fingerprint,
-        agreementPublicKey: Buffer.from(row.account_signer_agreement_public_key as Buffer).toString("base64url"),
-        signingPublicKey: Buffer.from(row.account_signer_signing_public_key as Buffer).toString("base64url"),
-        publicKeySignature: Buffer.from(row.account_signer_public_key_signature as Buffer).toString("base64url"),
-      } : null,
-    };
-  }
 
   private async list(
     userId: string,
@@ -318,11 +261,5 @@ export class FriendshipController {
     return this.friendships.listIncoming(requestActor(request));
   }
 
-  @Get(":userId/key-bundle")
-  keyBundle(
-    @Req() request: Request,
-    @Param("userId", new ParseUUIDPipe({ version: "4" })) userId: string,
-  ): Promise<Record<string, unknown>> {
-    return this.friendships.keyBundle(requestActor(request), userId.toLowerCase());
-  }
+
 }

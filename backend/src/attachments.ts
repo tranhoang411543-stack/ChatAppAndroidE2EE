@@ -1,19 +1,12 @@
 import {
-  ArrayMaxSize,
-  ArrayMinSize,
-  IsArray,
   IsInt,
-  IsIn,
   IsNotEmpty,
-  IsOptional,
   IsString,
   IsUUID,
   Max,
   MaxLength,
   Min,
-  ValidateNested,
 } from "class-validator";
-import { Type } from "class-transformer";
 import {
   Body,
   Controller,
@@ -40,7 +33,6 @@ import {
   AuthenticatedActor,
   badRequest,
   conflict,
-  decodeBase64Url,
   decodeExact,
   DomainError,
   encodeBase64Url,
@@ -52,43 +44,16 @@ import {
 } from "./common";
 import { AuthGuard } from "./auth.service";
 import { RealtimeService } from "./realtime";
-
-export class AttachmentEnvelopeDto {
-  @IsUUID()
-  recipientDeviceId!: string;
-
-  @IsString()
-  @IsNotEmpty()
-  @MaxLength(1024)
-  ephemeralPublicKey!: string;
-
-  @IsString()
-  @IsNotEmpty()
-  @MaxLength(256)
-  hkdfSalt!: string;
-
-  @IsString()
-  @IsNotEmpty()
-  @MaxLength(128)
-  nonce!: string;
-
-  @IsString()
-  @IsNotEmpty()
-  @MaxLength(256)
-  encryptedFileKey!: string;
-}
+import { lockActiveChatDevice, lockWritableChat, MAX_ATTACHMENT_CHUNKS, requireChatFields,
+  requireChatNonce, requireGroupKeyCoverage } from "./chat-keys";
 
 export class InitiateAttachmentDto {
   @IsUUID()
   attachmentId!: string;
 
-  @IsInt()
-  @Min(1)
-  membershipVersion!: number;
-
-  @IsOptional()
-  @IsIn([1, 2, 3])
-  protocolVersion?: number;
+  @IsUUID("4") keyId!: string;
+  @IsUUID("4") clientMessageId!: string;
+  @IsUUID("4") reservationId!: string;
 
   @IsInt()
   @Min(1)
@@ -96,7 +61,7 @@ export class InitiateAttachmentDto {
 
   @IsInt()
   @Min(1)
-  @Max(25)
+  @Max(MAX_ATTACHMENT_CHUNKS)
   expectedChunkCount!: number;
 
   @IsString()
@@ -104,12 +69,7 @@ export class InitiateAttachmentDto {
   @MaxLength(128)
   ciphertextSha256!: string;
 
-  @IsOptional()
-  @IsArray()
-  @ArrayMaxSize(50)
-  @ValidateNested({ each: true })
-  @Type(() => AttachmentEnvelopeDto)
-  recipientEnvelopes!: AttachmentEnvelopeDto[];
+
 }
 
 interface Row extends Record<string, unknown> {
@@ -119,7 +79,6 @@ interface Row extends Record<string, unknown> {
   member_status?: string;
   uploader_device_id?: string;
   attachment_status?: string;
-  membership_version?: string | number;
   expected_size?: string | number;
   expected_chunk_count?: number;
   received_size?: string | number;
@@ -151,7 +110,6 @@ export class AttachmentService {
   private readonly root = resolve(process.env.CHATAPP_STORAGE_ROOT || "storage");
   private readonly maxAttachmentBytes = 25 * 1024 * 1024;
   private readonly maxChunkBytes = 1024 * 1024;
-  private readonly maxKeyEnvelopeBytes = 2048;
 
   constructor(
     private readonly db: DatabaseService,
@@ -164,129 +122,40 @@ export class AttachmentService {
     request: InitiateAttachmentDto,
   ): Promise<Record<string, unknown>> {
     const attachmentId = request.attachmentId.toLowerCase();
+    const keyId = request.keyId.toLowerCase();
+    const clientMessageId = request.clientMessageId.toLowerCase();
+    const reservationId = request.reservationId.toLowerCase();
     return this.db.tx(async (client) => {
-      const exists = await client.query("SELECT 1 FROM attachments WHERE id = $1", [attachmentId]);
-      if (exists.rowCount) throw conflict("ATTACHMENT_ID_ALREADY_USED", "This attachment ID is already in use.");
-      const conversationResult = await client.query<Row>(
-        "SELECT * FROM conversations WHERE id = $1 FOR UPDATE",
-        [conversationId],
-      );
-      const conversation = conversationResult.rows[0];
-      if (!conversation) throw notFound("CONVERSATION_NOT_FOUND");
-      const member = await client.query(
-        "SELECT 1 FROM conversation_members WHERE conversation_id = $1 AND user_id = $2 AND member_status = 'ACTIVE'",
-        [conversationId, actor.userId],
-      );
-      if (!member.rowCount) throw forbidden("CONVERSATION_ACCESS_DENIED");
-      if (conversation.conversation_status !== "ACTIVE") {
-        throw conflict("CONVERSATION_CLOSED", "This conversation is closed.");
-      }
-      if (Number(conversation.membership_version) !== request.membershipVersion) {
-        throw conflict("MEMBERSHIP_VERSION_STALE", "Refresh group membership and encrypt the attachment again.");
-      }
-      if (request.expectedSize > this.maxAttachmentBytes) {
-        throw badRequest("ATTACHMENT_TOO_LARGE", "The encrypted attachment exceeds the configured size limit.");
-      }
-      const protocolVersion = request.protocolVersion ?? 1;
-      const requiredChunks = Math.ceil(request.expectedSize / this.maxChunkBytes);
-      if (requiredChunks !== request.expectedChunkCount) {
-        throw badRequest("ATTACHMENT_CHUNK_COUNT_INVALID", "The declared chunk count does not match the declared size.");
-      }
-
-      const memberUsers = await client.query<{ user_id: string }>(
-        "SELECT user_id FROM conversation_members WHERE conversation_id = $1 AND member_status = 'ACTIVE'",
-        [conversationId],
-      );
-      const memberIds = memberUsers.rows.map((row) => row.user_id);
-      if (conversation.conversation_type === "DIRECT") {
-        const friendUserId = memberIds.find((userId) => userId !== actor.userId);
-        if (memberIds.length !== 2 || !friendUserId) throw forbidden("DIRECT_CONVERSATION_NOT_ACCEPTED_FRIENDS");
-        const friendship = await client.query(
-          "SELECT 1 FROM friendships WHERE user_low_id = LEAST($1::uuid, $2::uuid) " +
-          "AND user_high_id = GREATEST($1::uuid, $2::uuid) AND friendship_status = 'ACCEPTED' FOR SHARE",
-          [actor.userId, friendUserId],
-        );
-        if (!friendship.rowCount) throw forbidden("DIRECT_CONVERSATION_NOT_ACCEPTED_FRIENDS");
-      }
-      const devices = await client.query<{ id: string; user_id: string }>(
-        "SELECT id, user_id FROM devices WHERE user_id = ANY($1::uuid[]) AND device_status = 'ACTIVE'",
-        [memberIds],
-      );
-      const usersWithDevices = new Set(devices.rows.map((device) => device.user_id));
-      if (!memberIds.every((id) => usersWithDevices.has(id))) {
-        throw conflict("RECIPIENT_DEVICE_UNAVAILABLE", "A conversation member has no active encryption device.");
-      }
-      const envelopes = request.recipientEnvelopes || [];
-      if (protocolVersion === 1) {
-        if (conversation.conversation_type === "GROUP") {
-          throw badRequest("GROUP_PROTOCOL_REQUIRED", "Group files must use the shared group key protocol.");
-        }
-        this.validateEnvelopes(envelopes, new Set(devices.rows.map((device) => device.id)));
-      } else if (protocolVersion === 2) {
-        if (envelopes.length !== 0) {
-          throw badRequest("UNEXPECTED_ATTACHMENT_ENVELOPES", "Protocol version 2 attachments do not accept per-file key envelopes.");
-        }
-        const readiness = await client.query<{ expected: string; acknowledged: string; enveloped: string }>(
-          "SELECT count(DISTINCT d.id)::text AS expected, count(DISTINCT a.device_id)::text AS acknowledged, " +
-          "count(DISTINCT k.recipient_device_id)::text AS enveloped " +
-          "FROM conversation_key_epochs e " +
-          "JOIN conversation_members m ON m.conversation_id = e.conversation_id AND m.member_status = 'ACTIVE' " +
-          "JOIN devices d ON d.user_id = m.user_id AND d.device_status = 'ACTIVE' " +
-          "LEFT JOIN conversation_key_acks a ON a.conversation_id = e.conversation_id " +
-          "AND a.membership_version = e.membership_version AND a.device_id = d.id " +
-          "LEFT JOIN conversation_key_envelopes k ON k.conversation_id = e.conversation_id " +
-          "AND k.membership_version = e.membership_version AND k.recipient_device_id = d.id " +
-          "WHERE e.conversation_id = $1 AND e.membership_version = $2 " +
-          "GROUP BY e.conversation_id, e.membership_version",
-          [conversationId, request.membershipVersion],
-        );
-        const state = readiness.rows[0];
-        const expected = Number(state?.expected || 0);
-        const available = Number(conversation.conversation_type === "GROUP"
-          ? state?.enveloped || 0 : state?.acknowledged || 0);
-        if (expected === 0 || expected !== available) {
-          throw conflict("CONVERSATION_KEYS_NOT_READY", conversation.conversation_type === "GROUP"
-            ? "Chưa lưu đủ envelope khóa cho các thiết bị thành viên."
-            : "Đang chờ các thiết bị thành viên lưu khóa an toàn.");
-        }
-      } else {
-        if (conversation.conversation_type !== "DIRECT" || memberIds.length !== 2 || envelopes.length !== 0) {
-          throw badRequest("DIRECT_PROTOCOL_REQUIRED", "Protocol version 3 is reserved for direct attachments.");
-        }
-        const keyCoverage = await client.query<{ expected: string; enveloped: string }>(
-          "SELECT count(DISTINCT d.id)::text AS expected, count(DISTINCT k.recipient_device_id)::text AS enveloped " +
-          "FROM conversation_key_epochs e " +
-          "JOIN conversation_members m ON m.conversation_id = e.conversation_id AND m.member_status = 'ACTIVE' " +
-          "JOIN devices d ON d.user_id = m.user_id AND d.device_status = 'ACTIVE' " +
-          "LEFT JOIN conversation_key_envelopes k ON k.conversation_id = e.conversation_id " +
-          "AND k.membership_version = e.membership_version AND k.recipient_device_id = d.id " +
-          "WHERE e.conversation_id = $1 AND e.membership_version = $2 " +
-          "GROUP BY e.conversation_id, e.membership_version",
-          [conversationId, request.membershipVersion],
-        );
-        const state = keyCoverage.rows[0];
-        if (!state || Number(state.expected) === 0 || Number(state.expected) !== Number(state.enveloped)) {
-          throw conflict("CONVERSATION_KEYS_NOT_READY", "Chưa lưu đủ envelope khóa cho các thiết bị thành viên.");
-        }
+      await lockActiveChatDevice(client, actor);
+      const chat = await lockWritableChat(client, actor, conversationId, keyId);
+      await requireGroupKeyCoverage(client, chat);
+      if (request.expectedSize > this.maxAttachmentBytes || request.expectedSize <= 28 * request.expectedChunkCount ||
+          Math.ceil(request.expectedSize / this.maxChunkBytes) !== request.expectedChunkCount) {
+        throw badRequest("ATTACHMENT_CHUNK_COUNT_INVALID", "The encrypted size and chunk count do not match.");
       }
       const totalHash = decodeExact(request.ciphertextSha256, 32, "ciphertextSha256");
-      const now = new Date();
-      await client.query(
-        "INSERT INTO attachments (id, conversation_id, uploader_device_id, membership_version, expected_size, " +
-        "expected_chunk_count, ciphertext_sha256, protocol_version, attachment_status, received_size, created_at) " +
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'PENDING', 0, $9)",
-        [attachmentId, conversationId, actor.deviceId, request.membershipVersion, request.expectedSize,
-          request.expectedChunkCount, totalHash, protocolVersion, now],
-      );
-      for (const envelope of envelopes) {
-        const decoded = this.decodeEnvelope(envelope);
-        await client.query(
-          "INSERT INTO attachment_key_envelopes (id, attachment_id, recipient_device_id, ephemeral_public_key, " +
-          "hkdf_salt, nonce, encrypted_file_key, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-          [randomUUID(), attachmentId, envelope.recipientDeviceId.toLowerCase(), decoded.ephemeral,
-            decoded.salt, decoded.nonce, decoded.key, now],
-        );
+      const existing = (await client.query<Row>("SELECT * FROM attachments WHERE id=$1", [attachmentId])).rows[0];
+      if (existing) {
+        if (existing.conversation_id === conversationId && existing.uploader_device_id === actor.deviceId &&
+            existing.key_id === keyId && existing.client_message_id === clientMessageId &&
+            existing.reservation_id === reservationId && Number(existing.expected_size) === request.expectedSize &&
+            Number(existing.expected_chunk_count) === request.expectedChunkCount &&
+            (existing.ciphertext_sha256 as Buffer).equals(totalHash)) return this.response(existing);
+        throw conflict("ATTACHMENT_ID_ALREADY_USED", "This attachment ID is already in use.");
       }
+      const reserved = await client.query(
+        "SELECT 1 FROM chat_nonces WHERE reservation_id=$1 AND key_id=$2 AND device_id=$3 " +
+        "AND client_message_id=$4 AND attachment_id=$5 AND ordinal=0 AND expires_at>now()",
+        [reservationId, keyId, actor.deviceId, clientMessageId, attachmentId],
+      );
+      if (!reserved.rowCount) throw conflict("CHAT_NONCE_NOT_RESERVED", "Attachment reservation expired.");
+      await client.query(
+        "INSERT INTO attachments(id,conversation_id,uploader_device_id,key_id,client_message_id," +
+        "reservation_id,expected_size,expected_chunk_count,ciphertext_sha256,attachment_status,received_size,created_at) " +
+        "VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,'PENDING',0,now())",
+        [attachmentId,conversationId,actor.deviceId,keyId,clientMessageId,
+          reservationId,request.expectedSize,request.expectedChunkCount,totalHash],
+      );
       return this.response({
         id: attachmentId,
         conversation_id: conversationId,
@@ -306,22 +175,18 @@ export class AttachmentService {
     ciphertext: Buffer,
   ): Promise<Record<string, unknown>> {
     const outcome = await this.db.tx(async (client) => {
-      const selected = await client.query<Row>(
-        "SELECT * FROM attachments WHERE id = $1 FOR UPDATE",
-        [attachmentId],
-      );
-      const attachment = selected.rows[0];
-      if (!attachment) throw notFound("ATTACHMENT_NOT_FOUND");
-      this.requireUploader(attachment, actor.deviceId);
+      const attachment = await this.lockUploadingAttachment(client, actor, attachmentId);
       if (attachment.attachment_status !== "PENDING") {
         throw conflict("ATTACHMENT_NOT_UPLOADABLE", "This attachment is no longer accepting chunks.");
       }
       if (chunkIndex < 0 || chunkIndex >= Number(attachment.expected_chunk_count)) {
         throw badRequest("ATTACHMENT_CHUNK_INDEX_INVALID", "The chunk index is outside the attachment range.");
       }
-      if (!Buffer.isBuffer(ciphertext) || ciphertext.length === 0 || ciphertext.length > this.maxChunkBytes) {
+      if (!Buffer.isBuffer(ciphertext) || ciphertext.length <= 28 || ciphertext.length > this.maxChunkBytes) {
         throw badRequest("ATTACHMENT_CHUNK_SIZE_INVALID", "The encrypted chunk has an invalid size.");
       }
+      await requireChatNonce(client, actor, String(attachment.key_id), ciphertext.subarray(0, 12),
+        String(attachment.client_message_id), attachmentId, chunkIndex + 1, String(attachment.reservation_id));
       const hash = decodeExact(suppliedHash || "", 32, "chunkSha256");
       if (!timingSafeEqual(hash, sha256(ciphertext))) {
         throw badRequest("ATTACHMENT_CHUNK_HASH_INVALID", "The encrypted chunk hash does not match its bytes.");
@@ -343,7 +208,7 @@ export class AttachmentService {
       if (received + ciphertext.length > expected) {
         throw badRequest("ATTACHMENT_EXCEEDS_DECLARED_SIZE", "The encrypted attachment exceeds its declared size.");
       }
-      const relativePath = "attachments/" + attachmentId + "/" + chunkIndex + ".bin";
+      const relativePath = "unified-attachments/" + attachmentId + "/" + chunkIndex + ".bin";
       await this.writeChunk(relativePath, ciphertext);
       try {
         await client.query(
@@ -372,10 +237,7 @@ export class AttachmentService {
 
   async finalizeUpload(actor: AuthenticatedActor, attachmentId: string): Promise<Record<string, unknown>> {
     const result = await this.db.tx(async (client) => {
-      const selected = await client.query<Row>("SELECT * FROM attachments WHERE id = $1 FOR UPDATE", [attachmentId]);
-      const attachment = selected.rows[0];
-      if (!attachment) throw notFound("ATTACHMENT_NOT_FOUND");
-      this.requireUploader(attachment, actor.deviceId);
+      const attachment = await this.lockUploadingAttachment(client, actor, attachmentId);
       if (attachment.attachment_status === "READY") {
         return { response: this.response(attachment), event: undefined, failure: undefined };
       }
@@ -439,41 +301,14 @@ export class AttachmentService {
 
   async manifest(actor: AuthenticatedActor, attachmentId: string): Promise<Record<string, unknown>> {
     const attachment = await this.loadAuthorizedAttachment(actor, attachmentId);
-    if (Number(attachment.protocol_version) >= 2) {
-      return {
-        id: attachment.id,
-        conversationId: attachment.conversation_id,
-        uploaderDeviceId: attachment.uploader_device_id,
-        membershipVersion: Number(attachment.membership_version),
-        protocolVersion: Number(attachment.protocol_version),
-        expectedSize: Number(attachment.expected_size),
-        expectedChunkCount: Number(attachment.expected_chunk_count),
-        ciphertextSha256: encodeBase64Url(Buffer.from(attachment.ciphertext_sha256 as Buffer)),
-        recipientEnvelope: null,
-      };
-    }
-    const envelope = await this.db.query<Row>(
-      "SELECT ephemeral_public_key, hkdf_salt, nonce, encrypted_file_key " +
-      "FROM attachment_key_envelopes WHERE attachment_id = $1 AND recipient_device_id = $2",
-      [attachmentId, actor.deviceId],
-    );
-    const key = envelope.rows[0];
-    if (!key) throw forbidden("ATTACHMENT_KEY_ACCESS_DENIED");
     return {
       id: attachment.id,
       conversationId: attachment.conversation_id,
       uploaderDeviceId: attachment.uploader_device_id,
-      membershipVersion: Number(attachment.membership_version),
-      protocolVersion: Number(attachment.protocol_version || 1),
+      keyId: attachment.key_id,
       expectedSize: Number(attachment.expected_size),
       expectedChunkCount: Number(attachment.expected_chunk_count),
       ciphertextSha256: encodeBase64Url(Buffer.from(attachment.ciphertext_sha256 as Buffer)),
-      recipientEnvelope: {
-        ephemeralPublicKey: encodeBase64Url(Buffer.from(key.ephemeral_public_key as Buffer)),
-        hkdfSalt: encodeBase64Url(Buffer.from(key.hkdf_salt as Buffer)),
-        nonce: encodeBase64Url(Buffer.from(key.nonce as Buffer)),
-        encryptedFileKey: encodeBase64Url(Buffer.from(key.encrypted_file_key as Buffer)),
-      },
     };
   }
 
@@ -492,7 +327,7 @@ export class AttachmentService {
     const attachment = result.rows[0];
     if (!attachment) throw notFound("ATTACHMENT_NOT_FOUND");
     const member = await this.db.query<Row>(
-      "SELECT joined_membership_version FROM conversation_members " +
+      "SELECT 1 FROM conversation_members " +
       "WHERE conversation_id = $1 AND user_id = $2 AND member_status = 'ACTIVE'",
       [attachment.conversation_id, actor.userId],
     );
@@ -500,39 +335,18 @@ export class AttachmentService {
     if (attachment.attachment_status !== "READY") {
       throw conflict("ATTACHMENT_NOT_READY", "This attachment is not ready to download.");
     }
-    if (Number(member.rows[0].joined_membership_version) > Number(attachment.membership_version)) {
-      throw forbidden("ATTACHMENT_HISTORY_ACCESS_DENIED");
-    }
     return attachment;
   }
 
-  private validateEnvelopes(envelopes: AttachmentEnvelopeDto[], expected: Set<string>): void {
-    const provided = new Set<string>();
-    for (const envelope of envelopes) {
-      const id = envelope.recipientDeviceId.toLowerCase();
-      if (provided.has(id)) {
-        throw badRequest("DUPLICATE_RECIPIENT_ENVELOPE", "Each recipient device must have exactly one envelope.");
-      }
-      provided.add(id);
-    }
-    if (provided.size !== expected.size || [...provided].some((id) => !expected.has(id))) {
-      throw badRequest("RECIPIENT_ENVELOPES_MISMATCH", "Recipient envelopes do not match active conversation devices.");
-    }
-  }
-
-  private decodeEnvelope(envelope: AttachmentEnvelopeDto): {
-    ephemeral: Buffer; salt: Buffer; nonce: Buffer; key: Buffer;
-  } {
-    return {
-      ephemeral: decodeBase64Url(envelope.ephemeralPublicKey, this.maxKeyEnvelopeBytes, "ephemeralPublicKey"),
-      salt: decodeBase64Url(envelope.hkdfSalt, 128, "hkdfSalt"),
-      nonce: decodeExact(envelope.nonce, 12, "envelopeNonce"),
-      key: decodeBase64Url(envelope.encryptedFileKey, this.maxKeyEnvelopeBytes, "encryptedFileKey"),
-    };
-  }
-
-  private requireUploader(attachment: Row, deviceId: string): void {
-    if (String(attachment.uploader_device_id) !== deviceId) throw forbidden("ATTACHMENT_UPLOAD_NOT_OWNER");
+  private async lockUploadingAttachment(client: QueryExecutor, actor: AuthenticatedActor, attachmentId: string): Promise<Row> {
+    await lockActiveChatDevice(client, actor);
+    const { rows: [initial] } = await client.query<Row>("SELECT * FROM attachments WHERE id=$1", [attachmentId]);
+    if (!initial) throw notFound("ATTACHMENT_NOT_FOUND");
+    if (initial.uploader_device_id !== actor.deviceId) throw forbidden("ATTACHMENT_UPLOAD_ACCESS_DENIED");
+    await lockWritableChat(client, actor, String(initial.conversation_id), String(initial.key_id));
+    const { rows: [attachment] } = await client.query<Row>("SELECT * FROM attachments WHERE id=$1 FOR UPDATE", [attachmentId]);
+    if (!attachment) throw notFound("ATTACHMENT_NOT_FOUND");
+    return attachment;
   }
 
   private response(attachment: Row): Record<string, unknown> {
@@ -593,6 +407,8 @@ export class AttachmentController {
     @Param("conversationId", new ParseUUIDPipe({ version: "4" })) conversationId: string,
     @Body() body: InitiateAttachmentDto,
   ): Promise<Record<string, unknown>> {
+    requireChatFields(request.body, ["keyId", "clientMessageId", "reservationId", "attachmentId",
+      "expectedSize", "expectedChunkCount", "ciphertextSha256"]);
     return this.attachments.initiate(requestActor(request), conversationId.toLowerCase(), body);
   }
 

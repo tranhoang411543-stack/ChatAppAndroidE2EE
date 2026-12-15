@@ -1,12 +1,23 @@
 package com.chatapp.android.data.local;
 
+import android.app.NotificationManager;
 import android.content.Context;
+import android.content.SharedPreferences;
+import android.service.notification.StatusBarNotification;
+import android.util.Log;
 
 import androidx.room.Database;
 import androidx.room.Room;
 import androidx.room.RoomDatabase;
 import androidx.room.migration.Migration;
 import androidx.sqlite.db.SupportSQLiteDatabase;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Comparator;
+import java.util.Iterator;
+import java.util.stream.Stream;
 
 /** App-private Room database. Room's main-thread query allowance is intentionally left disabled. */
 @Database(
@@ -18,7 +29,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase;
                 ConversationSyncStateEntity.class,
                 MessageOutboxEntity.class
         },
-        version = 4,
+        version = 6,
         exportSchema = false)
 public abstract class ChatLocalDatabase extends RoomDatabase {
     private static volatile ChatLocalDatabase instance;
@@ -54,22 +65,113 @@ public abstract class ChatLocalDatabase extends RoomDatabase {
         }
     };
 
+    private static final Migration MIGRATION_4_5 = new Migration(4, 5) {
+        @Override
+        public void migrate(SupportSQLiteDatabase database) {
+            database.execSQL("DROP TABLE messages");
+            database.execSQL("CREATE TABLE messages (accountId TEXT NOT NULL, messageId TEXT NOT NULL, " +
+                    "conversationId TEXT NOT NULL, clientMessageId TEXT NOT NULL, senderDeviceId TEXT NOT NULL, " +
+                    "senderUserId TEXT NOT NULL, membershipVersion INTEGER NOT NULL, sequenceNumber INTEGER NOT NULL, " +
+                    "keyId TEXT NOT NULL, packetKind TEXT NOT NULL, nonce TEXT NOT NULL, ciphertext TEXT NOT NULL, " +
+                    "createdAt TEXT NOT NULL, attachmentIdsJson TEXT NOT NULL, PRIMARY KEY(accountId,messageId))");
+            database.execSQL("CREATE UNIQUE INDEX index_messages_accountId_conversationId_sequenceNumber ON messages(accountId,conversationId,sequenceNumber)");
+            database.execSQL("CREATE UNIQUE INDEX index_messages_accountId_senderDeviceId_clientMessageId ON messages(accountId,senderDeviceId,clientMessageId)");
+            database.execSQL("CREATE INDEX index_messages_accountId_conversationId_createdAt ON messages(accountId,conversationId,createdAt)");
+            database.execSQL("DROP TABLE message_outbox");
+            database.execSQL("CREATE TABLE message_outbox (accountId TEXT NOT NULL, clientMessageId TEXT NOT NULL, " +
+                    "conversationId TEXT NOT NULL, senderDeviceId TEXT NOT NULL, senderUserId TEXT NOT NULL, " +
+                    "membershipVersion INTEGER NOT NULL, keyId TEXT NOT NULL, packetKind TEXT NOT NULL, nonce TEXT NOT NULL, " +
+                    "ciphertext TEXT NOT NULL, createdAt TEXT NOT NULL, state TEXT NOT NULL, failureCode TEXT, " +
+                    "attemptCount INTEGER NOT NULL DEFAULT 0, lastAttemptAtEpochMillis INTEGER NOT NULL DEFAULT 0, " +
+                    "nextRetryAtEpochMillis INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(accountId,clientMessageId))");
+            database.execSQL("CREATE INDEX index_message_outbox_accountId_conversationId_createdAt ON message_outbox(accountId,conversationId,createdAt)");
+            database.execSQL("DELETE FROM conversation_sync_state");
+            database.execSQL("UPDATE conversations SET latestSequence=0,keyReady=0,keySetupRequired=1");
+        }
+    };
+
+    private static final Migration MIGRATION_5_6 = new Migration(5, 6) {
+        @Override
+        public void migrate(SupportSQLiteDatabase database) {
+            database.execSQL("DROP TABLE messages");
+            database.execSQL("CREATE TABLE messages (accountId TEXT NOT NULL, messageId TEXT NOT NULL, " +
+                    "conversationId TEXT NOT NULL, clientMessageId TEXT NOT NULL, senderDeviceId TEXT NOT NULL, " +
+                    "senderUserId TEXT NOT NULL, sequenceNumber INTEGER NOT NULL, " +
+                    "keyId TEXT NOT NULL, packetKind TEXT NOT NULL, nonce TEXT NOT NULL, ciphertext TEXT NOT NULL, " +
+                    "createdAt TEXT NOT NULL, attachmentIdsJson TEXT NOT NULL, PRIMARY KEY(accountId,messageId))");
+            database.execSQL("CREATE UNIQUE INDEX index_messages_accountId_conversationId_sequenceNumber ON messages(accountId,conversationId,sequenceNumber)");
+            database.execSQL("CREATE UNIQUE INDEX index_messages_accountId_senderDeviceId_clientMessageId ON messages(accountId,senderDeviceId,clientMessageId)");
+            database.execSQL("CREATE INDEX index_messages_accountId_conversationId_createdAt ON messages(accountId,conversationId,createdAt)");
+            database.execSQL("DROP TABLE message_outbox");
+            database.execSQL("CREATE TABLE message_outbox (accountId TEXT NOT NULL, clientMessageId TEXT NOT NULL, " +
+                    "conversationId TEXT NOT NULL, senderDeviceId TEXT NOT NULL, senderUserId TEXT NOT NULL, " +
+                    "keyId TEXT NOT NULL, packetKind TEXT NOT NULL, nonce TEXT NOT NULL, " +
+                    "ciphertext TEXT NOT NULL, createdAt TEXT NOT NULL, state TEXT NOT NULL, failureCode TEXT, " +
+                    "attemptCount INTEGER NOT NULL DEFAULT 0, lastAttemptAtEpochMillis INTEGER NOT NULL DEFAULT 0, " +
+                    "nextRetryAtEpochMillis INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(accountId,clientMessageId))");
+            database.execSQL("CREATE INDEX index_message_outbox_accountId_conversationId_createdAt ON message_outbox(accountId,conversationId,createdAt)");
+            database.execSQL("DELETE FROM conversation_sync_state");
+            database.execSQL("CREATE TABLE conversations_next (accountId TEXT NOT NULL, conversationId TEXT NOT NULL, " +
+                    "type TEXT NOT NULL, title TEXT, groupAvatarId TEXT, ownerUserId TEXT, keyId TEXT, status TEXT NOT NULL, " +
+                    "keyReady INTEGER NOT NULL, keySetupRequired INTEGER NOT NULL, memberUserIdsJson TEXT NOT NULL, " +
+                    "memberDisplayNamesJson TEXT NOT NULL, latestSequence INTEGER NOT NULL, latestActivityAt TEXT, " +
+                    "snapshotAt TEXT, PRIMARY KEY(accountId,conversationId))");
+            database.execSQL("INSERT INTO conversations_next (accountId,conversationId,type,title,groupAvatarId,ownerUserId," +
+                    "status,keyReady,keySetupRequired,memberUserIdsJson,memberDisplayNamesJson,latestSequence,latestActivityAt,snapshotAt) " +
+                    "SELECT accountId,conversationId,type,title,groupAvatarId,ownerUserId,status,0,1,memberUserIdsJson," +
+                    "memberDisplayNamesJson,0,latestActivityAt,snapshotAt FROM conversations");
+            database.execSQL("DROP TABLE conversations");
+            database.execSQL("ALTER TABLE conversations_next RENAME TO conversations");
+            database.execSQL("CREATE INDEX index_conversations_accountId_latestActivityAt ON conversations(accountId,latestActivityAt)");
+        }
+    };
+
     public static ChatLocalDatabase getInstance(Context context) {
         ChatLocalDatabase current = instance;
         if (current != null) return current;
         synchronized (ChatLocalDatabase.class) {
             current = instance;
             if (current == null) {
+                Context app = context.getApplicationContext();
                 current = Room.databaseBuilder(
-                                context.getApplicationContext(),
+                                app,
                                 ChatLocalDatabase.class,
                                 "chat_local.db")
-                        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                        .addCallback(new Callback() {
+                            @Override public void onOpen(SupportSQLiteDatabase db) {
+                                removePreviousChatPreviews(app);
+                            }
+                        })
                         .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
                         .build();
                 instance = current;
             }
         }
         return current;
+    }
+
+    private static void removePreviousChatPreviews(Context app) {
+        SharedPreferences maintenance = app.getSharedPreferences("chat_local_maintenance", Context.MODE_PRIVATE);
+        if (maintenance.getBoolean("removed_pre_cutover_chat_previews", false)) return;
+        for (String name : new String[] {"chat-image-previews", "chatapp-upload", "unified-chat-image-previews", "unified-chat-upload"}) {
+            Path directory = app.getCacheDir().toPath().resolve(name);
+            if (!Files.exists(directory)) continue;
+            try (Stream<Path> entries = Files.walk(directory)) {
+                Iterator<Path> paths = entries.sorted(Comparator.reverseOrder()).iterator();
+                while (paths.hasNext()) Files.deleteIfExists(paths.next());
+            } catch (IOException | java.io.UncheckedIOException failure) {
+                Log.w("ChatLocalDatabase", "Could not clear an outdated chat cache.");
+                return;
+            }
+        }
+        NotificationManager manager = app.getSystemService(NotificationManager.class);
+        if (manager != null) {
+            for (StatusBarNotification notification : manager.getActiveNotifications()) {
+                String tag = notification.getTag();
+                if (tag != null && tag.startsWith("message-")) manager.cancel(tag, notification.getId());
+            }
+        }
+        maintenance.edit().putBoolean("removed_pre_cutover_chat_previews", true).apply();
     }
 }

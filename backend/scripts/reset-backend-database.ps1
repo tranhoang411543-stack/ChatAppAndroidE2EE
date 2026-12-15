@@ -2,8 +2,9 @@
 .SYNOPSIS
     Xoa du lieu ung dung trong PostgreSQL local cua ChatAppAndroid.
 .DESCRIPTION
-    Doc ket noi tu .env, chi ket noi qua 127.0.0.1, xoa dong trong cac bang public,
-    dat lai sequence va giu nguyen schema/Flyway history. Mac dinh PowerShell hoi xac nhan.
+    Doc ket noi tu .env, chi ket noi qua 127.0.0.1 va xoa dong trong cac bang ung dung public.
+    Dat lai sequence, giu nguyen schema, lich su Flyway va kho luu tru V24/V25.
+    Mac dinh PowerShell hoi xac nhan.
 .EXAMPLE
     .\scripts\reset-backend-database.ps1
 .EXAMPLE
@@ -75,6 +76,9 @@ function Invoke-LocalPsql {
         [Parameter(Mandatory = $true)][string]$Sql
     )
 
+    # Windows PowerShell treats PostgreSQL notices on stderr as errors.
+    # Capture them and use the psql exit code to determine success.
+    $ErrorActionPreference = 'Continue'
     $output = & $script:PsqlExecutable `
         -X `
         -w `
@@ -139,16 +143,26 @@ WHERE datname = current_database();
         throw "Khong tim thay bang Flyway trong database '$($script:DatabaseName)'; dung lai de tranh xoa nham database khac."
     }
 
-    $unexpectedSchemas = Invoke-LocalPsql -Database $script:DatabaseName -Sql "SELECT COALESCE(string_agg(DISTINCT table_schema, ',' ORDER BY table_schema), '') FROM information_schema.tables WHERE table_type='BASE TABLE' AND table_schema NOT IN ('public','information_schema') AND table_schema !~ '^pg_';"
+    $unexpectedSchemasSql = @'
+SELECT COALESCE(string_agg(DISTINCT n.nspname::text, ',' ORDER BY n.nspname::text), '')
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'p')
+  AND n.nspname NOT IN (
+      'public', 'information_schema', 'chat_before_unified_encryption', 'chat_before_single_group_key'
+  )
+  AND n.nspname !~ '^pg_';
+'@
+    $unexpectedSchemas = Invoke-LocalPsql -Database $script:DatabaseName -Sql $unexpectedSchemasSql
     if (-not [string]::IsNullOrWhiteSpace($unexpectedSchemas)) {
-        throw "Phat hien bang ngoai schema public ($unexpectedSchemas); script dung lai de tranh bo sot du lieu."
+        throw "Phat hien schema chua nam trong pham vi reset ($unexpectedSchemas). Script dung lai de tranh bo sot du lieu."
     }
 
     $latestMigration = Invoke-LocalPsql -Database $script:DatabaseName -Sql "SELECT COALESCE((SELECT version FROM public.flyway_schema_history WHERE success ORDER BY installed_rank DESC LIMIT 1), 'none');"
     $target = "PostgreSQL local 127.0.0.1:$($script:DatabasePort)/$($script:DatabaseName), owner $($script:DatabaseUser)"
     Write-Host "Da xac nhan dung database local; Flyway migration moi nhat: $latestMigration."
 
-    if (-not $PSCmdlet.ShouldProcess($target, 'Xoa toan bo dong trong cac bang ung dung public va dat lai sequence; giu schema va lich su Flyway')) {
+    if (-not $PSCmdlet.ShouldProcess($target, 'Xoa du lieu ung dung public va dat lai sequence. Giu schema, lich su Flyway va kho luu tru V24/V25.')) {
         return
     }
 
@@ -171,7 +185,7 @@ BEGIN
        AND c.relname <> 'flyway_schema_history';
 
     IF table_list IS NOT NULL THEN
-        EXECUTE 'TRUNCATE TABLE ' || table_list || ' RESTART IDENTITY CASCADE';
+        EXECUTE 'TRUNCATE TABLE ' || table_list || ' RESTART IDENTITY RESTRICT';
     END IF;
 
     RAISE NOTICE 'Truncated % application table(s).', table_count;
@@ -211,7 +225,7 @@ COMMIT;
     if (-not [string]::IsNullOrWhiteSpace($result)) {
         Write-Host $result
     }
-    Write-Host "Da xoa du lieu trong database '$($script:DatabaseName)' tren localhost:$($script:DatabasePort). Schema va Flyway history duoc giu nguyen."
+    Write-Host "Da xoa du lieu ung dung public trong database '$($script:DatabaseName)' tren localhost:$($script:DatabasePort). Schema, lich su Flyway va kho luu tru V24/V25 duoc giu nguyen."
 }
 finally {
     if ($null -eq $previousPgPassword) {

@@ -10,14 +10,12 @@ import com.chatapp.android.crypto.AccountIdentityManager;
 import com.chatapp.android.crypto.ConversationKeyManager;
 import com.chatapp.android.crypto.DeviceIdentityManager;
 import com.chatapp.android.crypto.DeviceTrustStore;
-import com.chatapp.android.crypto.FriendshipKeyManager;
 import com.chatapp.android.crypto.MessageCrypto;
 import com.chatapp.android.data.local.ChatLocalStore;
 import com.chatapp.android.model.Models;
 import com.chatapp.android.model.Session;
 import com.chatapp.android.network.ApiClient;
 import com.chatapp.android.storage.ConversationKeyStore;
-import com.chatapp.android.storage.FriendshipKeyStore;
 import com.chatapp.android.storage.PeerAvatarCache;
 import com.chatapp.android.storage.SecureSessionStore;
 import java.io.IOException;
@@ -214,51 +212,15 @@ public final class MessageNotificationWorker extends Worker {
         if (!session.deviceId().equals(identity.deviceId())) {
             throw new ApiClient.ApiFailure(0, "DEVICE_IDENTITY_MISMATCH", "Session device does not match.");
         }
-        if (message.protocolVersion < 2) {
-            return MessageCrypto.decryptText(identities, identity, conversationId,
-                    message.senderDeviceId, message.clientMessageId, message.membershipVersion,
-                    message.packetKind, message.nonce, message.ciphertext, message.ownEnvelope);
-        }
-
-        byte[] key;
-        ConversationKeyManager conversationKeys = new ConversationKeyManager(
-                api, identities,
-                new DeviceTrustStore(appContext), new ConversationKeyStore(appContext));
-        if (message.protocolVersion >= MessageCrypto.DIRECT_PROTOCOL_VERSION
-                && "DIRECT".equals(getInputData().getString("conversationType"))) {
-            UUID senderId = UUID.fromString(getInputData().getString("senderUserId"));
-            List<UUID> members = new ArrayList<>();
-            members.add(session.userId());
-            members.add(senderId);
-            Models.Conversation direct = new Models.Conversation(conversationId, "DIRECT",
-                    getInputData().getString("title"), null, message.membershipVersion, "ACTIVE",
-                    false, false, members, java.util.Map.of(senderId,
-                            getInputData().getString("senderName") == null ? "" : getInputData().getString("senderName")),
-                    message.sequenceNumber, message);
-            FriendshipKeyManager friendships = new FriendshipKeyManager(
-                    api, identities,
-                    new AccountIdentityManager(appContext), new DeviceTrustStore(appContext),
-                    new FriendshipKeyStore(appContext), conversationKeys);
-            key = awaitKey(callback -> friendships.ensureDirectConversationKey(direct,
-                    session.userId(), identity, new FriendshipKeyManager.Callback() {
-                        @Override public void onSuccess(byte[] value) { callback.onSuccess(value); }
-                        @Override public void onFailure(ApiClient.ApiFailure failure) { callback.onFailure(failure); }
-                    }));
-        } else {
-            key = awaitKey(callback -> conversationKeys.keyForVersion(conversationId,
-                    message.membershipVersion, identity, new ConversationKeyManager.Callback() {
-                        @Override public void onSuccess(byte[] value) { callback.onSuccess(value); }
-                        @Override public void onFailure(ApiClient.ApiFailure failure) { callback.onFailure(failure); }
-                    }));
-        }
+        ConversationKeyManager keys = new ConversationKeyManager(appContext, api, identities,
+                new AccountIdentityManager(appContext), new DeviceTrustStore(appContext), new ConversationKeyStore(appContext));
+        byte[] key = awaitKey(callback -> keys.keyForId(conversationId, message.keyId, identity, new ApiClient.Callback<>() {
+            @Override public void onSuccess(byte[] value) { callback.onSuccess(value); }
+            @Override public void onFailure(ApiClient.ApiFailure failure) { callback.onFailure(failure); }
+        }));
         try {
-            return message.protocolVersion >= MessageCrypto.DIRECT_PROTOCOL_VERSION
-                    ? MessageCrypto.decryptDirectConversationPayload(key, conversationId,
-                            message.senderDeviceId, message.clientMessageId, message.membershipVersion,
-                            message.packetKind, message.nonce, message.ciphertext)
-                    : MessageCrypto.decryptConversationPayload(key, conversationId,
-                            message.senderDeviceId, message.clientMessageId, message.membershipVersion,
-                            message.packetKind, message.nonce, message.ciphertext);
+            return MessageCrypto.decrypt(conversationId, message.keyId, message.senderDeviceId,
+                    message.clientMessageId, message.packetKind, message.attachmentIds, message.nonce, message.ciphertext, key);
         } finally {
             java.util.Arrays.fill(key, (byte) 0);
         }

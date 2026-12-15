@@ -809,6 +809,14 @@ export class AuthService {
     };
   }
 
+  async accountEcdhKeyStatus(actor: AuthenticatedActor): Promise<{ registered: boolean }> {
+    const result = await this.db.query<{ registered: boolean }>(
+      "SELECT account_ecdh_public_key IS NOT NULL AS registered FROM user_accounts WHERE id=$1", [actor.userId],
+    );
+    if (!result.rows[0]) throw unauthorized();
+    return result.rows[0];
+  }
+
   async registerAccountEcdhKey(
     actor: AuthenticatedActor,
     request: AccountEcdhKeyDto,
@@ -1197,35 +1205,18 @@ export class AuthService {
     );
     if (!request.rowCount) throw conflict("DEVICE_SWITCH_NOT_READY", "Thiết bị hiện tại chưa hoàn tất chuyển khóa.");
 
-    const [keys, legacyMessages, legacyAttachments, conversations] = await Promise.all([
+    const [keys, conversations] = await Promise.all([
       this.db.query<{ count: string }>(
-        "SELECT count(*)::text AS count FROM conversation_key_epochs e " +
+        "SELECT count(*)::text AS count FROM conversation_keys e " +
         "JOIN conversation_members cm ON cm.conversation_id = e.conversation_id AND cm.user_id = $1 " +
-        "WHERE cm.member_status = 'ACTIVE' AND cm.joined_membership_version <= e.membership_version " +
-        "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > e.membership_version)",
-        [actor.userId],
-      ),
-      this.db.query<{ count: string }>(
-        "SELECT count(*)::text AS count FROM encrypted_messages m " +
-        "JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = $1 " +
-        "WHERE m.protocol_version = 1 AND cm.member_status = 'ACTIVE' " +
-        "AND cm.joined_membership_version <= m.membership_version " +
-        "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > m.membership_version)",
-        [actor.userId],
-      ),
-      this.db.query<{ count: string }>(
-        "SELECT count(*)::text AS count FROM attachments a " +
-        "JOIN conversation_members cm ON cm.conversation_id = a.conversation_id AND cm.user_id = $1 " +
-        "WHERE a.protocol_version = 1 AND a.attachment_status = 'READY' AND cm.member_status = 'ACTIVE' " +
-        "AND cm.joined_membership_version <= a.membership_version " +
-        "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > a.membership_version)",
+        "WHERE e.conversation_type='GROUP' AND cm.member_status = 'ACTIVE'",
         [actor.userId],
       ),
       this.db.query<Row & { message_count: string; last_sequence: string }>(
         "SELECT cm.conversation_id, count(m.id)::text AS message_count, " +
         "coalesce(max(m.sequence_number), 0)::text AS last_sequence " +
         "FROM conversation_members cm LEFT JOIN encrypted_messages m " +
-        "ON m.conversation_id = cm.conversation_id AND m.membership_version >= cm.joined_membership_version " +
+        "ON m.conversation_id = cm.conversation_id " +
         "WHERE cm.user_id = $1 AND cm.member_status = 'ACTIVE' GROUP BY cm.conversation_id " +
         "ORDER BY cm.conversation_id",
         [actor.userId],
@@ -1238,8 +1229,6 @@ export class AuthService {
     }));
     return {
       totalConversationKeys: Number(keys.rows[0]?.count || 0),
-      totalLegacyMessageKeys: Number(legacyMessages.rows[0]?.count || 0),
-      totalLegacyAttachmentKeys: Number(legacyAttachments.rows[0]?.count || 0),
       totalMessages: history.reduce((total, item) => total + item.messageCount, 0),
       conversations: history,
     };
@@ -1320,8 +1309,6 @@ export class AuthService {
       await client.query("DELETE FROM device_push_tokens WHERE device_id = $1", [sourceDeviceId]);
       await client.query("DELETE FROM conversation_key_acks WHERE device_id = $1", [sourceDeviceId]);
       await client.query("DELETE FROM conversation_key_envelopes WHERE recipient_device_id = $1", [sourceDeviceId]);
-      await client.query("DELETE FROM message_key_envelopes WHERE recipient_device_id = $1", [sourceDeviceId]);
-      await client.query("DELETE FROM attachment_key_envelopes WHERE recipient_device_id = $1", [sourceDeviceId]);
       await client.query(
         "UPDATE devices SET device_status = 'ACTIVE', last_seen_at = $1, revoked_at = NULL " +
         "WHERE id = $2 AND user_id = $3 AND device_status = 'PENDING_SYNC'",
@@ -2130,50 +2117,19 @@ export class AuthService {
     sourceDeviceId: string,
     targetDeviceId: string,
   ): Promise<void> {
-    const epochs = await client.query<{ expected: string; source: string; target: string; acknowledged: string }>(
+    const keys = await client.query<{ expected: string; source: string; target: string; acknowledged: string }>(
       "SELECT count(*)::text AS expected, count(source.recipient_device_id)::text AS source, " +
       "count(target.recipient_device_id)::text AS target, count(ack.device_id)::text AS acknowledged " +
-      "FROM conversation_key_epochs e " +
+      "FROM conversation_keys e " +
       "JOIN conversation_members cm ON cm.conversation_id = e.conversation_id AND cm.user_id = $1 " +
-      "LEFT JOIN conversation_key_envelopes source ON source.conversation_id = e.conversation_id " +
-      "AND source.membership_version = e.membership_version AND source.recipient_device_id = $2 " +
-      "LEFT JOIN conversation_key_envelopes target ON target.conversation_id = e.conversation_id " +
-      "AND target.membership_version = e.membership_version AND target.recipient_device_id = $3 " +
-      "LEFT JOIN conversation_key_acks ack ON ack.conversation_id = e.conversation_id " +
-      "AND ack.membership_version = e.membership_version AND ack.device_id = $3 " +
-      "WHERE cm.member_status = 'ACTIVE' AND cm.joined_membership_version <= e.membership_version " +
-      "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > e.membership_version)",
+      "LEFT JOIN conversation_key_envelopes source ON source.key_id=e.key_id AND source.recipient_device_id=$2 " +
+      "LEFT JOIN conversation_key_envelopes target ON target.key_id=e.key_id AND target.recipient_device_id=$3 " +
+      "LEFT JOIN conversation_key_acks ack ON ack.key_id=e.key_id AND ack.device_id=$3 " +
+      "WHERE e.conversation_type='GROUP' AND cm.member_status='ACTIVE'",
       [userId, sourceDeviceId, targetDeviceId],
     );
-    const messageKeys = await client.query<{ expected: string; source: string; target: string }>(
-      "SELECT count(*)::text AS expected, count(source.message_id)::text AS source, " +
-      "count(target.message_id)::text AS target FROM encrypted_messages m " +
-      "JOIN conversation_members cm ON cm.conversation_id = m.conversation_id AND cm.user_id = $1 " +
-      "LEFT JOIN message_key_envelopes source ON source.message_id = m.id AND source.recipient_device_id = $2 " +
-      "LEFT JOIN message_key_envelopes target ON target.message_id = m.id AND target.recipient_device_id = $3 " +
-      "WHERE m.protocol_version = 1 AND cm.member_status = 'ACTIVE' " +
-      "AND cm.joined_membership_version <= m.membership_version " +
-      "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > m.membership_version)",
-      [userId, sourceDeviceId, targetDeviceId],
-    );
-    const attachmentKeys = await client.query<{ expected: string; source: string; target: string }>(
-      "SELECT count(*)::text AS expected, count(source.attachment_id)::text AS source, " +
-      "count(target.attachment_id)::text AS target FROM attachments a " +
-      "JOIN conversation_members cm ON cm.conversation_id = a.conversation_id AND cm.user_id = $1 " +
-      "LEFT JOIN attachment_key_envelopes source ON source.attachment_id = a.id AND source.recipient_device_id = $2 " +
-      "LEFT JOIN attachment_key_envelopes target ON target.attachment_id = a.id AND target.recipient_device_id = $3 " +
-      "WHERE a.protocol_version = 1 AND a.attachment_status = 'READY' AND cm.member_status = 'ACTIVE' " +
-      "AND cm.joined_membership_version <= a.membership_version " +
-      "AND (cm.left_membership_version IS NULL OR cm.left_membership_version > a.membership_version)",
-      [userId, sourceDeviceId, targetDeviceId],
-    );
-    const epoch = epochs.rows[0];
-    const messages = messageKeys.rows[0];
-    const attachments = attachmentKeys.rows[0];
-    if (!epoch || epoch.expected !== epoch.source || epoch.expected !== epoch.target ||
-        epoch.expected !== epoch.acknowledged || !messages || messages.expected !== messages.source ||
-        messages.expected !== messages.target || !attachments || attachments.expected !== attachments.source ||
-        attachments.expected !== attachments.target) {
+    const counts = keys.rows[0];
+    if (!counts || counts.expected !== counts.source || counts.expected !== counts.target || counts.expected !== counts.acknowledged) {
       throw conflict("DEVICE_SWITCH_KEYS_INCOMPLETE", "Thiết bị mới chưa nhận đủ khóa để mở lịch sử.");
     }
   }
@@ -2194,7 +2150,7 @@ export class AuthService {
       "SELECT cm.conversation_id, count(m.id)::text AS message_count, " +
       "coalesce(max(m.sequence_number), 0)::text AS last_sequence " +
       "FROM conversation_members cm LEFT JOIN encrypted_messages m " +
-      "ON m.conversation_id = cm.conversation_id AND m.membership_version >= cm.joined_membership_version " +
+      "ON m.conversation_id = cm.conversation_id " +
       "WHERE cm.user_id = $1 AND cm.member_status = 'ACTIVE' " +
       "GROUP BY cm.conversation_id ORDER BY cm.conversation_id",
       [userId],
@@ -2537,7 +2493,7 @@ export class AuthGuard implements CanActivate {
       "/v1/auth/device-switch/status",
       "/v1/auth/device-switch/qr/envelope",
       "/v1/auth/device-switch/manifest",
-      "/v1/me/key-sync-versions",
+      "/v1/me/device-sync/group-keys",
       "/v1/conversations",
     ].includes(path)) return true;
     if (method === "POST" && [
@@ -2547,8 +2503,8 @@ export class AuthGuard implements CanActivate {
       "/v1/auth/device-switch/account-key-proof",
     ].includes(path)) return true;
     if (method === "GET" && /^\/v1\/conversations\/[0-9a-f-]{36}\/messages$/.test(path)) return true;
-    if (method === "GET" && /^\/v1\/conversations\/[0-9a-f-]{36}\/key-epochs\/[1-9][0-9]*\/envelope$/.test(path)) return true;
-    if (method === "POST" && /^\/v1\/conversations\/[0-9a-f-]{36}\/key-epochs\/[1-9][0-9]*\/ack$/.test(path)) return true;
+    if (method === "GET" && /^\/v1\/conversations\/[0-9a-f-]{36}\/keys\/[0-9a-f-]{36}$/.test(path)) return true;
+    if (method === "POST" && /^\/v1\/conversations\/[0-9a-f-]{36}\/keys\/[0-9a-f-]{36}\/ack$/.test(path)) return true;
     return false;
   }
 }

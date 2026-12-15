@@ -45,6 +45,48 @@ pnpm run start:prod
 `start:prod` yêu cầu chạy `pnpm run build` trước. Hai tuỳ chọn launcher dùng khi cần
 kiểm tra cấu hình hoặc khi PostgreSQL đã được khởi động riêng.
 
+## Chuyển sang giao thức một khóa nhóm
+
+Migration `V25__single_group_content_key.sql` đưa lịch sử mã hóa trước cắt chuyển sang schema `chat_before_single_group_key`. Các khối tệp vẫn nằm trong kho ban đầu. Nhóm đã khởi tạo giữ một `keyId` và giá trị khóa hiện có. Với nhóm đang dở lần đổi khóa, công cụ chuẩn bị chọn khóa gần nhất trong dữ liệu đang phục vụ và đòi một thiết bị thành viên còn mở được khóa đó. Khóa, hồ sơ, hội thoại và thành viên được giữ theo phương án đã duyệt. Android Room 6 làm mới cache tin và bỏ hàng đợi gửi của giao thức trước.
+
+1. **Sao lưu và diễn tập trên bản sao.** Dừng thao tác ghi chat, đặt nonce, thêm/rời nhóm và chuyển thiết bị khi chốt dữ liệu. Sao lưu cả PostgreSQL và kho tệp cùng thời điểm. Nếu nguồn còn ở trước V24, xử lý bước `V24__unified_chat_encryption.sql` trên bản sao trước. V24 có cờ xác nhận riêng `CHATAPP_UNIFIED_CHAT_CUTOVER=confirmed` khi đã có lịch sử.
+2. **Chuẩn bị một thiết bị nguồn cho mỗi nhóm đang có khóa.** Trên app trước cắt chuyển, mở nhóm để tải khóa đã chọn vào `ConversationKeyStore`. Chạy lệnh đọc riêng sau trong `backend`, với `CHATAPP_DB_URL` trỏ tới DB V24 đã sao lưu, và chọn các nhóm do thiết bị này chuẩn bị. File đầu vào chứa các `keyId` và bộ khóa công khai của thiết bị nhận.
+
+   ```powershell
+   node scripts/group-cutover-input.cjs <source-device-id> <group-id> | Set-Content -Encoding utf8 group-cutover-input.json
+   ```
+
+3. **Xuất envelope mới trên thiết bị nguồn.** Dùng APK thử nghiệm và APK instrumentation cùng mã ứng dụng, chữ ký và dữ liệu app đã chứa khóa. Cài bản thử nghiệm đè lên app đang dùng bằng cùng chữ ký để giữ quyền truy cập Keystore, rồi chạy suite `group-key-cutover-export` trước khi mở ghi chat mới. Mỗi nhóm chọn đúng một thiết bị xuất. Ví dụ với bản debug và PowerShell 7, đặt `$serial` thành serial của máy nguồn.
+
+   ```powershell
+   Get-Content -Raw group-cutover-input.json |
+     adb -s $serial shell -T run-as com.chatapp.android tee files/group-cutover-input.json | Out-Null
+   adb -s $serial shell am instrument -w -e suite group-key-cutover-export com.chatapp.android.test/com.chatapp.android.test.GlobalSearchRegressionInstrumentation
+   adb -s $serial exec-out run-as com.chatapp.android cat files/group-cutover-output.json |
+     Set-Content -Encoding utf8 group-cutover-envelopes.json
+   ```
+
+   Nếu chuẩn bị trên nhiều thiết bị, gom các mục JSON của từng output vào một mảng để nhập. Output chỉ chứa mã định danh và envelope đã ký. App mới sử dụng cùng giá trị khóa để mở gói theo định dạng mới.
+4. **Khởi động backend mới trong môi trường cắt chuyển.** Sau khi đối chiếu bản sao lưu, đặt các biến sau trong tiến trình dùng để khởi động backend. V25 kiểm tra chữ ký nguồn, quyền sở hữu envelope cũ của nguồn, danh sách thiết bị đích và fingerprint. Bước cắt chuyển dừng nếu thiếu hoặc thừa envelope, hoặc sổ nonce không khớp.
+
+   ```powershell
+   $env:CHATAPP_SINGLE_GROUP_KEY_CUTOVER = 'confirmed'
+   $env:CHATAPP_GROUP_CUTOVER_ENVELOPES = (Resolve-Path group-cutover-envelopes.json).Path
+   ```
+
+   Với DB trống, migration tự chạy. Với DB có tin nhưng chưa có khóa nhóm, dùng cờ xác nhận sau khi sao lưu và có thể bỏ qua file envelope. Khi migration đã hoàn tất, gỡ các biến chuẩn bị.
+5. **Kiểm tra trước khi mở ghi.** Đối chiếu kho lưu trữ, khóa được giữ và tổng nonce đã phát. Thử gửi chữ, ảnh/tệp, thêm người, rời nhóm và đổi thiết bị giữa các bản Android mới. Phục hồi snapshot dùng cùng khóa chỉ an toàn khi giữ đầy đủ sổ nonce trước và sau snapshot. Giữ nhóm ở chế độ đọc khi sổ nonce cần đối chiếu.
+
+[Giao thức mã hóa hiện hành](../docs/protocol.md) · [Kế hoạch và tiêu chí nghiệm thu](../docs/ke-hoach-mot-khoa-noi-dung-cho-nhom.md)
+
+### Kiểm thử PostgreSQL riêng
+
+Từ thư mục `backend`, trỏ `CHATAPP_SEED_TEST_DATABASE_URL` đến một DB PostgreSQL thử nghiệm trống trên loopback, cổng khác 5434, tên dạng `chatapp_seed_test_<16 ký tự hex>`. Kiểm thử tạo và dọn schema thử nghiệm trong DB đó. Ca kiểm thử cắt chuyển sử dụng schema archive thật và dừng nếu tên schema này đã tồn tại.
+
+```powershell
+node --test --test-concurrency=1 scripts/unified-chat.test.cjs scripts/group-membership.test.cjs scripts/group-limit.test.cjs scripts/device-switch-qr.test.cjs scripts/search-people.test.cjs scripts/seed-john-e2ee-demo.test.cjs
+```
+
 ## Thông báo tin nhắn Android
 
 - Tạo Android app Firebase có package `com.chatapp.android` và đặt `google-services.json`
@@ -62,7 +104,7 @@ kiểm tra cấu hình hoặc khi PostgreSQL đã được khởi động riêng
 
 - Chỉ `argon2` được phép chạy script cài native trong `pnpm-workspace.yaml`.
 - PostgreSQL giữ dữ liệu trong Docker volume; không xoá volume để khắc phục lỗi khởi động.
-- Attachment ciphertext được lưu trong `storage/`, thư mục này bị Git bỏ qua.
+- Bản mã tệp đính kèm mặc định được lưu trong `storage/unified-attachments/`, thư mục này bị Git bỏ qua.
 - Không ghi password, OTP, token, ciphertext hoặc nội dung file vào log.
 
 ## Tạo dữ liệu chat mẫu local
@@ -149,8 +191,7 @@ trên thiết bị mới, quét mã và giữ cả hai thiết bị kết nối 
 hoàn tất. Mã có thời hạn 10 phút tính từ lúc bắt đầu xác nhận; nếu hết hạn hoặc
 hủy giữa chừng, bắt đầu lại trên thiết bị đang đăng nhập.
 
-QR chứa khóa tài khoản dưới dạng đã mã hóa. Sau khi thiết bị mới quét mã, thiết bị
-cũ mới mã hóa riêng khóa giải mã cho thiết bị đó; backend chỉ lưu dữ liệu đã mã hóa.
+Sau khi thiết bị mới quét QR, thiết bị cũ gửi khóa riêng cấp tài khoản đã mã hóa cho thiết bị đích. Thiết bị mới chứng minh đã nhập khóa đó để có thể dẫn xuất lại khóa chat riêng. Với chat nhóm, thiết bị cũ bọc từng khóa nhóm cho máy mới, rồi máy mới mở và xác nhận từng khóa.
 Không chia sẻ hoặc lưu ảnh mã QR. Chức năng OTP email cần cấu hình gửi email đang
 hoạt động của backend.
 

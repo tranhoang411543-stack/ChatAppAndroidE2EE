@@ -622,10 +622,6 @@ public final class ApiClient implements AutoCloseable {
         json("GET", "v1/friends/requests/incoming", null, true, ApiClient::parseFriends, callback);
     }
 
-    public void friendKeyBundle(UUID userId, Callback<Models.RemoteDevice> callback) {
-        json("GET", "v1/friends/" + userId + "/key-bundle", null, true,
-                ApiClient::parseRemoteDevice, callback);
-    }
 
     public void friendAction(UUID userId, String action, Callback<Void> callback) {
         friendAction(userId, action, null, callback);
@@ -688,10 +684,7 @@ public final class ApiClient implements AutoCloseable {
                 accountId, ignored -> null, callback);
     }
 
-    public record GroupAddition(UUID operationId, long membershipVersion, boolean completed, List<Models.RemoteDevice> devices) {}
-    public record GroupHistoryKey(UUID id, String kind, long membershipVersion, UUID senderDeviceId,
-            UUID clientMessageId, String packetKind, MessageCrypto.KeyEnvelope sourceEnvelope) {}
-    public record GroupStagedEnvelope(String kind, UUID itemId, MessageCrypto.KeyEnvelope envelope) {}
+    public record GroupAddition(UUID operationId, UUID keyId, boolean completed, List<Models.RemoteDevice> devices) {}
 
     public void prepareGroupAddition(UUID conversationId, UUID operationId, Collection<UUID> members,
             String accountId, Callback<GroupAddition> callback) {
@@ -704,54 +697,28 @@ public final class ApiClient implements AutoCloseable {
                 List<Models.RemoteDevice> devices = new ArrayList<>();
                 for (int i = 0; i < array.length(); i++) devices.add(parseRemoteDevice(array.getJSONObject(i)));
                 return new GroupAddition(UUID.fromString(object.getString("operationId")),
-                        object.getLong("membershipVersion"), object.getBoolean("completed"), devices);
+                        UUID.fromString(object.getString("keyId")), object.getBoolean("completed"), devices);
             }, callback);
         } catch (JSONException exception) {
             failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
         }
     }
 
-    public void groupAdditionHistory(UUID conversationId, UUID operationId, String kind, UUID afterId,
-            String accountId, UUID ownDeviceId, Callback<List<GroupHistoryKey>> callback) {
-        String path = "v1/conversations/" + conversationId + "/member-additions/" + operationId
-                + "/history?kind=" + kind + (afterId == null ? "" : "&afterId=" + afterId);
-        json("GET", path, null, true, accountId, object -> {
-            JSONArray array = object.getJSONArray("_array");
-            List<GroupHistoryKey> items = new ArrayList<>();
-            for (int i = 0; i < array.length(); i++) {
-                JSONObject item = array.getJSONObject(i);
-                String itemKind = item.getString("kind");
-                JSONObject source = item.optJSONObject("recipientEnvelope");
-                String sender = item.optString("senderDeviceId", item.optString("uploaderDeviceId", ""));
-                String clientId = item.optString("clientMessageId", "");
-                items.add(new GroupHistoryKey(UUID.fromString(item.getString("id")), itemKind,
-                        item.getLong("membershipVersion"), sender.isBlank() ? null : UUID.fromString(sender),
-                        clientId.isBlank() ? null : UUID.fromString(clientId), item.optString("packetKind", null),
-                        source == null ? null : new MessageCrypto.KeyEnvelope(ownDeviceId,
-                                source.getString("ephemeralPublicKey"), source.getString("hkdfSalt"),
-                                source.getString("nonce"), source.getString("encryptedContentKey"))));
-            }
-            return items;
-        }, callback);
-    }
-
-    public void stageGroupAddition(UUID conversationId, UUID operationId, List<GroupStagedEnvelope> envelopes,
-            String accountId, Callback<Void> callback) {
+    public void commitGroupAddition(UUID conversationId, UUID operationId, UUID keyId,
+            List<MessageCrypto.KeyEnvelope> envelopes, String accountId, Callback<Void> callback) {
         try {
-            JSONArray array = new JSONArray();
-            for (GroupStagedEnvelope item : envelopes) {
-                array.put(keyEnvelopeJson(item.envelope()).put("kind", item.kind()).put("itemId", item.itemId().toString()));
-            }
-            json("POST", "v1/conversations/" + conversationId + "/member-additions/" + operationId + "/envelopes",
-                    new JSONObject().put("envelopes", array), true, accountId, ignored -> null, callback);
+            JSONObject body = groupKeyBody(keyId, envelopes);
+            json("POST", "v1/conversations/" + conversationId + "/member-additions/" + operationId + "/commit",
+                    body, true, accountId, ignored -> null, callback);
         } catch (JSONException exception) {
             failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
         }
     }
 
-    public void commitGroupAddition(UUID conversationId, UUID operationId, String accountId, Callback<Void> callback) {
-        json("POST", "v1/conversations/" + conversationId + "/member-additions/" + operationId + "/commit",
-                null, true, accountId, ignored -> null, callback);
+    private static JSONObject groupKeyBody(UUID keyId, List<MessageCrypto.KeyEnvelope> envelopes) throws JSONException {
+        JSONArray array = new JSONArray();
+        for (MessageCrypto.KeyEnvelope envelope : envelopes) array.put(keyEnvelopeJson(envelope));
+        return new JSONObject().put("keyId", keyId.toString()).put("recipientEnvelopes", array);
     }
 
     public void recipientDevices(UUID conversationId, Callback<List<Models.RemoteDevice>> callback) {
@@ -759,97 +726,73 @@ public final class ApiClient implements AutoCloseable {
                 ApiClient::parseRemoteDevices, callback);
     }
 
-    public void createConversationKeyEpoch(UUID conversationId, long membershipVersion, UUID epochId,
-            List<MessageCrypto.KeyEnvelope> envelopes, Callback<Void> callback) {
+    public void createGroupKey(UUID conversationId, UUID keyId,
+            List<MessageCrypto.KeyEnvelope> envelopes, String accountId, Callback<Void> callback) {
         try {
-            JSONArray wireEnvelopes = new JSONArray();
-            for (MessageCrypto.KeyEnvelope envelope : envelopes) wireEnvelopes.put(keyEnvelopeJson(envelope));
-            JSONObject body = new JSONObject()
-                    .put("membershipVersion", membershipVersion)
-                    .put("epochId", epochId.toString())
-                    .put("recipientEnvelopes", wireEnvelopes);
-            json("POST", "v1/conversations/" + conversationId + "/key-epochs", body, true, ignored -> null, callback);
+            JSONObject body = groupKeyBody(keyId, envelopes);
+            json("POST", "v1/conversations/" + conversationId + "/group-key", body, true, accountId, ignored -> null, callback);
         } catch (JSONException exception) {
             failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
         }
     }
 
-    public void conversationKeyEnvelope(UUID conversationId, long membershipVersion,
-            Callback<Models.ConversationKeyEnvelope> callback) {
-        json("GET", "v1/conversations/" + conversationId + "/key-epochs/" + membershipVersion + "/envelope",
-                null, true, ApiClient::parseConversationKeyEnvelope, callback);
+    public void chatKeyState(UUID conversationId, String accountId, Callback<Models.ChatWriteState> callback) {
+        json("GET", "v1/conversations/" + conversationId + "/keys/current", null, true, accountId, object ->
+                new Models.ChatWriteState(object.isNull("keyId") ? null : UUID.fromString(object.getString("keyId")),
+                        object.getString("type")), callback);
     }
 
-    public void acknowledgeConversationKey(UUID conversationId, long membershipVersion, Callback<Void> callback) {
-        json("POST", "v1/conversations/" + conversationId + "/key-epochs/" + membershipVersion + "/ack",
-                null, true, ignored -> null, callback);
+    public void ensureDirectKey(UUID conversationId, String accountId, Callback<Models.ChatKeyContext> callback) {
+        json("POST", "v1/conversations/" + conversationId + "/direct-key", null, true, accountId,
+                ApiClient::parseChatKeyContext, callback);
     }
 
-    public void conversationKeyVersions(Callback<List<Models.ConversationKeyVersion>> callback) {
-        json("GET", "v1/me/key-sync-versions", null, true, ApiClient::parseConversationKeyVersions, callback);
+    public void chatKeyContext(UUID conversationId, UUID keyId, String accountId, Callback<Models.ChatKeyContext> callback) {
+        json("GET", "v1/conversations/" + conversationId + "/keys/" + keyId, null, true, accountId,
+                ApiClient::parseChatKeyContext, callback);
+    }
+
+    public void acknowledgeConversationKey(UUID conversationId, UUID keyId, Callback<Void> callback) {
+        json("POST", "v1/conversations/" + conversationId + "/keys/" + keyId + "/ack", null, true,
+                ignored -> null, callback);
+    }
+
+    public void reserveChatNonces(UUID conversationId, UUID keyId, UUID messageId,
+            UUID attachmentId, List<String> nonces, String accountId, Callback<UUID> callback) {
+        try {
+            JSONObject body = new JSONObject().put("keyId", keyId.toString())
+                    .put("clientMessageId", messageId.toString())
+                    .put("nonces", new JSONArray(nonces));
+            if (attachmentId != null) body.put("attachmentId", attachmentId.toString());
+            json("POST", "v1/conversations/" + conversationId + "/nonces", body, true, accountId,
+                    object -> UUID.fromString(object.getString("reservationId")), callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void groupKeysForDeviceSync(Callback<List<Models.GroupKeyForSync>> callback) {
+        json("GET", "v1/me/device-sync/group-keys", null, true, ApiClient::parseGroupKeysForDeviceSync, callback);
     }
 
     public void pendingDeviceSyncRequests(Callback<List<Models.PendingDeviceSync>> callback) {
         json("GET", "v1/me/devices/pending-sync", null, true, ApiClient::parsePendingDeviceSyncs, callback);
     }
 
-    public void legacyMessageKeyPage(UUID afterId, Callback<List<Models.LegacyMessageKey>> callback) {
-        String path = "v1/me/key-sync/legacy-messages" + (afterId == null ? "" : "?afterId=" + afterId);
-        json("GET", path, null, true, this::parseLegacyMessageKeyPage, callback);
-    }
-
-    public void legacyAttachmentKeyPage(UUID afterId, Callback<List<Models.LegacyAttachmentKey>> callback) {
-        String path = "v1/me/key-sync/legacy-attachments" + (afterId == null ? "" : "?afterId=" + afterId);
-        json("GET", path, null, true, this::parseLegacyAttachmentKeyPage, callback);
-    }
-
-    public void approveDeviceSync(UUID deviceId, List<Models.ConversationKeyEnvelope> keys, Callback<Void> callback) {
+    public void approveDeviceSync(UUID deviceId, List<Models.GroupKeyTransfer> keys, Callback<Void> callback) {
         try {
             JSONArray wrappedKeys = new JSONArray();
-            for (Models.ConversationKeyEnvelope key : keys) {
+            for (Models.GroupKeyTransfer key : keys) {
                 wrappedKeys.put(new JSONObject()
-                        .put("conversationId", key.conversationId.toString())
-                        .put("membershipVersion", key.membershipVersion)
-                        .put("epochId", key.epochId.toString())
-                        .put("ephemeralPublicKey", key.envelope.ephemeralPublicKey())
-                        .put("hkdfSalt", key.envelope.hkdfSalt())
-                        .put("nonce", key.envelope.nonce())
-                        .put("encryptedContentKey", key.envelope.encryptedContentKey()));
+                        .put("conversationId", key.conversationId().toString())
+
+                        .put("keyId", key.keyId().toString())
+                        .put("hkdfSalt", key.envelope().hkdfSalt())
+                        .put("nonce", key.envelope().nonce())
+                        .put("encryptedContentKey", key.envelope().encryptedContentKey()));
             }
             json("POST", "v1/me/devices/" + deviceId + "/approve-sync",
                     new JSONObject().put("conversationKeys", wrappedKeys), true, ignored -> null, callback);
-        } catch (JSONException exception) {
-            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
-        }
-    }
-
-    public void saveLegacyDeviceSyncKeys(UUID deviceId,
-            List<Models.WrappedLegacyKey> messageKeys,
-            List<Models.WrappedLegacyKey> attachmentKeys,
-            Callback<Void> callback) {
-        try {
-            JSONArray messages = new JSONArray();
-            for (Models.WrappedLegacyKey key : messageKeys) {
-                messages.put(new JSONObject()
-                        .put("messageId", key.contentId.toString())
-                        .put("ephemeralPublicKey", key.envelope.ephemeralPublicKey())
-                        .put("hkdfSalt", key.envelope.hkdfSalt())
-                        .put("nonce", key.envelope.nonce())
-                        .put("encryptedContentKey", key.envelope.encryptedContentKey()));
-            }
-            JSONArray attachments = new JSONArray();
-            for (Models.WrappedLegacyKey key : attachmentKeys) {
-                attachments.put(new JSONObject()
-                        .put("attachmentId", key.contentId.toString())
-                        .put("ephemeralPublicKey", key.envelope.ephemeralPublicKey())
-                        .put("hkdfSalt", key.envelope.hkdfSalt())
-                        .put("nonce", key.envelope.nonce())
-                        .put("encryptedContentKey", key.envelope.encryptedContentKey()));
-            }
-            JSONObject body = new JSONObject()
-                    .put("messageEnvelopes", messages)
-                    .put("attachmentEnvelopes", attachments);
-            json("POST", "v1/me/devices/" + deviceId + "/sync-legacy-keys", body, true, ignored -> null, callback);
         } catch (JSONException exception) {
             failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
         }
@@ -933,14 +876,18 @@ public final class ApiClient implements AutoCloseable {
         }
     }
 
-    public void registerAccountEcdhKey(int keyVersion, String publicKey, String deviceSignature,
+    public void accountEcdhKeyStatus(String accountId, Callback<Boolean> callback) {
+        json("GET", "v1/auth/account-ecdh-key", null, true, accountId, object -> object.getBoolean("registered"), callback);
+    }
+
+    public void registerAccountEcdhKey(String accountId, int keyVersion, String publicKey, String deviceSignature,
             Callback<Void> callback) {
         try {
             JSONObject body = new JSONObject()
                     .put("keyVersion", keyVersion)
                     .put("publicKey", publicKey)
                     .put("deviceSignature", deviceSignature);
-            json("POST", "v1/auth/account-ecdh-key", body, true, ignored -> null, callback);
+            json("POST", "v1/auth/account-ecdh-key", body, true, accountId, ignored -> null, callback);
         } catch (JSONException exception) {
             failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
         }
@@ -1029,27 +976,17 @@ public final class ApiClient implements AutoCloseable {
             List<UUID> attachmentIds, String expectedAccountId,
             Callback<Models.WireMessage> callback) {
         try {
-            JSONArray envelopes = new JSONArray();
-            for (MessageCrypto.KeyEnvelope envelope : packet.recipientEnvelopes()) {
-                envelopes.put(new JSONObject()
-                        .put("recipientDeviceId", envelope.recipientDeviceId().toString())
-                        .put("ephemeralPublicKey", envelope.ephemeralPublicKey())
-                        .put("hkdfSalt", envelope.hkdfSalt())
-                        .put("nonce", envelope.nonce())
-                        .put("encryptedContentKey", envelope.encryptedContentKey()));
-            }
             JSONArray attachmentArray = new JSONArray();
             for (UUID attachmentId : attachmentIds) {
                 attachmentArray.put(attachmentId.toString());
             }
             JSONObject body = new JSONObject()
                     .put("clientMessageId", packet.clientMessageId().toString())
-                    .put("membershipVersion", packet.membershipVersion())
-                    .put("protocolVersion", packet.protocolVersion())
+
+                    .put("keyId", packet.keyId().toString())
                     .put("packetKind", packet.packetKind())
                     .put("nonce", packet.nonce())
                     .put("ciphertext", packet.ciphertext())
-                    .put("recipientEnvelopes", envelopes)
                     .put("attachmentIds", attachmentArray);
             json("POST", "v1/conversations/" + conversationId + "/messages", body, true,
                     expectedAccountId, this::parseWireMessage, callback);
@@ -1095,43 +1032,18 @@ public final class ApiClient implements AutoCloseable {
                 null, true, this::parseWireMessages, callback);
     }
 
-    public void initiateAttachment(
-            UUID conversationId,
-            UUID attachmentId,
-            long membershipVersion,
-            long expectedSize,
-            int expectedChunkCount,
-            String ciphertextSha256,
-            int protocolVersion,
-            List<MessageCrypto.KeyEnvelope> envelopes,
-            Callback<Void> callback) {
-        initiateAttachment(conversationId, attachmentId, membershipVersion, expectedSize, expectedChunkCount,
-                ciphertextSha256, protocolVersion, envelopes, null, callback);
-    }
+    public void initiateAttachment(UUID conversationId, UUID attachmentId, UUID keyId,
 
-    public void initiateAttachment(
-            UUID conversationId, UUID attachmentId, long membershipVersion, long expectedSize, int expectedChunkCount,
-            String ciphertextSha256, int protocolVersion, List<MessageCrypto.KeyEnvelope> envelopes,
-            String expectedAccountId, Callback<Void> callback) {
+            UUID clientMessageId, UUID reservationId, long expectedSize,
+            int expectedChunkCount, String ciphertextSha256, String accountId, Callback<Void> callback) {
         try {
-            JSONArray wireEnvelopes = new JSONArray();
-            for (MessageCrypto.KeyEnvelope envelope : envelopes) {
-                wireEnvelopes.put(new JSONObject()
-                        .put("recipientDeviceId", envelope.recipientDeviceId().toString())
-                        .put("ephemeralPublicKey", envelope.ephemeralPublicKey())
-                        .put("hkdfSalt", envelope.hkdfSalt())
-                        .put("nonce", envelope.nonce())
-                        .put("encryptedFileKey", envelope.encryptedContentKey()));
-            }
-            JSONObject body = new JSONObject()
-                    .put("attachmentId", attachmentId.toString())
-                    .put("membershipVersion", membershipVersion)
-                    .put("protocolVersion", protocolVersion)
-                    .put("expectedSize", expectedSize)
-                    .put("expectedChunkCount", expectedChunkCount)
-                    .put("ciphertextSha256", ciphertextSha256)
-                    .put("recipientEnvelopes", wireEnvelopes);
-            json("POST", "v1/conversations/" + conversationId + "/attachments", body, true, expectedAccountId, ignored -> null, callback);
+            JSONObject body = new JSONObject().put("attachmentId", attachmentId.toString())
+                    .put("keyId", keyId.toString())
+                    .put("clientMessageId", clientMessageId.toString()).put("reservationId", reservationId.toString())
+                    .put("expectedSize", expectedSize).put("expectedChunkCount", expectedChunkCount)
+                    .put("ciphertextSha256", ciphertextSha256);
+            json("POST", "v1/conversations/" + conversationId + "/attachments", body, true,
+                    accountId, ignored -> null, callback);
         } catch (JSONException exception) {
             failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
         }
@@ -1163,9 +1075,9 @@ public final class ApiClient implements AutoCloseable {
         json("GET", "v1/attachments/" + attachmentId, null, true, expectedAccountId, this::parseAttachmentManifest, callback);
     }
 
-    public void downloadAttachmentChunk(UUID attachmentId, int chunkIndex, Callback<byte[]> callback) {
+    public void downloadAttachmentChunk(UUID attachmentId, int chunkIndex, String accountId, Callback<byte[]> callback) {
         binary("GET", "v1/attachments/" + attachmentId + "/chunks/" + chunkIndex, null,
-                null, true, null, null, value -> value, callback);
+                null, true, null, accountId, value -> value, callback);
     }
 
     public Session currentSessionOrNull() {
@@ -1416,52 +1328,38 @@ public final class ApiClient implements AutoCloseable {
     }
 
     private Models.AttachmentManifest parseAttachmentManifest(JSONObject object) throws Exception {
-        JSONObject envelope = object.isNull("recipientEnvelope") ? null : object.getJSONObject("recipientEnvelope");
-        Session session = sessions.readOrNull();
-        if (session == null) {
-            throw new ApiFailure(HttpURLConnection.HTTP_UNAUTHORIZED, "AUTHENTICATION_REQUIRED", "Vui lòng đăng nhập lại.");
-        }
         return new Models.AttachmentManifest(
-                UUID.fromString(object.getString("id")),
-                UUID.fromString(object.getString("conversationId")),
+                UUID.fromString(object.getString("id")), UUID.fromString(object.getString("conversationId")),
                 UUID.fromString(object.getString("uploaderDeviceId")),
-                object.getLong("membershipVersion"),
-                (short) object.optInt("protocolVersion", 1),
-                object.getLong("expectedSize"),
-                object.getInt("expectedChunkCount"),
-                object.getString("ciphertextSha256"),
-                envelope == null ? null : new MessageCrypto.KeyEnvelope(
-                        session.deviceId(),
-                        envelope.getString("ephemeralPublicKey"),
-                        envelope.getString("hkdfSalt"),
-                        envelope.getString("nonce"),
-                        envelope.getString("encryptedFileKey")));
+                UUID.fromString(object.getString("keyId")), object.getLong("expectedSize"),
+                object.getInt("expectedChunkCount"), object.getString("ciphertextSha256"));
     }
 
     private static JSONObject keyEnvelopeJson(MessageCrypto.KeyEnvelope envelope) throws JSONException {
-        return new JSONObject()
-                .put("recipientDeviceId", envelope.recipientDeviceId().toString())
-                .put("ephemeralPublicKey", envelope.ephemeralPublicKey())
-                .put("hkdfSalt", envelope.hkdfSalt())
-                .put("nonce", envelope.nonce())
+        return new JSONObject().put("recipientDeviceId", envelope.recipientDeviceId().toString())
+                .put("hkdfSalt", envelope.hkdfSalt()).put("nonce", envelope.nonce())
                 .put("encryptedContentKey", envelope.encryptedContentKey());
     }
 
-    private static Models.ConversationKeyEnvelope parseConversationKeyEnvelope(JSONObject object) throws Exception {
+    public static Models.ChatKeyContext parseChatKeyContext(JSONObject object) throws Exception {
+        String type = object.getString("type");
+        UUID conversationId = UUID.fromString(object.getString("conversationId"));
+        UUID keyId = UUID.fromString(object.getString("keyId"));
+
+        if ("DIRECT".equals(type)) {
+            JSONArray accounts = object.getJSONArray("accounts");
+            if (accounts.length() != 2) throw new JSONException("Invalid direct key context.");
+            return new Models.ChatKeyContext(conversationId, keyId, type,
+                    object.getString("publicSalt"), List.of(parseRemoteDevice(accounts.getJSONObject(0)),
+                    parseRemoteDevice(accounts.getJSONObject(1))), null, null, object.toString());
+        }
+        if (!"GROUP".equals(type)) throw new JSONException("Invalid conversation key type.");
         JSONObject envelope = object.getJSONObject("recipientEnvelope");
-        return new Models.ConversationKeyEnvelope(
-                UUID.fromString(object.getString("conversationId")),
-                object.getLong("membershipVersion"),
-                UUID.fromString(object.getString("epochId")),
-                UUID.fromString(object.getString("senderDeviceId")),
-                new MessageCrypto.KeyEnvelope(
-                        UUID.fromString(envelope.getString("recipientDeviceId")),
-                        envelope.getString("ephemeralPublicKey"),
-                        envelope.getString("hkdfSalt"),
-                        envelope.getString("nonce"),
-                        envelope.getString("encryptedContentKey")),
-                object.optInt("envelopeScheme", 1),
-                object.optJSONObject("senderDevice") == null ? null : parseRemoteDevice(object.getJSONObject("senderDevice")));
+        return new Models.ChatKeyContext(conversationId, keyId, type, null, List.of(),
+                parseRemoteDevice(object.getJSONObject("senderDevice")),
+                new MessageCrypto.KeyEnvelope(UUID.fromString(envelope.getString("recipientDeviceId")),
+                        envelope.getString("hkdfSalt"), envelope.getString("nonce"), envelope.getString("encryptedContentKey")),
+                null);
     }
 
     private static LoginResult parseLoginResult(JSONObject object) throws Exception {
@@ -1497,8 +1395,6 @@ public final class ApiClient implements AutoCloseable {
         }
         return new Models.DeviceSwitchManifest(
                 object.getInt("totalConversationKeys"),
-                object.getInt("totalLegacyMessageKeys"),
-                object.getInt("totalLegacyAttachmentKeys"),
                 object.getInt("totalMessages"), conversations);
     }
 
@@ -1655,7 +1551,7 @@ public final class ApiClient implements AutoCloseable {
                 object.getString("type"),
                 object.optString("title", ""),
                 UUID.fromString(object.getString("ownerUserId")),
-                object.getLong("membershipVersion"),
+                object.isNull("keyId") ? null : UUID.fromString(object.getString("keyId")),
                 object.getString("status"),
                 object.optBoolean("keyReady", false),
                 object.optBoolean("keySetupRequired", true),
@@ -1675,7 +1571,7 @@ public final class ApiClient implements AutoCloseable {
         return devices;
     }
 
-    private static Models.RemoteDevice parseRemoteDevice(JSONObject item) throws Exception {
+    public static Models.RemoteDevice parseRemoteDevice(JSONObject item) throws Exception {
         JSONObject signer = item.optJSONObject("accountKeySignerDevice");
         String signerId = item.optString("accountKeySignerDeviceId", null);
         return new Models.RemoteDevice(
@@ -1694,17 +1590,17 @@ public final class ApiClient implements AutoCloseable {
                 signer == null ? null : parseRemoteDevice(signer));
     }
 
-    private static List<Models.ConversationKeyVersion> parseConversationKeyVersions(JSONObject object) throws Exception {
+    private static List<Models.GroupKeyForSync> parseGroupKeysForDeviceSync(JSONObject object) throws Exception {
         JSONArray array = object.getJSONArray("_array");
-        List<Models.ConversationKeyVersion> versions = new ArrayList<>(array.length());
+        List<Models.GroupKeyForSync> keys = new ArrayList<>(array.length());
         for (int index = 0; index < array.length(); index++) {
             JSONObject item = array.getJSONObject(index);
-            versions.add(new Models.ConversationKeyVersion(
+            keys.add(new Models.GroupKeyForSync(
                     UUID.fromString(item.getString("conversationId")),
-                    item.getLong("membershipVersion"),
-                    UUID.fromString(item.getString("epochId"))));
+
+                    UUID.fromString(item.getString("keyId"))));
         }
-        return versions;
+        return keys;
     }
 
     private static List<Models.PendingDeviceSync> parsePendingDeviceSyncs(JSONObject object) throws Exception {
@@ -1731,52 +1627,6 @@ public final class ApiClient implements AutoCloseable {
         return devices;
     }
 
-    private List<Models.LegacyMessageKey> parseLegacyMessageKeyPage(JSONObject object) throws Exception {
-        JSONArray array = object.getJSONArray("_array");
-        Session session = sessions.readOrNull();
-        if (session == null) throw new ApiFailure(HttpURLConnection.HTTP_UNAUTHORIZED,
-                "AUTHENTICATION_REQUIRED", "Vui lòng đăng nhập lại.");
-        List<Models.LegacyMessageKey> keys = new ArrayList<>(array.length());
-        for (int index = 0; index < array.length(); index++) {
-            JSONObject item = array.getJSONObject(index);
-            JSONObject envelope = item.getJSONObject("recipientEnvelope");
-            keys.add(new Models.LegacyMessageKey(
-                    UUID.fromString(item.getString("messageId")),
-                    UUID.fromString(item.getString("conversationId")),
-                    UUID.fromString(item.getString("clientMessageId")),
-                    UUID.fromString(item.getString("senderDeviceId")),
-                    item.getLong("membershipVersion"),
-                    item.getString("packetKind"),
-                    new MessageCrypto.KeyEnvelope(session.deviceId(),
-                            envelope.getString("ephemeralPublicKey"),
-                            envelope.getString("hkdfSalt"), envelope.getString("nonce"),
-                            envelope.getString("encryptedContentKey"))));
-        }
-        return keys;
-    }
-
-    private List<Models.LegacyAttachmentKey> parseLegacyAttachmentKeyPage(JSONObject object) throws Exception {
-        JSONArray array = object.getJSONArray("_array");
-        Session session = sessions.readOrNull();
-        if (session == null) throw new ApiFailure(HttpURLConnection.HTTP_UNAUTHORIZED,
-                "AUTHENTICATION_REQUIRED", "Vui lòng đăng nhập lại.");
-        List<Models.LegacyAttachmentKey> keys = new ArrayList<>(array.length());
-        for (int index = 0; index < array.length(); index++) {
-            JSONObject item = array.getJSONObject(index);
-            JSONObject envelope = item.getJSONObject("recipientEnvelope");
-            keys.add(new Models.LegacyAttachmentKey(
-                    UUID.fromString(item.getString("attachmentId")),
-                    UUID.fromString(item.getString("conversationId")),
-                    UUID.fromString(item.getString("uploaderDeviceId")),
-                    item.getLong("membershipVersion"),
-                    new MessageCrypto.KeyEnvelope(session.deviceId(),
-                            envelope.getString("ephemeralPublicKey"),
-                            envelope.getString("hkdfSalt"), envelope.getString("nonce"),
-                            envelope.getString("encryptedContentKey"))));
-        }
-        return keys;
-    }
-
     private List<Models.WireMessage> parseWireMessages(JSONObject object) throws Exception {
         JSONArray array = object.getJSONArray("_array");
         List<Models.WireMessage> messages = new ArrayList<>(array.length());
@@ -1787,21 +1637,6 @@ public final class ApiClient implements AutoCloseable {
     }
 
     private Models.WireMessage parseWireMessage(JSONObject object) throws Exception {
-        MessageCrypto.KeyEnvelope ownEnvelope = null;
-        if (!object.isNull("recipientEnvelope")) {
-            JSONObject envelope = object.getJSONObject("recipientEnvelope");
-            Session session = sessions.readOrNull();
-            if (session == null) {
-                throw new ApiFailure(HttpURLConnection.HTTP_UNAUTHORIZED, "AUTHENTICATION_REQUIRED", "Vui lòng đăng nhập lại.");
-            }
-            // The server only returns the caller's envelope.
-            ownEnvelope = new MessageCrypto.KeyEnvelope(
-                    session.deviceId(),
-                    envelope.getString("ephemeralPublicKey"),
-                    envelope.getString("hkdfSalt"),
-                    envelope.getString("nonce"),
-                    envelope.getString("encryptedContentKey"));
-        }
         JSONArray attachmentArray = object.optJSONArray("attachmentIds");
         List<UUID> attachmentIds = new ArrayList<>();
         if (attachmentArray != null) {
@@ -1816,14 +1651,13 @@ public final class ApiClient implements AutoCloseable {
                 UUID.fromString(object.getString("clientMessageId")),
                 UUID.fromString(object.getString("senderDeviceId")),
                 senderUserId,
-                object.getLong("membershipVersion"),
+
                 object.getLong("sequenceNumber"),
-                (short) object.getInt("protocolVersion"),
+                UUID.fromString(object.getString("keyId")),
                 object.getString("packetKind"),
                 object.getString("nonce"),
                 object.getString("ciphertext"),
                 object.getString("createdAt"),
-                ownEnvelope,
                 attachmentIds);
     }
 

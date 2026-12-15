@@ -188,7 +188,7 @@ public final class Models {
         public final String title;
         public final String groupAvatarId;
         public final UUID ownerUserId;
-        public final long membershipVersion;
+        public final UUID keyId;
         public final String status;
         public final boolean keyReady;
         public final boolean keySetupRequired;
@@ -202,14 +202,14 @@ public final class Models {
                 String type,
                 String title,
                 UUID ownerUserId,
-                long membershipVersion,
+                UUID keyId,
                 String status,
                 boolean keyReady,
                 boolean keySetupRequired,
                 List<UUID> memberUserIds,
                 Map<UUID, String> memberDisplayNames,
                 WireMessage latestMessage) {
-            this(id, type, title, ownerUserId, membershipVersion, status, keyReady, keySetupRequired,
+            this(id, type, title, ownerUserId, keyId, status, keyReady, keySetupRequired,
                     memberUserIds, memberDisplayNames,
                     latestMessage == null ? 0 : latestMessage.sequenceNumber, latestMessage, null);
         }
@@ -219,7 +219,7 @@ public final class Models {
                 String type,
                 String title,
                 UUID ownerUserId,
-                long membershipVersion,
+                UUID keyId,
                 String status,
                 boolean keyReady,
                 boolean keySetupRequired,
@@ -227,7 +227,7 @@ public final class Models {
                 Map<UUID, String> memberDisplayNames,
                 long latestSequence,
                 WireMessage latestMessage) {
-            this(id, type, title, ownerUserId, membershipVersion, status, keyReady, keySetupRequired,
+            this(id, type, title, ownerUserId, keyId, status, keyReady, keySetupRequired,
                     memberUserIds, memberDisplayNames, latestSequence, latestMessage, null);
         }
 
@@ -236,7 +236,7 @@ public final class Models {
                 String type,
                 String title,
                 UUID ownerUserId,
-                long membershipVersion,
+                UUID keyId,
                 String status,
                 boolean keyReady,
                 boolean keySetupRequired,
@@ -250,7 +250,7 @@ public final class Models {
             this.title = title;
             this.groupAvatarId = "GROUP".equals(type) ? GroupAvatarCatalog.normalizeId(groupAvatarId) : null;
             this.ownerUserId = ownerUserId;
-            this.membershipVersion = membershipVersion;
+            this.keyId = keyId;
             this.status = status;
             this.keyReady = keyReady;
             this.keySetupRequired = keySetupRequired;
@@ -265,90 +265,24 @@ public final class Models {
         }
     }
 
-    public static final class ConversationKeyEnvelope {
+    public record ChatKeyContext(UUID conversationId, UUID keyId, String type,
+            String publicSalt, List<RemoteDevice> accounts, RemoteDevice senderDevice,
+            MessageCrypto.KeyEnvelope recipientEnvelope, String serialized) {}
+
+    public record ChatWriteState(UUID keyId, String type) {}
+
+    public record GroupKeyTransfer(UUID conversationId, UUID keyId,
+            MessageCrypto.KeyEnvelope envelope) {}
+
+    public static final class GroupKeyForSync {
         public final UUID conversationId;
-        public final long membershipVersion;
-        public final UUID epochId;
-        public final UUID senderDeviceId;
-        public final MessageCrypto.KeyEnvelope envelope;
-        public final int envelopeScheme;
-        public final RemoteDevice senderDevice;
 
-        public ConversationKeyEnvelope(UUID conversationId, long membershipVersion, UUID epochId,
-                UUID senderDeviceId, MessageCrypto.KeyEnvelope envelope) {
-            this(conversationId, membershipVersion, epochId, senderDeviceId, envelope, 1, null);
-        }
+        public final UUID keyId;
 
-        public ConversationKeyEnvelope(UUID conversationId, long membershipVersion, UUID epochId,
-                UUID senderDeviceId, MessageCrypto.KeyEnvelope envelope, int envelopeScheme, RemoteDevice senderDevice) {
+        public GroupKeyForSync(UUID conversationId, UUID keyId) {
             this.conversationId = conversationId;
-            this.membershipVersion = membershipVersion;
-            this.epochId = epochId;
-            this.senderDeviceId = senderDeviceId;
-            this.envelope = envelope;
-            this.envelopeScheme = envelopeScheme;
-            this.senderDevice = senderDevice;
-        }
-    }
 
-    public static final class ConversationKeyVersion {
-        public final UUID conversationId;
-        public final long membershipVersion;
-        public final UUID epochId;
-
-        public ConversationKeyVersion(UUID conversationId, long membershipVersion, UUID epochId) {
-            this.conversationId = conversationId;
-            this.membershipVersion = membershipVersion;
-            this.epochId = epochId;
-        }
-    }
-
-    public static final class LegacyMessageKey {
-        public final UUID messageId;
-        public final UUID conversationId;
-        public final UUID clientMessageId;
-        public final UUID senderDeviceId;
-        public final long membershipVersion;
-        public final String packetKind;
-        public final MessageCrypto.KeyEnvelope sourceEnvelope;
-
-        public LegacyMessageKey(UUID messageId, UUID conversationId, UUID clientMessageId,
-                UUID senderDeviceId, long membershipVersion, String packetKind,
-                MessageCrypto.KeyEnvelope sourceEnvelope) {
-            this.messageId = messageId;
-            this.conversationId = conversationId;
-            this.clientMessageId = clientMessageId;
-            this.senderDeviceId = senderDeviceId;
-            this.membershipVersion = membershipVersion;
-            this.packetKind = packetKind;
-            this.sourceEnvelope = sourceEnvelope;
-        }
-    }
-
-    public static final class LegacyAttachmentKey {
-        public final UUID attachmentId;
-        public final UUID conversationId;
-        public final UUID uploaderDeviceId;
-        public final long membershipVersion;
-        public final MessageCrypto.KeyEnvelope sourceEnvelope;
-
-        public LegacyAttachmentKey(UUID attachmentId, UUID conversationId, UUID uploaderDeviceId,
-                long membershipVersion, MessageCrypto.KeyEnvelope sourceEnvelope) {
-            this.attachmentId = attachmentId;
-            this.conversationId = conversationId;
-            this.uploaderDeviceId = uploaderDeviceId;
-            this.membershipVersion = membershipVersion;
-            this.sourceEnvelope = sourceEnvelope;
-        }
-    }
-
-    public static final class WrappedLegacyKey {
-        public final UUID contentId;
-        public final MessageCrypto.KeyEnvelope envelope;
-
-        public WrappedLegacyKey(UUID contentId, MessageCrypto.KeyEnvelope envelope) {
-            this.contentId = contentId;
-            this.envelope = envelope;
+            this.keyId = keyId;
         }
     }
 
@@ -444,17 +378,12 @@ public final class Models {
 
     public static final class DeviceSwitchManifest {
         public final int totalConversationKeys;
-        public final int totalLegacyMessageKeys;
-        public final int totalLegacyAttachmentKeys;
         public final int totalMessages;
         public final List<ConversationHistoryExpectation> conversations;
 
-        public DeviceSwitchManifest(int totalConversationKeys, int totalLegacyMessageKeys,
-                int totalLegacyAttachmentKeys, int totalMessages,
+        public DeviceSwitchManifest(int totalConversationKeys, int totalMessages,
                 List<ConversationHistoryExpectation> conversations) {
             this.totalConversationKeys = totalConversationKeys;
-            this.totalLegacyMessageKeys = totalLegacyMessageKeys;
-            this.totalLegacyAttachmentKeys = totalLegacyAttachmentKeys;
             this.totalMessages = totalMessages;
             this.conversations = List.copyOf(conversations);
         }
@@ -527,14 +456,13 @@ public final class Models {
         public final UUID clientMessageId;
         public final UUID senderDeviceId;
         public final UUID senderUserId;
-        public final long membershipVersion;
+
         public final long sequenceNumber;
-        public final short protocolVersion;
+        public final UUID keyId;
         public final String packetKind;
         public final String nonce;
         public final String ciphertext;
         public final String createdAt;
-        public final MessageCrypto.KeyEnvelope ownEnvelope;
         public final List<UUID> attachmentIds;
 
         public WireMessage(
@@ -542,27 +470,25 @@ public final class Models {
                 UUID clientMessageId,
                 UUID senderDeviceId,
                 UUID senderUserId,
-                long membershipVersion,
+
                 long sequenceNumber,
-                short protocolVersion,
+                UUID keyId,
                 String packetKind,
                 String nonce,
                 String ciphertext,
                 String createdAt,
-                MessageCrypto.KeyEnvelope ownEnvelope,
                 List<UUID> attachmentIds) {
             this.id = id;
             this.clientMessageId = clientMessageId;
             this.senderDeviceId = senderDeviceId;
             this.senderUserId = senderUserId;
-            this.membershipVersion = membershipVersion;
+
             this.sequenceNumber = sequenceNumber;
-            this.protocolVersion = protocolVersion;
+            this.keyId = keyId;
             this.packetKind = packetKind;
             this.nonce = nonce;
             this.ciphertext = ciphertext;
             this.createdAt = createdAt;
-            this.ownEnvelope = ownEnvelope;
             this.attachmentIds = List.copyOf(attachmentIds);
         }
     }
@@ -601,36 +527,36 @@ public final class Models {
         }
     }
 
+    public record AttachmentReference(UUID attachmentId, UUID keyId, UUID senderDeviceId,
+            String name, String mimeType, long originalSize, int chunkCount, String ciphertextSha256) {}
+
     public static final class AttachmentManifest {
         public final UUID id;
         public final UUID conversationId;
         public final UUID uploaderDeviceId;
-        public final long membershipVersion;
-        public final short protocolVersion;
+
+        public final UUID keyId;
         public final long expectedSize;
         public final int expectedChunkCount;
         public final String ciphertextSha256;
-        public final MessageCrypto.KeyEnvelope ownEnvelope;
 
         public AttachmentManifest(
                 UUID id,
                 UUID conversationId,
                 UUID uploaderDeviceId,
-                long membershipVersion,
-                short protocolVersion,
+
+                UUID keyId,
                 long expectedSize,
                 int expectedChunkCount,
-                String ciphertextSha256,
-                MessageCrypto.KeyEnvelope ownEnvelope) {
+                String ciphertextSha256) {
             this.id = id;
             this.conversationId = conversationId;
             this.uploaderDeviceId = uploaderDeviceId;
-            this.membershipVersion = membershipVersion;
-            this.protocolVersion = protocolVersion;
+
+            this.keyId = keyId;
             this.expectedSize = expectedSize;
             this.expectedChunkCount = expectedChunkCount;
             this.ciphertextSha256 = ciphertextSha256;
-            this.ownEnvelope = ownEnvelope;
         }
     }
 }

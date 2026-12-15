@@ -157,8 +157,8 @@ public final class OfflineActionsInstrumentation {
         row.conversationId = UUID.randomUUID().toString();
         row.senderDeviceId = UUID.randomUUID().toString();
         row.senderUserId = account;
-        row.membershipVersion = 1;
-        row.protocolVersion = 2;
+
+        row.keyId = UUID.randomUUID().toString();
         row.nonce = "nonce";
         row.ciphertext = "ciphertext";
         row.createdAt = "2026-01-01T00:00:00Z";
@@ -204,8 +204,8 @@ public final class OfflineActionsInstrumentation {
                             .put("clientMessageId", expected.clientMessageId)
                             .put("senderDeviceId", expected.senderDeviceId)
                             .put("senderUserId", expected.senderUserId)
-                            .put("membershipVersion", 1).put("sequenceNumber", 1)
-                            .put("protocolVersion", 2).put("packetKind", "TEXT")
+                            .put("sequenceNumber", 1)
+                            .put("keyId", expected.keyId).put("packetKind", "TEXT")
                             .put("nonce", expected.nonce).put("ciphertext", expected.ciphertext)
                             .put("createdAt", expected.createdAt);
                     byte[] body = response.toString().getBytes(StandardCharsets.UTF_8);
@@ -242,9 +242,9 @@ public final class OfflineActionsInstrumentation {
         UUID peer = UUID.randomUUID();
         UUID conversationId = UUID.randomUUID();
         Models.Friend friend = new Models.Friend(peer, "offline_test", "Bạn thử", "ACCEPTED", false);
-        Models.Conversation direct = new Models.Conversation(conversationId, "DIRECT", "Bạn thử", own, 1,
+        Models.Conversation direct = new Models.Conversation(conversationId, "DIRECT", "Bạn thử", own, null,
                 "ACTIVE", true, false, List.of(own, peer), Map.of(), null);
-        Models.Conversation group = new Models.Conversation(UUID.randomUUID(), "GROUP", "Nhóm thử", own, 1,
+        Models.Conversation group = new Models.Conversation(UUID.randomUUID(), "GROUP", "Nhóm thử", own, null,
                 "ACTIVE", true, false, List.of(own, peer), Map.of(), null);
         Object originalManager = field(activity, "connectivityManager");
         try {

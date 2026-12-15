@@ -22,9 +22,11 @@ require.extensions[".ts"] = (module, filename) => {
 const { ProfileService } = require("../src/profiles.ts");
 const { ConversationService } = require("../src/conversations.ts");
 const { AttachmentService } = require("../src/attachments.ts");
-const { envelope, unwrap, packet, verifyMessage } = require("./seed-john-e2ee-demo.cjs");
+const { isolatedDatabaseConfig, chatMigrations, applyChatMigration } = require("./chat-test-database.cjs");
 
 function localDatabaseConfig() {
+  const isolated = isolatedDatabaseConfig();
+  if (isolated) return isolated;
   const env = dotenv.parse(fs.readFileSync(path.join(__dirname, "../.env")));
   const raw = env.CHATAPP_DB_URL || "jdbc:postgresql://localhost:5434/chatapp";
   const url = new URL(raw.startsWith("jdbc:") ? raw.slice(5) : raw);
@@ -47,6 +49,10 @@ test("search profiles and direct-message permissions follow current friendship s
   const [viewer, accepted, incoming, outgoing, stranger, blocked, unrelated] = ids;
   try {
     await client.query("BEGIN");
+    const schema = "chatapp_search_test_" + suffix;
+    await client.query("CREATE SCHEMA " + schema);
+    await client.query("SET LOCAL search_path TO " + schema);
+    for (const migration of chatMigrations()) await applyChatMigration(client, migration, schema + "_archive");
     for (let i = 0; i < ids.length; i++) {
       const name = i === 0 || i === 6 ? `other${suffix}${i}` : `${query} ${i}`;
       await client.query(
@@ -165,7 +171,7 @@ test("search profiles and direct-message permissions follow current friendship s
       [conversationId, viewer, incoming]);
     for (const [index, userId] of [viewer, incoming].entries()) {
       await client.query(
-        "INSERT INTO conversation_members(conversation_id,user_id,member_role,joined_membership_version) VALUES($1,$2,$3,1)",
+        "INSERT INTO conversation_members(conversation_id,user_id,member_role) VALUES($1,$2,$3)",
         [conversationId, userId, index ? "MEMBER" : "OWNER"]);
     }
     const database = { tx: fn => fn(client), query: (...args) => client.query(...args) };
@@ -173,79 +179,51 @@ test("search profiles and direct-message permissions follow current friendship s
       { publishMessage: () => {} }, { enqueueNewMessage: async () => {} });
     const attachments = new AttachmentService(database, {});
     const deviceActor = { userId: viewer, deviceId: deviceIds[0] };
-    const message = protocolVersion => ({ clientMessageId: crypto.randomUUID(), membershipVersion: 1,
-      protocolVersion, packetKind: "TEXT", nonce: "", ciphertext: "", recipientEnvelopes: [] });
-    const attachment = protocolVersion => ({ attachmentId: crypto.randomUUID(), membershipVersion: 1,
-      protocolVersion, expectedSize: 1, expectedChunkCount: 1,
-      ciphertextSha256: Buffer.alloc(32).toString("base64url"), recipientEnvelopes: [] });
-    for (const protocol of [1, 2, 3]) {
-      await assert.rejects(conversations.send(deviceActor, conversationId, message(protocol)),
-        error => error.code === "DIRECT_CONVERSATION_NOT_ACCEPTED_FRIENDS");
-      await assert.rejects(attachments.initiate(deviceActor, conversationId, attachment(protocol)),
-        error => error.code === "DIRECT_CONVERSATION_NOT_ACCEPTED_FRIENDS");
-    }
+    const keyId = crypto.randomUUID();
+    const message = () => ({ clientMessageId: crypto.randomUUID(),
+      keyId, packetKind: "TEXT", nonce: Buffer.alloc(12).toString("base64url"),
+      ciphertext: Buffer.alloc(17).toString("base64url"), attachmentIds: [] });
+    const attachment = () => ({ attachmentId: crypto.randomUUID(), keyId,
+      clientMessageId: crypto.randomUUID(), reservationId: crypto.randomUUID(), expectedSize: 29,
+      expectedChunkCount: 1, ciphertextSha256: Buffer.alloc(32).toString("base64url") });
+    await assert.rejects(conversations.send(deviceActor, conversationId, message()),
+      error => error.code === "DIRECT_CONVERSATION_NOT_ACCEPTED_FRIENDS");
+    await assert.rejects(attachments.initiate(deviceActor, conversationId, attachment()),
+      error => error.code === "DIRECT_CONVERSATION_NOT_ACCEPTED_FRIENDS");
     const groupId = crypto.randomUUID();
     await client.query("INSERT INTO conversations(id,conversation_type,title,owner_user_id) VALUES($1,'GROUP','test',$2)",
       [groupId, viewer]);
     for (const [index, userId] of [viewer, incoming].entries()) {
       await client.query(
-        "INSERT INTO conversation_members(conversation_id,user_id,member_role,joined_membership_version) VALUES($1,$2,$3,1)",
+        "INSERT INTO conversation_members(conversation_id,user_id,member_role) VALUES($1,$2,$3)",
         [groupId, userId, index ? "MEMBER" : "OWNER"]);
     }
-    await assert.rejects(conversations.send(deviceActor, groupId, message(2)),
-      error => error.code === "CONVERSATION_KEYS_NOT_READY");
-    await assert.rejects(attachments.initiate(deviceActor, groupId, attachment(2)),
-      error => error.code === "CONVERSATION_KEYS_NOT_READY");
+    await assert.rejects(conversations.send(deviceActor, groupId, message()),
+      error => error.code === "CHAT_KEY_CHANGED");
+    await assert.rejects(attachments.initiate(deviceActor, groupId, attachment()),
+      error => error.code === "CHAT_KEY_CHANGED");
     await client.query("UPDATE friendships SET friendship_status='BLOCKED' " +
       "WHERE user_low_id=LEAST($1::uuid,$2::uuid) AND user_high_id=GREATEST($1::uuid,$2::uuid)",
       [viewer, incoming]);
-    await assert.rejects(conversations.send(deviceActor, conversationId, message(1)),
+    await assert.rejects(conversations.send(deviceActor, conversationId, message()),
       error => error.code === "DIRECT_CONVERSATION_NOT_ACCEPTED_FRIENDS");
-    await assert.rejects(attachments.initiate(deviceActor, conversationId, attachment(1)),
+    await assert.rejects(attachments.initiate(deviceActor, conversationId, attachment()),
       error => error.code === "DIRECT_CONVERSATION_NOT_ACCEPTED_FRIENDS");
     await client.query("DELETE FROM friendships " +
       "WHERE user_low_id=LEAST($1::uuid,$2::uuid) AND user_high_id=GREATEST($1::uuid,$2::uuid)",
       [viewer, incoming]);
-    await assert.rejects(conversations.send(deviceActor, conversationId, message(2)),
+    await assert.rejects(conversations.send(deviceActor, conversationId, message()),
       error => error.code === "DIRECT_CONVERSATION_NOT_ACCEPTED_FRIENDS");
-    await assert.rejects(attachments.initiate(deviceActor, conversationId, attachment(2)),
+    await assert.rejects(attachments.initiate(deviceActor, conversationId, attachment()),
       error => error.code === "DIRECT_CONVERSATION_NOT_ACCEPTED_FRIENDS");
     await client.query(
       "INSERT INTO friendships(id,user_low_id,user_high_id,requested_by_user_id,friendship_status) " +
       "VALUES($1,LEAST($2::uuid,$3::uuid),GREATEST($2::uuid,$3::uuid),$2,'ACCEPTED')",
       [crypto.randomUUID(), viewer, incoming]);
-    for (const protocol of [1, 2, 3]) {
-      await assert.rejects(conversations.send(deviceActor, conversationId, message(protocol)),
-        error => error.code !== "DIRECT_CONVERSATION_NOT_ACCEPTED_FRIENDS");
-      await assert.rejects(attachments.initiate(deviceActor, conversationId, attachment(protocol)),
-        error => error.code !== "DIRECT_CONVERSATION_NOT_ACCEPTED_FRIENDS");
-    }
-    const root = crypto.randomBytes(32);
-    const epochId = crypto.randomUUID();
-    await client.query(
-      "INSERT INTO conversation_key_epochs(conversation_id,membership_version,epoch_id,created_by_device_id) VALUES($1,1,$2,$3)",
-      [conversationId, epochId, deviceIds[0]]);
-    for (const [index, deviceId] of deviceIds.entries()) {
-      const recipient = { deviceId, agreementPublicKey: agreementKeys[index].publicKey
-        .export({ type: "spki", format: "der" }).toString("base64url") };
-      const wrapped = envelope(root, conversationId, epochId, deviceIds[0], 1, recipient);
-      const privateKey = agreementKeys[index].privateKey.export({ type: "pkcs8", format: "pem" });
-      assert.deepEqual(unwrap({ deviceId, agreementKey: privateKey }, conversationId, 1,
-        { epochId, senderDeviceId: deviceIds[0], recipientEnvelope: wrapped }), root);
-      await client.query(
-        "INSERT INTO conversation_key_envelopes(conversation_id,membership_version,recipient_device_id,sender_device_id," +
-        "ephemeral_public_key,hkdf_salt,nonce,encrypted_conversation_key) VALUES($1,1,$2,$3,$4,$5,$6,$7)",
-        [conversationId, deviceId, deviceIds[0], Buffer.from(wrapped.ephemeralPublicKey, "base64url"),
-          Buffer.from(wrapped.hkdfSalt, "base64url"), Buffer.from(wrapped.nonce, "base64url"),
-          Buffer.from(wrapped.encryptedContentKey, "base64url")]);
-    }
-    const encrypted = packet(root, conversationId, deviceIds[0], 1, crypto.randomUUID(),
-      "TEXT", "Tin nhắn kiểm thử", 3);
-    const sent = await conversations.send(deviceActor, conversationId, encrypted);
-    assert.equal(verifyMessage(root, conversationId, sent), "Tin nhắn kiểm thử");
-    const upload = await attachments.initiate(deviceActor, conversationId, attachment(3));
-    assert.equal(upload.status, "PENDING");
-    root.fill(0);
+    await assert.rejects(conversations.send(deviceActor, conversationId, message()),
+      error => error.code === "CHAT_KEY_CHANGED");
+    await assert.rejects(attachments.initiate(deviceActor, conversationId, attachment()),
+      error => error.code === "CHAT_KEY_CHANGED");
   } finally {
     await client.query("ROLLBACK");
     client.release();

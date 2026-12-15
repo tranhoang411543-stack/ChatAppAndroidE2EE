@@ -27,8 +27,8 @@ public final class MessageOutboxEntity {
     @NonNull public String conversationId = "";
     @NonNull public String senderDeviceId = "";
     @NonNull public String senderUserId = "";
-    public long membershipVersion;
-    public short protocolVersion;
+
+    @NonNull public String keyId = "";
     @NonNull public String packetKind = "TEXT";
     @NonNull public String nonce = "";
     @NonNull public String ciphertext = "";
@@ -44,8 +44,8 @@ public final class MessageOutboxEntity {
 
     public static MessageOutboxEntity fromPacket(String accountId, UUID conversationId,
             UUID senderDeviceId, UUID senderUserId, MessageCrypto.EncryptedPacket packet, String createdAt) {
-        if (packet == null || packet.protocolVersion() < 2 || !"TEXT".equals(packet.packetKind())) {
-            throw new IllegalArgumentException("Only encrypted protocol v2 or v3 text messages can enter the outbox.");
+        if (packet == null || packet.keyId() == null || !"TEXT".equals(packet.packetKind())) {
+            throw new IllegalArgumentException("Only encrypted text messages can enter the outbox.");
         }
         String scopedAccount = required(accountId, "accountId");
         if (senderUserId == null || !scopedAccount.equals(senderUserId.toString())) {
@@ -57,8 +57,8 @@ public final class MessageOutboxEntity {
         row.conversationId = requiredId(conversationId, "conversationId");
         row.senderDeviceId = requiredId(senderDeviceId, "senderDeviceId");
         row.senderUserId = requiredId(senderUserId, "senderUserId");
-        row.membershipVersion = packet.membershipVersion();
-        row.protocolVersion = packet.protocolVersion();
+
+        row.keyId = packet.keyId().toString();
         row.packetKind = packet.packetKind();
         row.nonce = required(packet.nonce(), "nonce");
         row.ciphertext = required(packet.ciphertext(), "ciphertext");
@@ -67,8 +67,8 @@ public final class MessageOutboxEntity {
     }
 
     public MessageCrypto.EncryptedPacket toPacket() {
-        return MessageCrypto.EncryptedPacket.restoreEncryptedPacket(
-                UUID.fromString(clientMessageId), membershipVersion, protocolVersion,
+        return new MessageCrypto.EncryptedPacket(
+                UUID.fromString(clientMessageId), UUID.fromString(keyId),
                 packetKind, nonce, ciphertext);
     }
 
@@ -77,8 +77,8 @@ public final class MessageOutboxEntity {
         UUID id = UUID.fromString(clientMessageId);
         return new Models.WireMessage(
                 id, id, UUID.fromString(senderDeviceId), UUID.fromString(senderUserId),
-                membershipVersion, 0, protocolVersion, packetKind, nonce, ciphertext,
-                createdAt, null, List.of());
+                0, UUID.fromString(keyId), packetKind, nonce, ciphertext,
+                createdAt, List.of());
     }
 
     private static String required(String value, String field) {

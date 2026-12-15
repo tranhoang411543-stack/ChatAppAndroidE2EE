@@ -283,50 +283,53 @@ final class SyncCoordinator {
     }
 
     /** Refreshes chat metadata and encrypted latest-message previews without backfilling history. */
-    void syncConversations(String accountId, ChatRepository.Callback<Void> callback) {
+    void syncConversations(String accountId, ChatRepository.Callback<List<Models.Conversation>> callback) {
         final String account;
         try {
             account = required(accountId, "accountId");
         } catch (Exception exception) {
-            complete(callback, exception);
+            if (callback != null) mainHandler.post(() -> callback.onFailure(exception));
             return;
         }
         mainHandler.post(() -> {
             long generation = generationForAccount(account);
             long snapshotVersion = nextConversationSnapshotVersion(account);
-            api.conversations(new ApiClient.Callback<>() {
+            api.conversations(account, new ApiClient.Callback<>() {
                 @Override public void onSuccess(List<Models.Conversation> conversations) {
                     if (!isGenerationCurrent(account, generation)) return;
                     databaseExecutor.execute(() -> {
                         try {
                             if (!isGenerationCurrent(account, generation)) return;
-                            if (!isSnapshotVersionCurrent(
-                                    conversationSnapshotVersions, account, snapshotVersion)) {
-                                completeIfCurrent(account, generation, callback, null);
-                                return;
+                            if (isSnapshotVersionCurrent(conversationSnapshotVersions, account, snapshotVersion)) {
+                                localStore.replaceConversationSnapshot(account, conversations, nowIso());
                             }
-                            localStore.replaceConversationSnapshot(account, conversations, nowIso());
-                            mainHandler.post(() -> {
-                                if (isGenerationCurrent(account, generation)
-                                        && isSnapshotVersionCurrent(
-                                                conversationSnapshotVersions, account, snapshotVersion)) {
-                                    completeIfCurrent(account, generation, callback, null);
-                                } else {
-                                    completeIfCurrent(account, generation, callback, null);
-                                }
-                            });
+                            finishConversationSnapshot(account, generation, snapshotVersion, callback, conversations, null);
                         } catch (Exception exception) {
-                            completeIfCurrent(account, generation, callback, exception);
+                            finishConversationSnapshot(account, generation, snapshotVersion, callback, null, exception);
                         }
                     });
                 }
 
                 @Override public void onFailure(ApiClient.ApiFailure failure) {
-                    completeIfCurrent(account, generation, callback,
-                            isSnapshotVersionCurrent(
-                                    conversationSnapshotVersions, account, snapshotVersion) ? failure : null);
+                    finishConversationSnapshot(account, generation, snapshotVersion, callback, null, failure);
                 }
             });
+        });
+    }
+
+    private void finishConversationSnapshot(String account, long generation, long snapshotVersion,
+            ChatRepository.Callback<List<Models.Conversation>> callback, List<Models.Conversation> conversations,
+            Exception failure) {
+        if (callback == null) return;
+        mainHandler.post(() -> {
+            if (!isGenerationCurrent(account, generation)) return;
+            if (!isSnapshotVersionCurrent(conversationSnapshotVersions, account, snapshotVersion)) {
+                callback.onSuccess(null);
+            } else if (failure != null) {
+                callback.onFailure(failure);
+            } else {
+                callback.onSuccess(conversations);
+            }
         });
     }
 

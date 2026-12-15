@@ -29,7 +29,7 @@ public final class ConversationEntity {
     public String title;
     public String groupAvatarId;
     public String ownerUserId;
-    public long membershipVersion;
+    public String keyId;
     @NonNull public String status = "";
     public boolean keyReady;
     public boolean keySetupRequired;
@@ -54,7 +54,7 @@ public final class ConversationEntity {
         entity.title = conversation.title;
         entity.groupAvatarId = conversation.groupAvatarId;
         entity.ownerUserId = conversation.ownerUserId == null ? null : conversation.ownerUserId.toString();
-        entity.membershipVersion = conversation.membershipVersion;
+        entity.keyId = conversation.keyId == null ? null : conversation.keyId.toString();
         entity.status = conversation.status == null ? "" : conversation.status;
         entity.keyReady = conversation.keyReady;
         entity.keySetupRequired = conversation.keySetupRequired;
@@ -76,7 +76,7 @@ public final class ConversationEntity {
                 type,
                 title,
                 ownerUserId == null ? null : UUID.fromString(ownerUserId),
-                membershipVersion,
+                keyId == null ? null : UUID.fromString(keyId),
                 status,
                 keyReady,
                 keySetupRequired,

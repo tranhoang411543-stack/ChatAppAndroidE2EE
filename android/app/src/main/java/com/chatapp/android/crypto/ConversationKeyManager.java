@@ -1,308 +1,320 @@
 package com.chatapp.android.crypto;
 
+import android.content.Context;
+import android.content.SharedPreferences;
+
 import com.chatapp.android.model.Models;
+import com.chatapp.android.model.Session;
 import com.chatapp.android.network.ApiClient;
 import com.chatapp.android.storage.ConversationKeyStore;
-import java.io.IOException;
+
+import org.json.JSONObject;
+
 import java.security.GeneralSecurityException;
-import java.util.LinkedHashMap;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
-import java.util.UUID;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.UUID;
 
-/** Creates or loads one root key per conversation membership version. */
+/** Resolves the same conversation key for sending and reading text, metadata and file chunks. */
 public final class ConversationKeyManager {
-    public interface Callback {
-        void onSuccess(byte[] rootKey);
-
-        void onFailure(ApiClient.ApiFailure failure);
+    public record WriteKey(UUID keyId, byte[] bytes) implements AutoCloseable {
+        @Override public void close() { Arrays.fill(bytes, (byte) 0); }
     }
+
+    public record PreparedSend(WriteKey key, UUID reservationId, UUID messageId, UUID attachmentId,
+            List<String> nonces) {}
 
     private final ApiClient api;
     private final DeviceIdentityManager identities;
-    private final DeviceTrustStore trustStore;
-    private final ConversationKeyStore keyStore;
-    private final Set<String> acknowledged = ConcurrentHashMap.newKeySet();
+    private final AccountIdentityManager accounts;
+    private final DeviceTrustStore trust;
+    private final ConversationKeyStore groupKeys;
+    private final SharedPreferences publicContexts;
 
-    public ConversationKeyManager(ApiClient api, DeviceIdentityManager identities,
-            DeviceTrustStore trustStore, ConversationKeyStore keyStore) {
+    public ConversationKeyManager(Context context, ApiClient api, DeviceIdentityManager identities,
+            AccountIdentityManager accounts, DeviceTrustStore trust, ConversationKeyStore groupKeys) {
         this.api = api;
         this.identities = identities;
-        this.trustStore = trustStore;
-        this.keyStore = keyStore;
+        this.accounts = accounts;
+        this.trust = trust;
+        this.groupKeys = groupKeys;
+        this.publicContexts = context.getApplicationContext().getSharedPreferences("chat_key_contexts", Context.MODE_PRIVATE);
     }
 
-    public void ensureCurrent(Models.Conversation conversation, DeviceIdentityManager.DeviceIdentity identity,
-            Callback callback) {
-        ensureCurrent(conversation, null, identity, callback);
+    public void clearPublicContexts() { publicContexts.edit().clear().apply(); }
+
+    public void ensureCurrent(Models.Conversation conversation, UUID userId,
+            DeviceIdentityManager.DeviceIdentity identity, ApiClient.Callback<WriteKey> callback) {
+        ensureCurrent(conversation, userId, identity, true, callback);
     }
 
-    public void ensureCurrent(Models.Conversation conversation, UUID currentUserId,
-            DeviceIdentityManager.DeviceIdentity identity, Callback callback) {
-        boolean isGroup = "GROUP".equals(conversation.type);
-        boolean isGroupOwner = currentUserId != null && currentUserId.equals(conversation.ownerUserId);
-        boolean isRotatingMember = isGroup && conversation.membershipVersion > 1
-                && currentUserId != null && conversation.memberUserIds.contains(currentUserId);
-        boolean mayCreateMissingEpoch = !isGroup || isGroupOwner || isRotatingMember;
-        boolean requireAcknowledgement = !isGroup;
-        if (isRotatingMember && conversation.keySetupRequired) {
-            // A member who remains after a departure generates fresh key material.
-            createEpoch(conversation.id, conversation.membershipVersion, identity, false, callback);
+    private void ensureCurrent(Models.Conversation conversation, UUID userId,
+            DeviceIdentityManager.DeviceIdentity identity, boolean retry, ApiClient.Callback<WriteKey> callback) {
+        if (!isCurrent(userId, identity)) {
+            callback.onFailure(localFailure("ACCOUNT_SESSION_CHANGED"));
             return;
         }
-        loadVersion(conversation.id, conversation.membershipVersion, identity,
-                mayCreateMissingEpoch, requireAcknowledgement, callback);
-    }
-
-    public void keyForVersion(UUID conversationId, long membershipVersion,
-            DeviceIdentityManager.DeviceIdentity identity, Callback callback) {
-        loadVersion(conversationId, membershipVersion, identity, false, false, callback);
-    }
-
-    public void ensureVersion(UUID conversationId, long membershipVersion,
-            DeviceIdentityManager.DeviceIdentity identity, Callback callback) {
-        // A device switch must prove that this device can unwrap the envelope addressed to it.
-        // Local keys and acknowledgement markers may belong to a previous device identity.
-        acknowledged.remove(conversationId + ":" + membershipVersion);
-        try {
-            keyStore.clearAcknowledgement(conversationId, membershipVersion);
-        } catch (IOException exception) {
-            callback.onFailure(localFailure("CONVERSATION_KEY_ACK_CLEAR_FAILED"));
+        String accountId = userId.toString();
+        if ("DIRECT".equals(conversation.type)) {
+            api.ensureDirectKey(conversation.id, accountId, new ApiClient.Callback<>() {
+                @Override public void onSuccess(Models.ChatKeyContext context) {
+                    byte[] key;
+                    try {
+                        requireCurrent(userId, identity);
+                        validateContext(context, conversation.id, context.keyId());
+                        if (!"DIRECT".equals(context.type()) || conversation.memberUserIds.size() != 2
+                                || !Set.copyOf(conversation.memberUserIds).equals(
+                                        Set.of(context.accounts().get(0).userId, context.accounts().get(1).userId))) {
+                            throw new GeneralSecurityException("Unexpected direct chat members.");
+                        }
+                        key = resolve(context, userId, identity);
+                    } catch (Exception failure) {
+                        callback.onFailure(keyFailure(failure));
+                        return;
+                    }
+                    callback.onSuccess(new WriteKey(context.keyId(), key));
+                }
+                @Override public void onFailure(ApiClient.ApiFailure failure) { callback.onFailure(failure); }
+            });
             return;
         }
-        api.conversationKeyEnvelope(conversationId, membershipVersion, new ApiClient.Callback<>() {
-            @Override public void onSuccess(Models.ConversationKeyEnvelope value) {
-                if (value == null || identity == null || !conversationId.equals(value.conversationId)
-                        || value.membershipVersion != membershipVersion || value.envelope == null
-                        || !identity.deviceId().equals(value.envelope.recipientDeviceId())) {
-                    callback.onFailure(localFailure("CONVERSATION_KEY_ENVELOPE_INVALID"));
+        api.chatKeyState(conversation.id, accountId, new ApiClient.Callback<>() {
+            @Override public void onSuccess(Models.ChatWriteState state) {
+                if (!isCurrent(userId, identity) || !"GROUP".equals(state.type())) {
+                    callback.onFailure(localFailure("ACCOUNT_SESSION_CHANGED"));
                     return;
                 }
-                unwrapAndStore(value, identity, true, true, callback);
-            }
-
-            @Override public void onFailure(ApiClient.ApiFailure failure) {
-                callback.onFailure(failure);
-            }
-        });
-    }
-
-    /** Uses a caller-derived direct-chat key, storing an ECDH-wrapped epoch for offline recipients. */
-    public void ensureDerivedVersion(Models.Conversation conversation,
-            DeviceIdentityManager.DeviceIdentity identity, byte[] derivedRootKey, Callback callback) {
-        if (conversation == null || identity == null || derivedRootKey == null || derivedRootKey.length != 32) {
-            callback.onFailure(localFailure("CONVERSATION_KEY_SETUP_FAILED"));
-            return;
-        }
-        byte[] candidate = derivedRootKey.clone();
-        loadVersion(conversation.id, conversation.membershipVersion, identity, false, false,
-                new Callback() {
-                    @Override public void onSuccess(byte[] existingKey) {
-                        java.util.Arrays.fill(candidate, (byte) 0);
-                        callback.onSuccess(existingKey);
+                if (state.keyId() == null) {
+                    createGroupKey(conversation, userId, identity, retry, callback);
+                    return;
+                }
+                keyForId(conversation.id, state.keyId(), identity, new ApiClient.Callback<>() {
+                    @Override public void onSuccess(byte[] bytes) {
+                        callback.onSuccess(new WriteKey(state.keyId(), bytes));
                     }
-
-                    @Override public void onFailure(ApiClient.ApiFailure failure) {
-                        if ("CONVERSATION_KEY_ENVELOPE_NOT_FOUND".equals(failure.code())) {
-                            createEpoch(conversation.id, conversation.membershipVersion, identity,
-                                    candidate, true, callback);
-                            java.util.Arrays.fill(candidate, (byte) 0);
-                        } else {
-                            java.util.Arrays.fill(candidate, (byte) 0);
-                            callback.onFailure(failure);
-                        }
-                    }
+                    @Override public void onFailure(ApiClient.ApiFailure failure) { callback.onFailure(failure); }
                 });
-    }
-
-    /** Local-only key access for queueing an encrypted text message while offline. */
-    public byte[] loadKeyForOffline(Models.Conversation conversation, long membershipVersion)
-            throws GeneralSecurityException, IOException {
-        return "GROUP".equals(conversation.type)
-                ? keyStore.load(conversation.id, membershipVersion)
-                : keyStore.loadAcknowledged(conversation.id, membershipVersion);
-    }
-
-    private void loadVersion(UUID conversationId, long version, DeviceIdentityManager.DeviceIdentity identity,
-            boolean initializeWhenMissing, boolean requireAcknowledgement, Callback callback) {
-        try {
-            byte[] cached = keyStore.load(conversationId, version);
-            if (cached != null) {
-                // History reads can use a locally stored key without an ACK. Direct conversations
-                // still require an ACK before send; fixed-membership groups use envelope coverage.
-                if (initializeWhenMissing && requireAcknowledgement) {
-                    try {
-                        if (keyStore.isAcknowledged(conversationId, version)) {
-                            acknowledged.add(conversationId + ":" + version);
-                            callback.onSuccess(cached);
-                        } else {
-                            acknowledge(conversationId, version, cached, callback);
-                        }
-                    } catch (RuntimeException exception) {
-                        java.util.Arrays.fill(cached, (byte) 0);
-                        callback.onFailure(localFailure("CONVERSATION_KEY_ACK_READ_FAILED"));
-                    }
-                } else {
-                    callback.onSuccess(cached);
-                }
-                return;
             }
-        } catch (GeneralSecurityException | IOException exception) {
-            keyStore.clear(conversationId, version);
-        }
-        api.conversationKeyEnvelope(conversationId, version, new ApiClient.Callback<>() {
-            @Override
-            public void onSuccess(Models.ConversationKeyEnvelope value) {
-                unwrapAndStore(value, identity, requireAcknowledgement, callback);
-            }
-
-            @Override
-            public void onFailure(ApiClient.ApiFailure failure) {
-                if (initializeWhenMissing && "CONVERSATION_KEY_ENVELOPE_NOT_FOUND".equals(failure.code())) {
-                    createEpoch(conversationId, version, identity, requireAcknowledgement, callback);
-                } else {
-                    callback.onFailure(failure);
-                }
-            }
+            @Override public void onFailure(ApiClient.ApiFailure failure) { callback.onFailure(failure); }
         });
     }
 
-    private void createEpoch(UUID conversationId, long version,
-            DeviceIdentityManager.DeviceIdentity identity, boolean requireAcknowledgement, Callback callback) {
-        byte[] rootKey = MessageCrypto.newConversationKey();
-        createEpoch(conversationId, version, identity, rootKey, requireAcknowledgement, callback);
-        java.util.Arrays.fill(rootKey, (byte) 0);
-    }
-
-    private void createEpoch(UUID conversationId, long version,
-            DeviceIdentityManager.DeviceIdentity identity, byte[] candidateRootKey,
-            boolean requireAcknowledgement, Callback callback) {
-        byte[] rootKey = candidateRootKey.clone();
-        api.recipientDevices(conversationId, new ApiClient.Callback<>() {
-            @Override
-            public void onSuccess(List<Models.RemoteDevice> remoteDevices) {
+    private void createGroupKey(Models.Conversation conversation, UUID userId, DeviceIdentityManager.DeviceIdentity identity,
+            boolean retry, ApiClient.Callback<WriteKey> callback) {
+        api.recipientDevices(conversation.id, new ApiClient.Callback<>() {
+            @Override public void onSuccess(List<Models.RemoteDevice> devices) {
+                byte[] key = MessageCrypto.newConversationKey();
                 try {
-                    trustStore.verifyAndPin(identity, remoteDevices);
-                    LinkedHashMap<UUID, MessageCrypto.RecipientDevice> recipients = new LinkedHashMap<>();
-                    for (Models.RemoteDevice remote : remoteDevices) recipients.put(remote.deviceId, remote.toRecipientDevice());
-                    recipients.putIfAbsent(identity.deviceId(), new MessageCrypto.RecipientDevice(
-                            identity.deviceId(), identity.agreementPublicKey()));
-                    UUID epochId = UUID.randomUUID();
-                    List<MessageCrypto.KeyEnvelope> envelopes = MessageCrypto.createConversationKeyEnvelopes(
-                            rootKey, identity, conversationId, epochId, version, recipients.values());
-                    byte[] generatedRootKey = rootKey;
-                    api.createConversationKeyEpoch(conversationId, version, epochId, envelopes, new ApiClient.Callback<>() {
-                        @Override
-                        public void onSuccess(Void ignored) {
+                    requireCurrent(userId, identity);
+                    trust.verifyAndPin(identity, devices);
+                    UUID keyId = UUID.randomUUID();
+                    List<MessageCrypto.RecipientDevice> recipients = new ArrayList<>(devices.size());
+                    for (Models.RemoteDevice device : devices) recipients.add(device.toRecipientDevice());
+                    var envelopes = MessageCrypto.wrapGroupKey(key, identities, identity, conversation.id, keyId,
+                            recipients);
+                    api.createGroupKey(conversation.id, keyId, envelopes,
+                            userId.toString(), new ApiClient.Callback<>() {
+                        @Override public void onSuccess(Void ignored) {
                             try {
-                                keyStore.save(conversationId, version, generatedRootKey);
-                                if (requireAcknowledgement) {
-                                    acknowledge(conversationId, version, generatedRootKey, callback);
-                                } else {
-                                    callback.onSuccess(generatedRootKey);
-                                }
-                            } catch (Exception exception) {
-                                java.util.Arrays.fill(generatedRootKey, (byte) 0);
-                                callback.onFailure(localFailure("LOCAL_CONVERSATION_KEY_SAVE_FAILED"));
+                                requireCurrent(userId, identity);
+                                groupKeys.save(identity.deviceId(), keyId, key);
+                            } catch (Exception failure) {
+                                Arrays.fill(key, (byte) 0);
+                                callback.onFailure(keyFailure(failure));
+                                return;
                             }
+                            callback.onSuccess(new WriteKey(keyId, key));
                         }
-
-                        @Override
-                        public void onFailure(ApiClient.ApiFailure failure) {
-                            java.util.Arrays.fill(generatedRootKey, (byte) 0);
-                            if ("CONVERSATION_KEY_ALREADY_SET".equals(failure.code())) {
-                                loadVersion(conversationId, version, identity, false, requireAcknowledgement, callback);
-                            } else {
-                                callback.onFailure(failure);
-                            }
+                        @Override public void onFailure(ApiClient.ApiFailure failure) {
+                            Arrays.fill(key, (byte) 0);
+                            if (retry && "CONVERSATION_KEY_ALREADY_SET".equals(failure.code())) {
+                                ensureCurrent(conversation, userId, identity, false, callback);
+                            } else callback.onFailure(failure);
                         }
                     });
-                } catch (Exception exception) {
-                    if (rootKey != null) java.util.Arrays.fill(rootKey, (byte) 0);
-                    callback.onFailure(localFailure("CONVERSATION_KEY_SETUP_FAILED"));
+                } catch (Exception failure) {
+                    Arrays.fill(key, (byte) 0);
+                    callback.onFailure(keyFailure(failure));
                 }
             }
-
-            @Override
-            public void onFailure(ApiClient.ApiFailure failure) {
-                java.util.Arrays.fill(rootKey, (byte) 0);
-                callback.onFailure(failure);
-            }
+            @Override public void onFailure(ApiClient.ApiFailure failure) { callback.onFailure(failure); }
         });
     }
 
-    private void unwrapAndStore(Models.ConversationKeyEnvelope value,
-            DeviceIdentityManager.DeviceIdentity identity, boolean requireAcknowledgement, Callback callback) {
-        unwrapAndStore(value, identity, requireAcknowledgement, false, callback);
+    public void prepareSend(Models.Conversation conversation, UUID userId, DeviceIdentityManager.DeviceIdentity identity,
+            boolean attachment, ApiClient.Callback<PreparedSend> callback) {
+        prepareSend(conversation, userId, identity, UUID.randomUUID(), attachment ? UUID.randomUUID() : null,
+                true, callback);
     }
 
-    private void unwrapAndStore(Models.ConversationKeyEnvelope value,
-            DeviceIdentityManager.DeviceIdentity identity, boolean requireAcknowledgement,
-            boolean forceAcknowledgement, Callback callback) {
-        byte[] rootKey = null;
-        try {
-            if (value.envelopeScheme == 2) {
-                if (value.senderDevice == null || !value.senderDeviceId.equals(value.senderDevice.deviceId)) {
-                    throw new GeneralSecurityException("The group key sender is missing.");
-                }
-                trustStore.verifyAndPin(identity, List.of(value.senderDevice));
-                byte[] declaredKey = Base64Url.decode(value.envelope.ephemeralPublicKey());
-                byte[] senderKey = Base64Url.decode(value.senderDevice.agreementPublicKey);
-                if (!java.security.MessageDigest.isEqual(declaredKey, senderKey)) {
-                    throw new GeneralSecurityException("The group key sender does not match its pinned device.");
-                }
-            } else if (value.envelopeScheme != 1) {
-                throw new GeneralSecurityException("The group key envelope scheme is not supported.");
+    private void prepareSend(Models.Conversation conversation, UUID userId, DeviceIdentityManager.DeviceIdentity identity,
+            UUID messageId, UUID attachmentId, boolean retry, ApiClient.Callback<PreparedSend> callback) {
+        ensureCurrent(conversation, userId, identity, new ApiClient.Callback<>() {
+            @Override public void onSuccess(WriteKey key) {
+                List<String> nonces = MessageCrypto.newNonces(attachmentId == null ? 1 : AttachmentCrypto.MAX_CHUNK_COUNT + 1);
+                api.reserveChatNonces(conversation.id, key.keyId(), messageId, attachmentId,
+                        nonces, userId.toString(), new ApiClient.Callback<>() {
+                    @Override public void onSuccess(UUID reservationId) {
+                        if (!isCurrent(userId, identity)) {
+                            key.close();
+                            callback.onFailure(localFailure("ACCOUNT_SESSION_CHANGED"));
+                            return;
+                        }
+                        callback.onSuccess(new PreparedSend(key, reservationId, messageId, attachmentId, nonces));
+                    }
+                    @Override public void onFailure(ApiClient.ApiFailure failure) {
+                        key.close();
+                        if (retry && ("CHAT_KEY_CHANGED".equals(failure.code()) || "CHAT_NONCE_REUSED".equals(failure.code()))) {
+                            prepareSend(conversation, userId, identity, messageId, attachmentId, false, callback);
+                        } else callback.onFailure(failure);
+                    }
+                });
             }
-            rootKey = MessageCrypto.unwrapConversationKey(
-                    identities, identity, value.conversationId, value.epochId, value.senderDeviceId,
-                    value.membershipVersion, value.envelope);
-            keyStore.save(value.conversationId, value.membershipVersion, rootKey);
-            if (requireAcknowledgement) {
-                acknowledge(value.conversationId, value.membershipVersion, rootKey, forceAcknowledgement, callback);
-            } else {
-                callback.onSuccess(rootKey);
-            }
-        } catch (Exception exception) {
-            if (rootKey != null) java.util.Arrays.fill(rootKey, (byte) 0);
-            callback.onFailure(localFailure("CONVERSATION_KEY_UNWRAP_FAILED"));
-        }
+            @Override public void onFailure(ApiClient.ApiFailure failure) { callback.onFailure(failure); }
+        });
     }
 
-    private void acknowledge(UUID conversationId, long version, byte[] rootKey, Callback callback) {
-        acknowledge(conversationId, version, rootKey, false, callback);
+    public byte[] loadLocal(UUID conversationId, UUID keyId, DeviceIdentityManager.DeviceIdentity identity,
+            UUID userId) throws Exception {
+        requireCurrent(userId, identity);
+        byte[] key = groupKeys.load(identity.deviceId(), keyId);
+        if (key != null) return key;
+        String serialized = publicContexts.getString(contextName(userId, conversationId, keyId), null);
+        if (serialized == null) return null;
+        Models.ChatKeyContext context = ApiClient.parseChatKeyContext(new JSONObject(serialized));
+        validateContext(context, conversationId, keyId);
+        return resolve(context, userId, identity);
     }
 
-    private void acknowledge(UUID conversationId, long version, byte[] rootKey,
-            boolean forceAcknowledgement, Callback callback) {
-        String stateKey = conversationId + ":" + version;
-        if (!forceAcknowledgement && acknowledged.contains(stateKey)) {
-            callback.onSuccess(rootKey);
+    public void keyForId(UUID conversationId, UUID keyId, DeviceIdentityManager.DeviceIdentity identity,
+            ApiClient.Callback<byte[]> callback) {
+        Session session = api.currentSessionOrNull();
+        if (session == null || identity == null || !session.deviceId().equals(identity.deviceId())) {
+            callback.onFailure(localFailure("ACCOUNT_SESSION_CHANGED"));
             return;
         }
-        api.acknowledgeConversationKey(conversationId, version, new ApiClient.Callback<>() {
-            @Override
-            public void onSuccess(Void ignored) {
+        UUID account = session.userId();
+        byte[] local;
+        try {
+            local = loadLocal(conversationId, keyId, identity, account);
+        } catch (SecurityException failure) {
+            callback.onFailure(keyFailure(failure));
+            return;
+        } catch (Exception missing) {
+            local = null;
+        }
+        if (local != null) {
+            callback.onSuccess(local);
+            return;
+        }
+        api.chatKeyContext(conversationId, keyId, account.toString(), new ApiClient.Callback<>() {
+            @Override public void onSuccess(Models.ChatKeyContext context) {
+                byte[] bytes;
                 try {
-                    keyStore.saveAcknowledgement(conversationId, version);
-                    acknowledged.add(stateKey);
-                    callback.onSuccess(rootKey);
-                } catch (IOException exception) {
-                    java.util.Arrays.fill(rootKey, (byte) 0);
-                    callback.onFailure(localFailure("CONVERSATION_KEY_ACK_SAVE_FAILED"));
+                    requireCurrent(account, identity);
+                    validateContext(context, conversationId, keyId);
+                    bytes = resolve(context, account, identity);
+                } catch (Exception failure) {
+                    callback.onFailure(keyFailure(failure));
+                    return;
+                }
+                callback.onSuccess(bytes);
+            }
+            @Override public void onFailure(ApiClient.ApiFailure failure) { callback.onFailure(failure); }
+        });
+    }
+
+    /** The QR target must unwrap its own group envelope before acknowledging it. */
+    public void restoreGroupKey(UUID conversationId, UUID keyId, DeviceIdentityManager.DeviceIdentity identity,
+            ApiClient.Callback<Void> callback) {
+        api.chatKeyContext(conversationId, keyId, null, new ApiClient.Callback<>() {
+            @Override public void onSuccess(Models.ChatKeyContext context) {
+                try {
+                    validateContext(context, conversationId, keyId);
+                    if (!"GROUP".equals(context.type())) throw new GeneralSecurityException("Group key required.");
+                    byte[] key = resolveGroup(context, identity);
+                    Arrays.fill(key, (byte) 0);
+                    api.acknowledgeConversationKey(conversationId, keyId, callback);
+                } catch (Exception failure) {
+                    callback.onFailure(keyFailure(failure));
                 }
             }
-
-            @Override
-            public void onFailure(ApiClient.ApiFailure failure) {
-                java.util.Arrays.fill(rootKey, (byte) 0);
-                callback.onFailure(failure);
-            }
+            @Override public void onFailure(ApiClient.ApiFailure failure) { callback.onFailure(failure); }
         });
+    }
+
+    private byte[] resolve(Models.ChatKeyContext context, UUID userId,
+            DeviceIdentityManager.DeviceIdentity identity) throws Exception {
+        if ("GROUP".equals(context.type())) return resolveGroup(context, identity);
+        Models.RemoteDevice own = null;
+        Models.RemoteDevice peer = null;
+        for (Models.RemoteDevice entry : context.accounts()) {
+            if (userId.equals(entry.userId)) own = entry;
+            else peer = entry;
+        }
+        if (own == null || peer == null) throw new GeneralSecurityException("Direct key participants are incomplete.");
+        byte[] ownSpki = DeviceIdentityManager.verifyRemoteAccountKeyBundle(own);
+        byte[] peerSpki = DeviceIdentityManager.verifyRemoteAccountKeyBundle(peer);
+        byte[] ownLocal = accounts.publicKey(userId);
+        if (ownLocal == null || !MessageDigest.isEqual(ownSpki, ownLocal)) {
+            throw new GeneralSecurityException("Local account key does not match the conversation.");
+        }
+        trust.verifyAndPin(identity, List.of(own.accountKeySignerDevice, peer.accountKeySignerDevice));
+        trust.verifyAndPinAccountKey(userId, peer.userId, peerSpki);
+        byte[] secret = accounts.deriveSharedSecret(userId, peerSpki);
+        try {
+            byte[] key = MessageCrypto.directKey(secret, Base64Url.decode(context.publicSalt()), context.conversationId(),
+                    context.keyId(), userId, ownSpki, peer.userId, peerSpki);
+            publicContexts.edit().putString(contextName(userId, context.conversationId(), context.keyId()),
+                    context.serialized()).apply();
+            return key;
+        } finally {
+            Arrays.fill(secret, (byte) 0);
+        }
+    }
+
+    private byte[] resolveGroup(Models.ChatKeyContext context, DeviceIdentityManager.DeviceIdentity identity) throws Exception {
+        trust.verifyAndPin(identity, List.of(context.senderDevice()));
+        byte[] key = MessageCrypto.unwrapGroupKey(identities, identity.deviceId(), context.senderDevice().toRecipientDevice(),
+                context.conversationId(), context.keyId(), context.recipientEnvelope());
+        try {
+            groupKeys.save(identity.deviceId(), context.keyId(), key);
+            return key;
+        } catch (Exception failure) {
+            Arrays.fill(key, (byte) 0);
+            throw failure;
+        }
+    }
+
+    private static void validateContext(Models.ChatKeyContext context, UUID conversationId, UUID keyId)
+            throws GeneralSecurityException {
+        if (context == null || !conversationId.equals(context.conversationId()) || !keyId.equals(context.keyId())) {
+            throw new GeneralSecurityException("Unexpected chat key context.");
+        }
+    }
+
+    private static String contextName(UUID accountId, UUID conversationId, UUID keyId) {
+        return accountId + ":" + conversationId + ":" + keyId;
+    }
+
+    private boolean isCurrent(UUID account, DeviceIdentityManager.DeviceIdentity identity) {
+        Session session = api.currentSessionOrNull();
+        return account != null && identity != null && session != null
+                && account.equals(session.userId()) && identity.deviceId().equals(session.deviceId());
+    }
+
+    private void requireCurrent(UUID account, DeviceIdentityManager.DeviceIdentity identity) throws GeneralSecurityException {
+        if (!isCurrent(account, identity)) throw new GeneralSecurityException("Chat session changed.");
+    }
+
+    private static ApiClient.ApiFailure keyFailure(Exception failure) {
+        return localFailure(failure instanceof SecurityException ? "CHAT_FINGERPRINT_CHANGED" : "CHAT_KEY_UNAVAILABLE");
     }
 
     private static ApiClient.ApiFailure localFailure(String code) {
-        return new ApiClient.ApiFailure(0, code, "Không thể thiết lập khóa mã hóa trên thiết bị này.");
+        return new ApiClient.ApiFailure(0, code, "Kh\u00f4ng th\u1ec3 m\u1edf kh\u00f3a cu\u1ed9c tr\u00f2 chuy\u1ec7n.");
     }
 }

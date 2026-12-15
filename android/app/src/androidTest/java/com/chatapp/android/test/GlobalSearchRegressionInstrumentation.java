@@ -4,7 +4,6 @@ import android.app.Activity;
 import android.app.Instrumentation;
 import android.content.Intent;
 import android.os.Bundle;
-import android.os.SystemClock;
 import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -12,20 +11,17 @@ import android.widget.TextView;
 import com.chatapp.android.MainActivity;
 import com.chatapp.android.model.Models;
 
-import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
-/** Exercises real Android view ownership without an account, API calls or persisted test data. */
+/** Runs Android regressions against the isolated test build. */
 public final class GlobalSearchRegressionInstrumentation extends Instrumentation {
     private MainActivity activity;
     private LinearLayout home;
-    private LinearLayout results;
-    private View homeRow;
-    private View searchRow;
+    private TextView result;
     private final UUID conversationId = UUID.fromString("00000000-0000-0000-0000-000000000001");
     private final String title = "Đoạn chat kiểm thử tiếng Việt";
     private Bundle arguments;
@@ -40,6 +36,17 @@ public final class GlobalSearchRegressionInstrumentation extends Instrumentation
     @Override
     public void onStart() {
         Bundle report = new Bundle();
+        if (arguments != null && "group-key-cutover-export".equals(arguments.getString("suite"))) {
+            try {
+                GroupKeyCutoverExport.export(getTargetContext());
+                report.putString("stream", "PASS: group-cutover-output.json\n");
+                finish(Activity.RESULT_OK, report);
+            } catch (Exception failure) {
+                report.putString("stream", "FAIL: " + failure.getMessage() + "\n");
+                finish(Activity.RESULT_CANCELED, report);
+            }
+            return;
+        }
         if (arguments != null && "device-switch-ack".equals(arguments.getString("suite"))) {
             try {
                 DeviceSwitchAckInstrumentation.run(this);
@@ -79,11 +86,28 @@ public final class GlobalSearchRegressionInstrumentation extends Instrumentation
             }
             return;
         }
+        if (arguments != null && "group-live-sync".equals(arguments.getString("suite"))) {
+            try {
+                boolean duringTransition = "transition".equals(arguments.getString("case"));
+                GroupLiveSyncInstrumentation.run(this, duringTransition);
+                report.putString("stream", duringTransition
+                        ? "PASS: Chat nhóm renders a Room update received during the filter transition.\n"
+                        : "PASS: newly added group appears while the recipient stays online.\n");
+                finish(Activity.RESULT_OK, report);
+            } catch (Exception | AssertionError failure) {
+                java.io.StringWriter details = new java.io.StringWriter();
+                failure.printStackTrace(new java.io.PrintWriter(details));
+                report.putString("stream", "FAIL: " + details + "\n");
+                finish(Activity.RESULT_CANCELED, report);
+            }
+            return;
+        }
         if (arguments != null && "demo-seed-interop".equals(arguments.getString("suite"))) {
             try {
-                DemoSeedInstrumentation.verifyNodeInterop();
+                DemoSeedInstrumentation.verifyNodeInterop(getContext());
                 DemoSeedInstrumentation.verifyFixtureAssets(getContext());
-                report.putString("stream", "PASS: demo seed message, attachment and asset interoperability.\n");
+                UnifiedChatRoomMigration.verify(getTargetContext());
+                report.putString("stream", "PASS: shared encryption fixtures, attachment chunks, and Room cutover.\n");
                 finish(Activity.RESULT_OK, report);
             } catch (Throwable failure) {
                 report.putString("stream", "FAIL: " + failure + "\n");
@@ -144,23 +168,8 @@ public final class GlobalSearchRegressionInstrumentation extends Instrumentation
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             activity = (MainActivity) startActivitySync(intent);
             waitForIdleSync();
-            onMain(this::checkViewOwnership);
-            onMain(this::startPreviewCheck);
-            long deadline = SystemClock.uptimeMillis() + 5000;
-            boolean[] previewReady = {false};
-            while (!previewReady[0] && SystemClock.uptimeMillis() < deadline) {
-                onMain(() -> previewReady[0] = searchRow.getContentDescription().toString()
-                        .contains("Tin nhắn chưa thể hiển thị"));
-                if (!previewReady[0]) SystemClock.sleep(25);
-            }
-            require(previewReady[0], "Search preview remained in its loading state.");
-            onMain(() -> {
-                require(homeRow.getParent() == home, "Preview completion removed the home row.");
-                require(homeRow.getContentDescription().toString().contains("Chưa có tin nhắn"),
-                        "Search preview completion changed the home preview.");
-            });
-            report.putString("stream", "PASS: matching cached chat; independent rows; repeated search; "
-                    + "no match; clear search; home restoration; asynchronous search preview.\n");
+            onMain(this::checkChatListAndPreview);
+            report.putString("stream", "PASS: chat list search, cached row restoration and unavailable preview.\n");
             finish(Activity.RESULT_OK, report);
         } catch (Throwable failure) {
             report.putString("stream", "FAIL: " + failure + "\n");
@@ -168,75 +177,45 @@ public final class GlobalSearchRegressionInstrumentation extends Instrumentation
         }
     }
 
-    private void checkViewOwnership() throws Exception {
-        Models.Conversation conversation = conversation(null);
-        cache(conversation);
+    private void checkChatListAndPreview() throws Exception {
         home = new LinearLayout(activity);
-        results = new LinearLayout(activity);
-        Object binding = invoke("conversationRow", new Class<?>[] {Models.Conversation.class}, conversation);
-        homeRow = (View) field(binding, "row");
-        home.addView(homeRow);
+        result = new TextView(activity);
+        result.setLayoutParams(new LinearLayout.LayoutParams(-1, -2));
+        Models.Conversation conversation = conversation(1, null);
+        render(conversation, "kiểm thử");
+        require(home.getChildCount() == 1, "The matching chat is absent.");
+        View row = home.getChildAt(0);
+        require(row.hasOnClickListeners(), "The chat row cannot open its conversation.");
 
-        render("kiểm thử");
-        searchRow = resultRow();
-        require(searchRow != homeRow, "Search reused the home row instance.");
-        require(homeRow.getParent() == home, "Search removed the row from the home list.");
-        require(searchRow.hasOnClickListeners(), "Search row cannot open its conversation.");
-        require(searchRow.getContentDescription().equals(homeRow.getContentDescription()),
-                "Search row lost its conversation title or preview.");
+        render(conversation, "KIỂM THỬ");
+        require(home.getChildCount() == 1 && home.getChildAt(0) == row,
+                "Case-insensitive search did not reuse the matching chat row.");
+        render(conversation, "không có đoạn chat này");
+        require(home.getChildCount() == 0, "A nonmatching chat remained in the results.");
+        render(conversation, "");
+        require(home.getChildCount() == 1 && home.getChildAt(0) == row,
+                "Clearing the query did not restore the cached chat row.");
 
-        View firstSearchRow = searchRow;
-        results.removeAllViews();
-        render("KIỂM THỬ");
-        searchRow = resultRow();
-        require(searchRow != firstSearchRow, "Repeated search reused a row in a detached container.");
-        require(homeRow.getParent() == home, "Repeated search changed the home list.");
-
-        results.removeAllViews();
-        render("không có đoạn chat này");
-        require(results.getChildCount() == 0, "A nonmatching chat remained in the results.");
-        invoke("renderGlobalUserSearch", new Class<?>[] {String.class, LinearLayout.class, boolean.class},
-                "", results, false);
-        require(homeRow.getParent() == home, "Clearing search removed the home row.");
-        invoke("renderConversationList", new Class<?>[] {LinearLayout.class, TextView.class,
-                List.class, String.class}, home, new TextView(activity), List.of(conversation), "");
-        require(home.getChildCount() == 1 && home.getChildAt(0) == homeRow,
-                "Returning to home did not restore its cached conversation row.");
+        Models.WireMessage latest = new Models.WireMessage(UUID.randomUUID(), UUID.randomUUID(),
+                UUID.randomUUID(), UUID.randomUUID(), 2, UUID.randomUUID(), "TEXT",
+                "unavailable-nonce", "unavailable-ciphertext", "", List.of());
+        render(conversation(2, latest), "");
+        String description = row.getContentDescription().toString();
+        require(description.contains("Tin nhắn chưa thể hiển thị") && !description.contains(latest.ciphertext),
+                "The unavailable preview displayed an invalid payload.");
+        render(conversation(3, null), "");
+        require(!row.getContentDescription().toString().contains("Tin nhắn chưa thể hiển thị"),
+                "Rebinding a newer sequence retained the prior preview.");
     }
 
-    private void startPreviewCheck() throws Exception {
-        Models.WireMessage latest = new Models.WireMessage(
-                UUID.fromString("00000000-0000-0000-0000-000000000002"),
-                UUID.fromString("00000000-0000-0000-0000-000000000003"),
-                UUID.fromString("00000000-0000-0000-0000-000000000004"),
-                null, 1, 1, (short) 1, "TEXT", "invalid", "invalid", "", null, List.of());
-        cache(conversation(latest));
-        results.removeAllViews();
-        render("tiếng Việt");
-        searchRow = resultRow();
+    private Models.Conversation conversation(long sequence, Models.WireMessage latest) {
+        return new Models.Conversation(conversationId, "DIRECT", title, null, null, "ACTIVE",
+                true, false, List.of(), Map.of(), sequence, latest);
     }
 
-    private Models.Conversation conversation(Models.WireMessage latest) {
-        return new Models.Conversation(conversationId, "DIRECT", title, null, 1, "ACTIVE",
-                true, false, List.of(), Map.of(), latest);
-    }
-
-    private void cache(Models.Conversation conversation) throws Exception {
-        setField("cachedGlobalSearchConversations", List.of(conversation));
-        setField("cachedGlobalSearchFriends", List.of());
-        setField("cachedGlobalSearchIncomingFriends", List.of());
-    }
-
-    private void render(String query) throws Exception {
-        invoke("renderCachedGlobalSearchResults", new Class<?>[] {String.class, LinearLayout.class},
-                query, results);
-    }
-
-    private View resultRow() {
-        require(results.getChildCount() == 1, "Expected one cached results section.");
-        LinearLayout section = (LinearLayout) results.getChildAt(0);
-        require(section.getChildCount() == 2, "Expected a heading and one conversation row.");
-        return section.getChildAt(1);
+    private void render(Models.Conversation conversation, String query) throws Exception {
+        invoke("renderConversationList", new Class<?>[] {LinearLayout.class, TextView.class, List.class, String.class},
+                home, result, List.of(conversation), query);
     }
 
     private Object invoke(String name, Class<?>[] parameterTypes, Object... arguments) throws Exception {
@@ -249,18 +228,6 @@ public final class GlobalSearchRegressionInstrumentation extends Instrumentation
             if (cause instanceof Exception) throw (Exception) cause;
             throw failure;
         }
-    }
-
-    private Object field(Object target, String name) throws Exception {
-        Field field = target.getClass().getDeclaredField(name);
-        field.setAccessible(true);
-        return field.get(target);
-    }
-
-    private void setField(String name, Object value) throws Exception {
-        Field field = MainActivity.class.getDeclaredField(name);
-        field.setAccessible(true);
-        field.set(activity, value);
     }
 
     private void onMain(CheckedAction action) throws Exception {

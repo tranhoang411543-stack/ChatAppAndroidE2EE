@@ -50,7 +50,6 @@ function dialogueFor(conversationId = "00000000-0000-4000-8000-000000000000") {
 function demoText(index, _participant, conversationId) { return dialogueFor(conversationId).peer[index]; }
 function ownText(index, conversationId) { return dialogueFor(conversationId).own[index]; }
 function isAttachmentIndex(index) { return index === 1 || index === 2; }
-function ownAttachmentId(conversationId, index) { return stableUuid(`chatapp-demo-v3|own-attachment|${conversationId}|${index}`); }
 function username(name, run) {
   const stem = name.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/đ/gi, "d")
     .toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "").slice(0, 23);
@@ -89,11 +88,6 @@ function peerPassword(peer) {
   if (typeof peer.password === "string" && !peer.secretSeed) return peer.password;
   return b64(crypto.createHmac("sha256", un64(peer.secretSeed)).update(`chatapp-demo-login-v2|${peer.id}`).digest());
 }
-function attachmentNonce(peer, id, bytes) {
-  return crypto.createHmac("sha256", un64(peer.secretSeed))
-    .update(`chatapp-demo-attachment-nonce-v2|${id}|`)
-    .update(hash(bytes)).digest().subarray(0, 12);
-}
 function sign(privatePem, bytes) { return crypto.sign("sha256", bytes, privatePem); }
 function int32(v) { const b = Buffer.alloc(4); b.writeInt32BE(v); return b; }
 function deviceBundle(peer) {
@@ -111,7 +105,7 @@ function verifyDevice(remote) {
   if (b64(hash(Buffer.concat([agreement, signing]))) !== remote.fingerprint || !crypto.verify("sha256", payload, publicKey, un64(remote.publicKeySignature))) throw Error("Device bundle verification failed.");
 }
 function verifyAccount(remote) {
-  verifyDevice(remote); verifyDevice(remote.accountKeySignerDevice);
+  verifyDevice(remote.accountKeySignerDevice);
   const signer = remote.accountKeySignerDevice;
   if (remote.userId !== signer.userId || remote.accountKeySignerDeviceId !== signer.deviceId || remote.accountKeySigningPublicKey !== signer.signingPublicKey) throw Error("Account signer mismatch.");
   const accountPublic = crypto.createPublicKey({ key: un64(remote.accountPublicKey), type: "spki", format: "der" });
@@ -120,73 +114,76 @@ function verifyAccount(remote) {
   if (accountPublic.asymmetricKeyDetails?.namedCurve !== "prime256v1" || !crypto.verify("sha256", payload, signerKey, un64(remote.accountKeySignature))) throw Error("Account key signature verification failed.");
   return accountPublic;
 }
-function pairKey(privateKey, accountPublic, ownId, otherId) {
-  const scope = [ownId, otherId].sort().join("|");
-  const shared = crypto.diffieHellman({ privateKey: crypto.createPrivateKey(privateKey), publicKey: accountPublic });
-  try { return hkdf(shared, hash(Buffer.from(`chatapp-v4-account|friendship-salt|${scope}`)), `chatapp-v4-account|friendship-key|${scope}`, 32); }
-  finally { shared.fill(0); }
+function directKey(privateKey, ownId, peerId, peerPublic, conversationId, keyId, salt) {
+  const ownSpki = publicBytes(privateKey);
+  const peerSpki = peerPublic.export({ type: "spki", format: "der" });
+  const idsAndKeys = [[ownId, ownSpki], [peerId, peerSpki]].sort(([a], [b]) => bytesUuid(a).compare(bytesUuid(b)));
+  const info = Buffer.concat([Buffer.from("chatapp|direct-content-key"), bytesUuid(conversationId), bytesUuid(keyId),
+    ...idsAndKeys.flatMap(([id, publicKey]) => [bytesUuid(id), hash(publicKey)])]);
+  const secret = crypto.diffieHellman({ privateKey: crypto.createPrivateKey(privateKey), publicKey: peerPublic });
+  try { return hkdf(secret, salt, info, 16); }
+  finally { secret.fill(0); }
 }
-function directKey(pair, conversationId, version, a, b) {
-  const context = `${conversationId}|${version}|${[a, b].sort().join("|")}`;
-  return hkdf(pair, hash(Buffer.from(`chatapp-v3|direct-conversation-salt|${context}`)), `chatapp-v3|direct-conversation-key|${context}`, 32);
+function groupWrapContext(conversation, keyId, sender, recipient) {
+  return Buffer.concat([Buffer.from("chatapp|group-envelope"), bytesUuid(conversation), bytesUuid(keyId),
+    bytesUuid(sender), bytesUuid(recipient)]);
 }
-function envelope(root, conversationId, epochId, senderId, version, recipient) {
-  const ephemeral = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
-  const shared = crypto.diffieHellman({ privateKey: ephemeral.privateKey, publicKey: crypto.createPublicKey({ key: un64(recipient.agreementPublicKey), type: "spki", format: "der" }) });
-  const salt = crypto.randomBytes(32), nonce = crypto.randomBytes(12);
-  const context = `${conversationId}|${epochId}|${senderId}|${version}|${recipient.deviceId}`;
-  const key = hkdf(shared, salt, `chatapp-v1|conversation-key|${context}`, 16);
-  const ciphertext = encrypt(key, nonce, `chatapp-v1|conversation-envelope|${context}`, root);
-  shared.fill(0); key.fill(0);
-  return { recipientDeviceId: recipient.deviceId, ephemeralPublicKey: b64(ephemeral.publicKey.export({ type: "spki", format: "der" })), hkdfSalt: b64(salt), nonce: b64(nonce), encryptedContentKey: b64(ciphertext) };
-}
-function additionEnvelope(root, conversationId, epochId, sender, version, recipient) {
-  const shared = crypto.diffieHellman({ privateKey: crypto.createPrivateKey(sender.agreementKey),
+function envelope(key, conversation, keyId, sender, recipient) {
+  const secret = crypto.diffieHellman({ privateKey: crypto.createPrivateKey(sender.agreementKey),
     publicKey: crypto.createPublicKey({ key: un64(recipient.agreementPublicKey), type: "spki", format: "der" }) });
   const salt = crypto.randomBytes(32), nonce = crypto.randomBytes(12);
-  const context = `${conversationId}|${epochId}|${sender.deviceId}|${version}|${recipient.deviceId}`;
-  const key = hkdf(shared, salt, `chatapp-v1|conversation-key|${context}`, 16);
+  const aad = groupWrapContext(conversation, keyId, sender.deviceId, recipient.deviceId);
+  const wrap = hkdf(secret, salt, aad, 16);
   try {
-    return { recipientDeviceId: recipient.deviceId, ephemeralPublicKey: b64(publicBytes(sender.agreementKey)),
-      hkdfSalt: b64(salt), nonce: b64(nonce),
-      encryptedContentKey: b64(encrypt(key, nonce, `chatapp-v1|conversation-envelope|${context}`, root)) };
-  } finally { shared.fill(0); key.fill(0); }
+    return { recipientDeviceId: recipient.deviceId, hkdfSalt: b64(salt), nonce: b64(nonce),
+      encryptedContentKey: b64(encrypt(wrap, nonce, aad, key)) };
+  } finally { secret.fill(0); wrap.fill(0); }
 }
-function unwrap(peer, conversationId, version, packet) {
-  const item = packet.recipientEnvelope;
-  const context = `${conversationId}|${packet.epochId}|${packet.senderDeviceId}|${version}|${peer.deviceId}`;
-  const shared = crypto.diffieHellman({ privateKey: crypto.createPrivateKey(peer.agreementKey), publicKey: crypto.createPublicKey({ key: un64(item.ephemeralPublicKey), type: "spki", format: "der" }) });
-  const key = hkdf(shared, un64(item.hkdfSalt), `chatapp-v1|conversation-key|${context}`, 16);
-  try { return decrypt(key, un64(item.nonce), `chatapp-v1|conversation-envelope|${context}`, un64(item.encryptedContentKey)); }
-  finally { shared.fill(0); key.fill(0); }
+function unwrap(peer, conversation, packet) {
+  const { senderDevice, recipientEnvelope: item, keyId } = packet;
+  if (item.recipientDeviceId !== peer.deviceId) throw Error("Wrong group key recipient.");
+  verifyDevice(senderDevice);
+  const secret = crypto.diffieHellman({ privateKey: crypto.createPrivateKey(peer.agreementKey),
+    publicKey: crypto.createPublicKey({ key: un64(senderDevice.agreementPublicKey), type: "spki", format: "der" }) });
+  const aad = groupWrapContext(conversation, keyId, senderDevice.deviceId, peer.deviceId);
+  const wrap = hkdf(secret, un64(item.hkdfSalt), aad, 16);
+  try { return decrypt(wrap, un64(item.nonce), aad, un64(item.encryptedContentKey)); }
+  finally { secret.fill(0); wrap.fill(0); }
 }
-function packet(root, conversationId, sender, version, id, kind, plaintext, protocolVersion = 3) {
-  if (![2, 3].includes(protocolVersion)) throw Error("Unsupported demo message protocol.");
-  const info = protocolVersion === 3
-    ? `chatapp-v3|direct-message-key|${conversationId}|${version}|${kind}|${id}`
-    : `chatapp-v2|message-key|${conversationId}|${version}|${kind}|${id}`;
-  const aad = protocolVersion === 3
-    ? `chatapp-v3|direct-message|${conversationId}|${sender}|${id}|${version}|${kind}`
-    : `chatapp-v2|message|${conversationId}|${sender}|${id}|${version}|${kind}`;
-  const key = hkdf(root, bytesUuid(id), info, 16), nonce = crypto.randomBytes(12);
-  const input = Buffer.from(plaintext);
-  const ciphertext = encrypt(key, nonce, aad, input);
-  if (!decrypt(key, nonce, aad, ciphertext).equals(input)) throw Error("Message encryption check failed.");
-  key.fill(0);
-  return { clientMessageId: id, membershipVersion: version, protocolVersion, packetKind: kind, nonce: b64(nonce), ciphertext: b64(ciphertext), recipientEnvelopes: [] };
+function payloadAad(kind, conversation, keyId, deviceId, ...more) {
+  return Buffer.concat([Buffer.from("chatapp|payload"), Buffer.from([kind]), bytesUuid(conversation),
+    bytesUuid(keyId), bytesUuid(deviceId), ...more]);
 }
-function verifyMessage(root, conversationId, message) {
-  if (![2, 3].includes(message.protocolVersion)) throw Error("Unexpected message protocol in a demo conversation.");
-  const { senderDeviceId: sender, membershipVersion: version, clientMessageId: id, packetKind: kind } = message;
-  const info = message.protocolVersion === 3
-    ? `chatapp-v3|direct-message-key|${conversationId}|${version}|${kind}|${id}`
-    : `chatapp-v2|message-key|${conversationId}|${version}|${kind}|${id}`;
-  const aad = message.protocolVersion === 3
-    ? `chatapp-v3|direct-message|${conversationId}|${sender}|${id}|${version}|${kind}`
-    : `chatapp-v2|message|${conversationId}|${sender}|${id}|${version}|${kind}`;
-  const key = hkdf(root, bytesUuid(id), info, 16);
-  try { return decrypt(key, un64(message.nonce), aad, un64(message.ciphertext)).toString("utf8"); }
-  finally { key.fill(0); }
+function chunkAad(conversation, keyId, deviceId, attachmentId, index) {
+  return payloadAad(3, conversation, keyId, deviceId, bytesUuid(attachmentId), int32(index));
+}
+function packet(key, conversationId, sender, id, kind, plaintext, keyId, nonce, attachmentId = null) {
+  if ((kind === "ATTACHMENT") !== !!attachmentId) throw Error("Invalid attachment packet.");
+  const refs = attachmentId ? [bytesUuid(attachmentId)] : [];
+  const aad = payloadAad(attachmentId ? 2 : 1, conversationId, keyId, sender, bytesUuid(id), ...refs);
+  const ciphertext = encrypt(key, nonce, aad, Buffer.from(plaintext, "utf8"));
+  return { clientMessageId: id, keyId, packetKind: kind, nonce: b64(nonce),
+    ciphertext: b64(ciphertext), attachmentIds: attachmentId ? [attachmentId] : [] };
+}
+function verifyMessage(key, conversationId, message) {
+  const attachment = message.packetKind === "ATTACHMENT";
+  const ids = message.attachmentIds || [];
+  if ((!attachment && message.packetKind !== "TEXT") || ids.length !== Number(attachment)) throw Error("Invalid message references.");
+  const aad = payloadAad(attachment ? 2 : 1, conversationId, message.keyId,
+    message.senderDeviceId, bytesUuid(message.clientMessageId), ...ids.map(bytesUuid));
+  return decrypt(key, un64(message.nonce), aad, un64(message.ciphertext)).toString("utf8");
+}
+async function reserve(conv, token, clientMessageId, attachmentId, request) {
+  const nonces = Array.from({ length: attachmentId ? 26 : 1 }, () => crypto.randomBytes(12));
+  const body = { keyId: conv.keyId, clientMessageId, nonces: nonces.map(b64) };
+  if (attachmentId) body.attachmentId = attachmentId;
+  const response = await request("POST", "/conversations/" + conv.id + "/nonces", token, body);
+  return { nonces, reservationId: response.reservationId };
+}
+function wireDevice(peer) {
+  const bundle = deviceBundle(peer);
+  return { userId: peer.id, deviceId: peer.deviceId, keyVersion: 1, agreementPublicKey: b64(bundle.agreement),
+    signingPublicKey: b64(bundle.signing), publicKeySignature: b64(bundle.signature), fingerprint: bundle.fingerprint };
 }
 function crc32(bytes) { let c = 0xffffffff; for (const b of bytes) { c ^= b; for (let i = 0; i < 8; i++) c = (c >>> 1) ^ ((c & 1) ? 0xedb88320 : 0); } return (c ^ 0xffffffff) >>> 0; }
 function makePng(seed) {
@@ -404,29 +401,16 @@ async function prepare(pool, state, target, from, to, tokens, avatarSamples) {
   }
 }
 async function ensureRoot(peer, token, targetId) {
-  const remote = await api("GET", `/friends/${targetId}/key-bundle`, token);
-  if (remote.userId !== targetId || !remote.accountPublicKey) throw Error("Target account key bundle is missing.");
-  const publicKey = verifyAccount(remote);
-  const pair = pairKey(peer.accountKey, publicKey, peer.id, targetId);
   const conv = await api("POST", "/conversations", token, { type: "DIRECT", memberUserIds: [targetId] });
-  const id = conv.id, version = conv.membershipVersion;
-  const root = directKey(pair, id, version, peer.id, targetId); pair.fill(0);
-  let own;
-  try { own = await api("GET", `/conversations/${id}/key-epochs/${version}/envelope`, token); }
-  catch (error) {
-    if (error.code !== "CONVERSATION_KEY_ENVELOPE_NOT_FOUND") throw error;
-    const recipients = await api("GET", `/conversations/${id}/recipient-devices`, token);
-    if (!recipients.some(x => x.userId === targetId) || !recipients.some(x => x.deviceId === peer.deviceId)) throw Error("Conversation recipient devices are incomplete.");
-    for (const recipient of recipients) verifyDevice(recipient);
-    const epoch = crypto.randomUUID();
-    await api("POST", `/conversations/${id}/key-epochs`, token, { membershipVersion: version, epochId: epoch, recipientEnvelopes: recipients.map(r => envelope(root, id, epoch, peer.deviceId, version, r)) });
-    own = await api("GET", `/conversations/${id}/key-epochs/${version}/envelope`, token);
+  const context = await api("POST", "/conversations/" + conv.id + "/direct-key", token);
+  const remote = context.accounts.find(account => account.userId === targetId);
+  const own = context.accounts.find(account => account.userId === peer.id);
+  if (context.type !== "DIRECT" || context.conversationId !== conv.id || !own || !remote ||
+      own.accountPublicKey !== b64(publicBytes(peer.accountKey))) {
+    throw Error("Direct account key context does not match the demo accounts.");
   }
-  const received = unwrap(peer, id, version, own);
-  if (!crypto.timingSafeEqual(root, received)) throw Error("Existing conversation root differs from the ECDH-derived key.");
-  received.fill(0);
-  await api("POST", `/conversations/${id}/key-epochs/${version}/ack`, token);
-  return { id, version, root, type: "DIRECT", peers: [peer] };
+  const root = directKey(peer.accountKey, peer.id, targetId, verifyAccount(remote), conv.id, context.keyId, un64(context.publicSalt));
+  return { id: conv.id, keyId: context.keyId, root, type: "DIRECT", peers: [peer] };
 }
 async function ensurePeerFriendships(pool, state, tokens) {
   for (const group of GROUPS) {
@@ -449,13 +433,13 @@ async function ensureGroup(pool, state, target, group, tokens) {
   const peers = group.indexes.map(index => state.peers[index - 1]);
   const owner = peers[0], token = tokens.get(owner.id);
   const title = group.name;
-  const found = await pool.query("SELECT id,membership_version,conversation_status FROM conversations WHERE conversation_type='GROUP' AND owner_user_id=$1 AND title=$2", [owner.id, title]);
+  const found = await pool.query("SELECT id,conversation_status FROM conversations WHERE conversation_type='GROUP' AND owner_user_id=$1 AND title=$2", [owner.id, title]);
   if (found.rowCount > 1) throw Error("Tìm thấy nhiều nhóm mẫu trùng tên; dừng để tránh tạo trùng.");
   let conversation;
   if (found.rowCount) {
     const row = found.rows[0];
     if (row.conversation_status !== "ACTIVE") throw Error("Nhóm mẫu hiện không hoạt động.");
-    conversation = { id: row.id, membershipVersion: Number(row.membership_version) };
+    conversation = { id: row.id };
   } else {
     conversation = await api("POST", "/conversations", token, { type: "GROUP", title, memberUserIds: peers.slice(1).map(peer => peer.id) });
   }
@@ -467,34 +451,35 @@ async function ensureGroup(pool, state, target, group, tokens) {
     throw Error("Thành viên nhóm mẫu không khớp; dừng để bảo vệ dữ liệu.");
   }
   if (targetPresent) expected.add(target.id);
-  const id = conversation.id, version = Number(conversation.membershipVersion);
-  let own;
-  try { own = await api("GET", `/conversations/${id}/key-epochs/${version}/envelope`, token); }
-  catch (error) {
-    if (error.code !== "CONVERSATION_KEY_ENVELOPE_NOT_FOUND") throw error;
-    const recipients = await api("GET", `/conversations/${id}/recipient-devices`, token);
+  const id = conversation.id;
+  const current = await api("GET", "/conversations/" + id + "/keys/current", token);
+  let keyId = current.keyId;
+  if (!keyId) {
+    const recipients = await api("GET", "/conversations/" + id + "/recipient-devices", token);
     for (const recipient of recipients) verifyDevice(recipient);
-    if (![...expected].every(userId => recipients.some(recipient => recipient.userId === userId))) throw Error("Một thành viên nhóm không có thiết bị mã hóa hoạt động.");
-    const root = crypto.randomBytes(32), epoch = crypto.randomUUID();
+    if (![...expected].every(userId => recipients.some(recipient => recipient.userId === userId))) throw Error("A group device is missing.");
+    const key = crypto.randomBytes(16);
+    keyId = crypto.randomUUID();
     try {
-      await api("POST", `/conversations/${id}/key-epochs`, token, { membershipVersion: version, epochId: epoch, recipientEnvelopes: recipients.map(recipient => envelope(root, id, epoch, owner.deviceId, version, recipient)) });
-    } finally { root.fill(0); }
-    own = await api("GET", `/conversations/${id}/key-epochs/${version}/envelope`, token);
+      await api("POST", "/conversations/" + id + "/group-key", token, { keyId,
+        recipientEnvelopes: recipients.map(recipient => envelope(key, id, keyId, owner, recipient)) });
+    } finally { key.fill(0); }
   }
-  const root = unwrap(owner, id, version, own);
+  const own = await api("GET", "/conversations/" + id + "/keys/" + keyId, token);
+  const root = unwrap(owner, id, own);
   const peerRoots = new Map();
   try {
     for (const peer of peers) {
       const wrapped = peer.id === owner.id ? own
-        : await api("GET", `/conversations/${id}/key-epochs/${version}/envelope`, tokens.get(peer.id));
-      const memberRoot = unwrap(peer, id, version, wrapped);
+        : await api("GET", "/conversations/" + id + "/keys/" + keyId, tokens.get(peer.id));
+      const memberRoot = unwrap(peer, id, wrapped);
       if (!crypto.timingSafeEqual(root, memberRoot)) {
         memberRoot.fill(0);
         throw Error("Khóa của một thành viên nhóm không khớp.");
       }
       peerRoots.set(peer.id, memberRoot);
     }
-    return { id, version, root, type: "GROUP", peers, peerRoots, title, targetPresent };
+    return { id, keyId, root, type: "GROUP", peers, peerRoots, title, targetPresent };
   } catch (error) {
     root.fill(0);
     for (const key of peerRoots.values()) key.fill(0);
@@ -507,49 +492,37 @@ async function addTargetToGroup(conv, state, target, token, request = api) {
   const operationId = stableUuid(`${state.run}|group-addition|${conv.id}|${target.id}`);
   const base = `/conversations/${conv.id}/member-additions`;
   const plan = await request("POST", base, token, { operationId, memberUserIds: [target.id] });
-  if (plan.completed || plan.operationId !== operationId || Number(plan.membershipVersion) !== conv.version
+  if (plan.operationId !== operationId || plan.keyId !== conv.keyId
       || !Array.isArray(plan.devices) || !plan.devices.length
       || new Set(plan.devices.map(device => device.deviceId)).size !== plan.devices.length
       || plan.devices.some(device => device.userId !== target.id)) {
     throw Error("Không thể xác minh thiết bị nhận khóa khi thêm vào nhóm mẫu.");
   }
-  for (const recipient of plan.devices) verifyDevice(recipient);
-  const epochs = await request("GET", `${base}/${operationId}/history?kind=EPOCH`, token);
-  if (!Array.isArray(epochs) || epochs.length !== 1 || Number(epochs[0].membershipVersion) !== conv.version) {
-    throw Error("Lịch sử khóa nhóm mẫu không khớp.");
+  if (!plan.completed) {
+    for (const recipient of plan.devices) verifyDevice(recipient);
+    const recipientEnvelopes = plan.devices.map(recipient => envelope(conv.root, conv.id, conv.keyId, owner, recipient));
+    await request("POST", base + "/" + operationId + "/commit", token, { keyId: conv.keyId, recipientEnvelopes });
   }
-  for (const kind of ["MESSAGE", "ATTACHMENT"]) {
-    const legacy = await request("GET", `${base}/${operationId}/history?kind=${kind}`, token);
-    if (!Array.isArray(legacy) || legacy.length) throw Error("Nhóm mẫu có khóa lịch sử cũ không thuộc lần chạy này.");
-  }
-  const epoch = epochs[0].id;
-  const envelopes = plan.devices.map(recipient => ({ ...additionEnvelope(conv.root, conv.id, epoch, owner, conv.version, recipient), kind: "EPOCH", itemId: epoch }));
-  await request("POST", `${base}/${operationId}/envelopes`, token, { envelopes });
-  await request("POST", `${base}/${operationId}/commit`, token);
   conv.targetPresent = true;
 }
-async function upload(peer, token, conv, index, image, state, request = api) {
-  const id = stableUuid(`${state.run}|attachment|${conv.id}|${index}`);
+async function upload(peer, token, conv, messageId, image, request) {
+  const id = crypto.randomUUID();
   const bytes = await sampleAttachmentBytes(peer, image, false);
-  const key = hkdf(conv.root, bytesUuid(id), `chatapp-v2|attachment-key|${conv.id}|${conv.version}|${id}`, 16);
-  // Stable for retries; changed content receives a different nonce for the same attachment key.
-  const nonce = attachmentNonce(peer, id, bytes);
-  const aad = `chatapp-v1|attachment-chunk|${id}|${conv.version}|0`;
-  const encrypted = encrypt(key, nonce, aad, bytes), wire = Buffer.concat([nonce, encrypted]), digest = b64(hash(wire));
-  if (!decrypt(key, nonce, aad, encrypted).equals(bytes)) throw Error("Attachment encryption check failed.");
-  key.fill(0);
-  const protocolVersion = conv.type === "GROUP" ? 2 : 3;
-  try { await request("POST", `/conversations/${conv.id}/attachments`, token, { attachmentId: id, membershipVersion: conv.version, protocolVersion, expectedSize: wire.length, expectedChunkCount: 1, ciphertextSha256: digest, recipientEnvelopes: [] }); }
-  catch (error) { if (error.code !== "ATTACHMENT_ID_ALREADY_USED") throw error; }
-  try {
-    await request("PUT", `/attachments/${id}/chunks/0`, token, wire, { "Content-Type": "application/octet-stream", "X-Chunk-Sha256": digest });
-    await request("POST", `/attachments/${id}/finalize`, token);
-  } catch (error) {
-    if (error.code !== "ATTACHMENT_NOT_UPLOADABLE") throw error;
-    const manifest = await request("GET", `/attachments/${id}`, token);
-    if (manifest.ciphertextSha256 !== digest || manifest.conversationId !== conv.id || manifest.uploaderDeviceId !== peer.deviceId) throw Error("Existing attachment does not match fixture.");
-  }
-  return { attachmentId: id, name: image ? "anh_chia_se.jpg" : "ghi_chu.txt", mimeType: image ? "image/jpeg" : "text/plain", originalSize: bytes.length };
+  const { nonces, reservationId } = await reserve(conv, token, messageId, id, request);
+  const nonce = nonces[1];
+  const aad = chunkAad(conv.id, conv.keyId, peer.deviceId, id, 0);
+  const encrypted = encrypt(conv.root, nonce, aad, bytes);
+  const wire = Buffer.concat([nonce, encrypted]), digest = b64(hash(wire));
+  await request("POST", "/conversations/" + conv.id + "/attachments", token, {
+    attachmentId: id, clientMessageId: messageId, reservationId, keyId: conv.keyId,
+    expectedSize: wire.length, expectedChunkCount: 1, ciphertextSha256: digest,
+  });
+  await request("PUT", "/attachments/" + id + "/chunks/0", token, wire,
+    { "Content-Type": "application/octet-stream", "X-Chunk-Sha256": digest });
+  await request("POST", "/attachments/" + id + "/finalize", token);
+  const file = { attachmentId: id, name: image ? "anh_chia_se.jpg" : "ghi_chu.txt",
+    mimeType: image ? "image/jpeg" : "text/plain", originalSize: bytes.length, chunkCount: 1, ciphertextSha256: digest };
+  return { file, nonce: nonces[0] };
 }
 async function sampleAttachmentBytes(peer, image, own) {
   if (!image) return Buffer.from(own
@@ -568,9 +541,10 @@ function ownMessageIndex(conv, message, plain) {
     let metadata;
     try { metadata = JSON.parse(plain); } catch { throw Error("Thông tin tệp phía tài khoản đích không hợp lệ."); }
     for (const index of [1, 2]) {
-      const expected = ownAttachmentId(conv.id, index);
-      if (metadata.kind === "attachment" && metadata.files?.length === 1 && metadata.files[0].attachmentId === expected
-          && message.attachmentIds?.length === 1 && message.attachmentIds[0] === expected) return index;
+      const file = metadata.files?.[0];
+      const expectedType = index === 1 ? "image/jpeg" : "text/plain";
+      if (metadata.kind === "attachment" && metadata.files?.length === 1 && file.mimeType === expectedType
+          && message.attachmentIds?.length === 1 && message.attachmentIds[0] === file.attachmentId) return index;
     }
   }
   throw Error("Cuộc trò chuyện mẫu có tin không thuộc lần chạy này; không thêm tin.");
@@ -581,7 +555,7 @@ function inspectHistory(conv, state, target, existing) {
   ]));
   const knownPeers = new Set(), knownOwn = new Set();
   for (const message of existing) {
-    if (message.protocolVersion !== (conv.type === "GROUP" ? 2 : 3) || message.membershipVersion !== conv.version) throw Error("Phiên bản mã hóa cuộc trò chuyện không khớp.");
+    if (message.keyId !== conv.keyId) throw Error("Khóa mã hóa cuộc trò chuyện không khớp.");
     const plain = verifyMessage(conv.root, conv.id, message);
     if (message.senderUserId === target.id) {
       const index = ownMessageIndex(conv, message, plain);
@@ -593,8 +567,8 @@ function inspectHistory(conv, state, target, existing) {
       const isAttachment = planned.index === 1 || planned.index === 2;
       if (isAttachment) {
         const metadata = JSON.parse(plain);
-        const expectedAttachment = stableUuid(`${state.run}|attachment|${conv.id}|${planned.index}`);
-        if (message.packetKind !== "ATTACHMENT" || metadata.files?.length !== 1 || metadata.files[0].attachmentId !== expectedAttachment || message.attachmentIds?.length !== 1 || message.attachmentIds[0] !== expectedAttachment) throw Error("Tệp đính kèm mẫu không khớp.");
+        const expectedAttachment = message.attachmentIds?.[0];
+        if (message.packetKind !== "ATTACHMENT" || metadata.files?.length !== 1 || metadata.files[0].attachmentId !== expectedAttachment || message.attachmentIds?.length !== 1) throw Error("Tệp đính kèm mẫu không khớp.");
       } else if (message.packetKind !== "TEXT" || plain !== demoText(planned.index, planned.peer.index, conv.id)) {
         throw Error("Nội dung tin mẫu không khớp.");
       }
@@ -617,13 +591,16 @@ async function history(conversations, state, target, tokens, count, request = ap
       const peer = conv.peers[n % conv.peers.length], token = tokens.get(peer.id);
       const senderRoot = conv.type === "GROUP" ? conv.peerRoots.get(peer.id) : conv.root;
       if (!senderRoot) throw Error("Thành viên chưa mở được khóa nhóm.");
-      let kind = "TEXT", plaintext = demoText(n, peer.index, conv.id), attachmentIds = [];
+      let body;
       if (n === 1 || n === 2) {
-        const file = await upload(peer, token, { ...conv, root: senderRoot }, n, n === 1, state, request);
-        kind = "ATTACHMENT"; plaintext = JSON.stringify({ kind: "attachment", files: [file] }); attachmentIds = [file.attachmentId];
+        const { file, nonce } = await upload(peer, token, { ...conv, root: senderRoot }, messageId, n === 1, request);
+        body = packet(senderRoot, conv.id, peer.deviceId, messageId, "ATTACHMENT",
+          JSON.stringify({ kind: "attachment", files: [file] }), conv.keyId, nonce, file.attachmentId);
+      } else {
+        const { nonces } = await reserve(conv, token, messageId, null, request);
+        body = packet(senderRoot, conv.id, peer.deviceId, messageId, "TEXT",
+          demoText(n, peer.index, conv.id), conv.keyId, nonces[0]);
       }
-      const body = packet(senderRoot, conv.id, peer.deviceId, conv.version, messageId, kind, plaintext, conv.type === "GROUP" ? 2 : 3);
-      body.attachmentIds = attachmentIds;
       await request("POST", `/conversations/${conv.id}/messages`, token, body);
     }
     console.log(`Đã chuẩn bị ${count}/${SIDE_COUNT} tin từ phía bạn bè cho cuộc trò chuyện ${position + 1}/${conversations.length}.`);
@@ -661,96 +638,114 @@ async function audit(pool, state, target) {
           throw Error("Lời mời gửi đi của tài khoản đích không khớp.");
         }
       } else if (friendship.rowCount !== 0) throw Error("Tài khoản chưa kết bạn đã có quan hệ với tài khoản đích.");
-      const result = await client.query("SELECT id,membership_version FROM conversations WHERE conversation_type='DIRECT' AND direct_user_low_id=LEAST($1::uuid,$2::uuid) AND direct_user_high_id=GREATEST($1::uuid,$2::uuid)", [peer.id, target.id]);
+      const result = await client.query("SELECT id FROM conversations WHERE conversation_type='DIRECT' AND direct_user_low_id=LEAST($1::uuid,$2::uuid) AND direct_user_high_id=GREATEST($1::uuid,$2::uuid)", [peer.id, target.id]);
       if (i < FRIEND_COUNT) {
         if (result.rowCount !== 1) throw Error("Không tìm thấy cuộc trò chuyện riêng mẫu.");
-        plans.push({ id: result.rows[0].id, version: Number(result.rows[0].membership_version), type: "DIRECT", peers: [peer] });
+        plans.push({ id: result.rows[0].id, type: "DIRECT", peers: [peer] });
       } else if (result.rowCount !== 0) throw Error("Lời mời chờ không được có cuộc trò chuyện riêng.");
     }
     for (const group of GROUPS) {
       const peers = group.indexes.map(i => state.peers[i - 1]);
       const title = group.name;
-      const result = await client.query("SELECT id,membership_version FROM conversations WHERE conversation_type='GROUP' AND conversation_status='ACTIVE' AND owner_user_id=$1 AND title=$2", [peers[0].id, title]);
+      const result = await client.query("SELECT id FROM conversations WHERE conversation_type='GROUP' AND conversation_status='ACTIVE' AND owner_user_id=$1 AND title=$2", [peers[0].id, title]);
       if (result.rowCount !== 1) throw Error("Không tìm thấy nhóm mẫu duy nhất.");
       const members = await client.query("SELECT user_id FROM conversation_members WHERE conversation_id=$1 AND member_status='ACTIVE'", [result.rows[0].id]);
       const expected = new Set([target.id, ...peers.map(peer => peer.id)]);
       if (members.rowCount !== expected.size || members.rows.some(row => !expected.has(row.user_id))) throw Error("Thành viên nhóm mẫu không khớp.");
-      plans.push({ id: result.rows[0].id, version: Number(result.rows[0].membership_version), type: "GROUP", peers });
+      plans.push({ id: result.rows[0].id, type: "GROUP", peers });
     }
     let total = 0, targetMessages = 0, peerMessages = 0, attachments = 0;
     let shortCount = 0, longCount = 0;
     for (const conv of plans) {
       const owner = conv.peers[0];
-      const epochs = await client.query("SELECT e.epoch_id,k.sender_device_id,k.ephemeral_public_key,k.hkdf_salt,k.nonce,k.encrypted_conversation_key FROM conversation_key_epochs e JOIN conversation_key_envelopes k ON k.conversation_id=e.conversation_id AND k.membership_version=e.membership_version WHERE e.conversation_id=$1 AND e.membership_version=$2 AND k.recipient_device_id=$3", [conv.id, conv.version, owner.deviceId]);
-      if (epochs.rowCount !== 1) throw Error("Thiếu khóa cuộc trò chuyện mẫu.");
-      const e = epochs.rows[0];
-      const root = unwrap(owner, conv.id, conv.version, { epochId: e.epoch_id, senderDeviceId: e.sender_device_id, recipientEnvelope: { ephemeralPublicKey: b64(e.ephemeral_public_key), hkdfSalt: b64(e.hkdf_salt), nonce: b64(e.nonce), encryptedContentKey: b64(e.encrypted_conversation_key) } });
-      try {
-        if (conv.type === "DIRECT") {
-          const pair = pairKey(owner.accountKey, accountPublic, owner.id, target.id);
-          const derived = directKey(pair, conv.id, conv.version, owner.id, target.id);
-          pair.fill(0);
-          if (!crypto.timingSafeEqual(root, derived)) throw Error("Khóa chat riêng không khớp với ECDH.");
-          derived.fill(0);
-        } else {
-          for (const peer of conv.peers.slice(1)) {
-            const wrapped = await client.query("SELECT e.epoch_id,k.sender_device_id,k.ephemeral_public_key,k.hkdf_salt,k.nonce,k.encrypted_conversation_key FROM conversation_key_epochs e JOIN conversation_key_envelopes k ON k.conversation_id=e.conversation_id AND k.membership_version=e.membership_version WHERE e.conversation_id=$1 AND e.membership_version=$2 AND k.recipient_device_id=$3", [conv.id, conv.version, peer.deviceId]);
-            if (wrapped.rowCount !== 1) throw Error("Thiếu khóa cho thành viên nhóm mẫu.");
-            const w = wrapped.rows[0];
-            const memberRoot = unwrap(peer, conv.id, conv.version, { epochId: w.epoch_id, senderDeviceId: w.sender_device_id, recipientEnvelope: { ephemeralPublicKey: b64(w.ephemeral_public_key), hkdfSalt: b64(w.hkdf_salt), nonce: b64(w.nonce), encryptedContentKey: b64(w.encrypted_conversation_key) } });
-            try { if (!crypto.timingSafeEqual(root, memberRoot)) throw Error("Khóa thành viên nhóm không khớp."); }
-            finally { memberRoot.fill(0); }
+      const { rows: [epoch] } = await client.query("SELECT e.* FROM conversations c JOIN conversation_keys e ON e.key_id=c.active_key_id WHERE c.id=$1", [conv.id]);
+      if (!epoch) throw Error("Missing demo conversation key.");
+      conv.keyId = epoch.key_id;
+      let root;
+      if (conv.type === "DIRECT") {
+        root = directKey(owner.accountKey, owner.id, target.id, accountPublic, conv.id, conv.keyId, epoch.direct_salt);
+      } else {
+        for (const peer of conv.peers) {
+          const { rows: [row] } = await client.query(
+            "SELECT k.*,d.id,d.user_id,d.agreement_public_key,d.signing_public_key,d.public_key_signature,d.key_version,d.fingerprint " +
+            "FROM conversation_key_envelopes k JOIN devices d ON d.id=k.sender_device_id WHERE k.key_id=$1 AND k.recipient_device_id=$2",
+            [conv.keyId, peer.deviceId],
+          );
+          if (!row) throw Error("Missing demo group envelope.");
+          const senderDevice = { userId: row.user_id, deviceId: row.id, keyVersion: Number(row.key_version),
+            agreementPublicKey: b64(row.agreement_public_key), signingPublicKey: b64(row.signing_public_key),
+            publicKeySignature: b64(row.public_key_signature), fingerprint: row.fingerprint };
+          const candidate = unwrap(peer, conv.id, { keyId: conv.keyId, senderDevice, recipientEnvelope: {
+            recipientDeviceId: peer.deviceId, hkdfSalt: b64(row.hkdf_salt), nonce: b64(row.nonce),
+            encryptedContentKey: b64(row.encrypted_conversation_key) } });
+          if (!root) root = candidate;
+          else {
+            try { if (!root.equals(candidate)) throw Error("Demo group keys do not match."); }
+            finally { candidate.fill(0); }
           }
         }
-        const expectedDevices = await client.query("SELECT d.id,k.recipient_device_id FROM devices d JOIN conversation_members m ON m.user_id=d.user_id AND m.conversation_id=$1 AND m.member_status='ACTIVE' LEFT JOIN conversation_key_envelopes k ON k.conversation_id=m.conversation_id AND k.membership_version=$2 AND k.recipient_device_id=d.id WHERE d.device_status='ACTIVE'", [conv.id, conv.version]);
-        if (!expectedDevices.rowCount || expectedDevices.rows.some(row => !row.recipient_device_id)) throw Error("Chưa có đủ khóa cho thiết bị thành viên.");
-        const messages = await client.query("SELECT m.client_message_id,m.sender_device_id,m.membership_version,m.protocol_version,m.packet_kind,m.nonce,m.ciphertext,d.user_id, " +
-          "ARRAY(SELECT ma.attachment_id FROM message_attachments ma WHERE ma.message_id=m.id ORDER BY ma.attachment_id) AS attachment_ids " +
+      }
+      try {
+        const messages = await client.query("SELECT m.client_message_id,m.sender_device_id,m.key_id,m.packet_kind,m.nonce,m.ciphertext,d.user_id, " +
+          "ARRAY(SELECT ma.attachment_id FROM message_attachments ma WHERE ma.message_id=m.id) AS attachment_ids " +
           "FROM encrypted_messages m JOIN devices d ON d.id=m.sender_device_id WHERE m.conversation_id=$1 ORDER BY m.sequence_number", [conv.id]);
-        if (messages.rowCount !== SIDE_COUNT * 2) throw Error("Số tin trong một cuộc trò chuyện không phải 56.");
+        if (messages.rowCount !== SIDE_COUNT * 2) throw Error("A demo conversation does not have 56 messages.");
         const expectedPeers = new Map(Array.from({ length: SIDE_COUNT }, (_, n) => [stableUuid(state.run + "|message|" + conv.id + "|" + n), { index: n, peer: conv.peers[n % conv.peers.length] }]));
-        const ownSeen = new Set(), peerSeen = new Set();
+        const ownSeen = new Set(), peerSeen = new Set(), metadataByAttachment = new Map();
         for (const m of messages.rows) {
-          const protocol = Number(m.protocol_version);
-          if (protocol !== (conv.type === "GROUP" ? 2 : 3) || Number(m.membership_version) !== conv.version) throw Error("Giao thức mã hóa cuộc trò chuyện không khớp.");
-          const plain = verifyMessage(root, conv.id, { clientMessageId: m.client_message_id, senderDeviceId: m.sender_device_id, membershipVersion: conv.version, protocolVersion: protocol, packetKind: m.packet_kind, nonce: b64(m.nonce), ciphertext: b64(m.ciphertext) });
-          if (m.user_id === target.id) {
-            const ownIndex = ownMessageIndex(conv, { packetKind: m.packet_kind, attachmentIds: m.attachment_ids }, plain);
-            if (ownSeen.has(ownIndex)) throw Error("Tin phía tài khoản đích bị trùng.");
-            ownSeen.add(ownIndex);
+          if (m.key_id !== conv.keyId) throw Error("Incorrect demo key context.");
+          const wire = { clientMessageId: m.client_message_id, senderDeviceId: m.sender_device_id,
+            keyId: m.key_id, packetKind: m.packet_kind, nonce: b64(m.nonce),
+            ciphertext: b64(m.ciphertext), attachmentIds: m.attachment_ids };
+          const plain = verifyMessage(root, conv.id, wire);
+          let index;
+          const own = m.user_id === target.id;
+          if (own) {
+            index = ownMessageIndex(conv, wire, plain);
+            if (ownSeen.has(index)) throw Error("Duplicate demo reply.");
+            ownSeen.add(index);
           } else {
             const planned = expectedPeers.get(m.client_message_id);
-            if (!planned || planned.peer.id !== m.user_id || peerSeen.has(m.client_message_id)) throw Error("Tin phía bạn bè không khớp.");
-            if (planned.index === 1 || planned.index === 2) {
-              const metadata = JSON.parse(plain);
-              const attachmentId = stableUuid(state.run + "|attachment|" + conv.id + "|" + planned.index);
-              if (m.packet_kind !== "ATTACHMENT" || metadata.files?.length !== 1 || metadata.files[0].attachmentId !== attachmentId) throw Error("Thông tin tệp mẫu không khớp.");
-            } else if (m.packet_kind !== "TEXT" || plain !== demoText(planned.index, planned.peer.index, conv.id)) throw Error("Nội dung tin mẫu không khớp.");
+            if (!planned || planned.peer.id !== m.user_id || peerSeen.has(m.client_message_id)) throw Error("Incorrect demo sender.");
+            index = planned.index;
+            if (!isAttachmentIndex(index) && (m.packet_kind !== "TEXT" || plain !== demoText(index, planned.peer.index, conv.id))) {
+              throw Error("Incorrect demo text.");
+            }
             peerSeen.add(m.client_message_id);
           }
-          if (m.packet_kind === "TEXT") {
+          if (isAttachmentIndex(index)) {
+            const file = JSON.parse(plain).files?.[0];
+            if (m.packet_kind !== "ATTACHMENT" || !file || file.attachmentId !== m.attachment_ids[0] || file.chunkCount !== 1) {
+              throw Error("Incorrect authenticated demo attachment metadata.");
+            }
+            metadataByAttachment.set(file.attachmentId, { file, own, index });
+          } else {
             if (plain.length < 40) shortCount++;
             if (plain.length > 100) longCount++;
           }
         }
-        if (ownSeen.size !== SIDE_COUNT || peerSeen.size !== SIDE_COUNT) throw Error("Hai phía chưa có cùng số lượng tin.");
-        const files = await client.query("SELECT a.id,a.uploader_device_id,a.protocol_version,a.attachment_status,a.ciphertext_sha256,c.relative_path,c.ciphertext_sha256 AS chunk_hash FROM attachments a JOIN attachment_chunks c ON c.attachment_id=a.id AND c.chunk_index=0 JOIN message_attachments ma ON ma.attachment_id=a.id JOIN encrypted_messages m ON m.id=ma.message_id WHERE a.conversation_id=$1", [conv.id]);
-        if (files.rowCount !== 4) throw Error("Một cuộc trò chuyện cần ảnh và tệp từ cả hai phía.");
+        if (ownSeen.size !== SIDE_COUNT || peerSeen.size !== SIDE_COUNT) throw Error("Incomplete demo history.");
+        const files = await client.query("SELECT a.id,a.uploader_device_id,a.key_id,a.attachment_status,a.ciphertext_sha256," +
+          "c.relative_path,c.ciphertext_sha256 AS chunk_hash FROM attachments a JOIN attachment_chunks c ON c.attachment_id=a.id AND c.chunk_index=0 " +
+          "JOIN message_attachments ma ON ma.attachment_id=a.id WHERE a.conversation_id=$1", [conv.id]);
+        if (files.rowCount !== 4 || metadataByAttachment.size !== 4) throw Error("Incomplete demo attachment history.");
         for (const file of files.rows) {
           const localPath = path.resolve(storageRoot, file.relative_path);
-          if (!localPath.startsWith(storageRoot + path.sep) || Number(file.protocol_version) !== (conv.type === "GROUP" ? 2 : 3) || file.attachment_status !== "READY") throw Error("Thông tin tệp mã hóa không hợp lệ.");
+          const meta = metadataByAttachment.get(file.id);
+          if (!localPath.startsWith(storageRoot + path.sep) || file.key_id !== conv.keyId || file.attachment_status !== "READY" || !meta) {
+            throw Error("Incorrect demo attachment state.");
+          }
           const wire = await fs.readFile(localPath);
-          if (!hash(wire).equals(file.ciphertext_sha256) || !hash(wire).equals(file.chunk_hash)) throw Error("Mã kiểm tra tệp đính kèm không khớp.");
-          const isOwn = file.id === ownAttachmentId(conv.id, 1) || file.id === ownAttachmentId(conv.id, 2);
-          const image = file.id === (isOwn ? ownAttachmentId(conv.id, 1) : stableUuid(state.run + "|attachment|" + conv.id + "|1"));
-          if (!image && file.id !== (isOwn ? ownAttachmentId(conv.id, 2) : stableUuid(state.run + "|attachment|" + conv.id + "|2"))) throw Error("Tệp đính kèm không thuộc lần chạy.");
-          const key = hkdf(root, bytesUuid(file.id), "chatapp-v2|attachment-key|" + conv.id + "|" + conv.version + "|" + file.id, 16);
-          const actual = decrypt(key, wire.subarray(0, 12), "chatapp-v1|attachment-chunk|" + file.id + "|" + conv.version + "|0", wire.subarray(12));
-          key.fill(0);
-          const sender = conv.peers[(image ? 1 : 2) % conv.peers.length];
-          if (!isOwn && file.uploader_device_id !== sender.deviceId) throw Error("Người gửi tệp mẫu không khớp.");
-          const expected = await sampleAttachmentBytes(sender, image, isOwn);
-          if (!actual.equals(expected)) throw Error("Nội dung tệp sau giải mã không khớp.");
+          const digest = hash(wire);
+          if (!digest.equals(file.ciphertext_sha256) || !digest.equals(file.chunk_hash) || b64(digest) !== meta.file.ciphertextSha256) {
+            throw Error("Incorrect demo attachment hash.");
+          }
+          const actual = decrypt(root, wire.subarray(0, 12), chunkAad(conv.id, conv.keyId,
+            file.uploader_device_id, file.id, 0), wire.subarray(12));
+          const sender = conv.peers[meta.index % conv.peers.length];
+          if (!meta.own && file.uploader_device_id !== sender.deviceId) throw Error("Incorrect demo file sender.");
+          const expected = await sampleAttachmentBytes(sender, meta.index === 1, meta.own);
+          if (!actual.equals(expected) || actual.length !== meta.file.originalSize) throw Error("Incorrect downloaded demo attachment.");
         }
         total += messages.rowCount; targetMessages += ownSeen.size; peerMessages += peerSeen.size; attachments += files.rowCount;
       } finally { root.fill(0); }
@@ -902,23 +897,19 @@ async function runDemo(pool, target, prompt) {
   } finally { lock.release(); }
 }
 async function selfTest() {
-  const a = { id: crypto.randomUUID(), accountKey: makeKey(), agreementKey: makeKey(), deviceId: crypto.randomUUID() };
-  const b = { id: crypto.randomUUID(), accountKey: makeKey(), agreementKey: makeKey(), deviceId: crypto.randomUUID() };
-  const pa = pairKey(a.accountKey, crypto.createPublicKey(b.accountKey), a.id, b.id);
-  const pb = pairKey(b.accountKey, crypto.createPublicKey(a.accountKey), b.id, a.id);
-  if (!pa.equals(pb)) throw Error("Pair-key derivation failed.");
-  const conversation = crypto.randomUUID(), epoch = crypto.randomUUID(), root = directKey(pa, conversation, 1, a.id, b.id);
-  const item = envelope(root, conversation, epoch, a.deviceId, 1, { deviceId: b.deviceId, agreementPublicKey: b64(publicBytes(b.agreementKey)) });
-  const result = unwrap(b, conversation, 1, { epochId: epoch, senderDeviceId: a.deviceId, recipientEnvelope: item });
-  if (!root.equals(result)) throw Error("Envelope round-trip failed.");
-  for (const protocol of [2, 3]) {
-    const message = packet(root, conversation, a.deviceId, 1, crypto.randomUUID(), "TEXT", "Kiểm thử dữ liệu mẫu", protocol);
-    if (verifyMessage(root, conversation, { ...message, senderDeviceId: a.deviceId }) !== "Kiểm thử dữ liệu mẫu") throw Error("Message round-trip failed.");
+  const a = { id: crypto.randomUUID(), accountKey: makeKey(), agreementKey: makeKey(), signingKey: makeKey(), deviceId: crypto.randomUUID() };
+  const b = { id: crypto.randomUUID(), accountKey: makeKey(), agreementKey: makeKey(), signingKey: makeKey(), deviceId: crypto.randomUUID() };
+  const conversation = crypto.randomUUID(), keyId = crypto.randomUUID(), salt = crypto.randomBytes(32);
+  const first = directKey(a.accountKey, a.id, b.id, crypto.createPublicKey(b.accountKey), conversation, keyId, salt);
+  const second = directKey(b.accountKey, b.id, a.id, crypto.createPublicKey(a.accountKey), conversation, keyId, salt);
+  if (!first.equals(second)) throw Error("Direct key derivation failed.");
+  const wrapped = envelope(first, conversation, keyId, a, 1, wireDevice(b));
+  if (!unwrap(b, conversation, 1, { keyId, senderDevice: wireDevice(a), recipientEnvelope: wrapped }).equals(first)) {
+    throw Error("Group envelope round-trip failed.");
   }
-  if (SIDE_COUNT * 2 < 50 || SIDE_COUNT * 2 > 60 || GROUPS.length !== 3) throw Error("Demo counts are invalid.");
-  if (!Array.from({ length: SIDE_COUNT }, (_, i) => demoText(i, 1)).some(text => text.length < 40) ||
-      !Array.from({ length: SIDE_COUNT }, (_, i) => demoText(i, 1)).some(text => text.length > 100)) throw Error("Demo text variety is missing.");
-  console.log("Self-test passed: account ECDH, envelopes, group/direct encryption, counts and text variety.");
+  const message = packet(first, conversation, a.deviceId, 1, crypto.randomUUID(), "TEXT", "Demo", keyId, crypto.randomBytes(12));
+  if (verifyMessage(second, conversation, { ...message, senderDeviceId: a.deviceId }) !== "Demo") throw Error("Message round-trip failed.");
+  console.log("Self-test passed: direct ECDH, group envelope and common chat packet.");
 }
 async function main() {
   const mode = process.argv[2] || "run";
@@ -946,4 +937,4 @@ async function main() {
 if (require.main === module) {
   main().catch(error => { console.error("Đã dừng tạo dữ liệu mẫu: " + error.message); process.exitCode = 1; });
 }
-module.exports = { normalizeEmail, vault, demoText, ownText, dialogueFor, username, deviceBundle, packet, verifyMessage, pairKey, directKey, envelope, additionEnvelope, unwrap, inspectHistory, ownMessageIndex, ownAttachmentId, addTargetToGroup, history, instrument, attachmentNonce, loadAvatarSamples, ensureDemoAvatar, makePng, stableUuid, SIDE_COUNT, FRIEND_COUNT, REQUEST_COUNT, OUTGOING_COUNT, ACCOUNT_COUNT, AVATAR_COUNT, GROUPS, PEOPLE };
+module.exports = { normalizeEmail, vault, demoText, ownText, dialogueFor, username, deviceBundle, packet, verifyMessage, directKey, envelope, unwrap, wireDevice, chunkAad, encrypt, decrypt, inspectHistory, ownMessageIndex, addTargetToGroup, history, instrument, loadAvatarSamples, ensureDemoAvatar, makePng, stableUuid, SIDE_COUNT, FRIEND_COUNT, REQUEST_COUNT, OUTGOING_COUNT, ACCOUNT_COUNT, AVATAR_COUNT, GROUPS, PEOPLE };

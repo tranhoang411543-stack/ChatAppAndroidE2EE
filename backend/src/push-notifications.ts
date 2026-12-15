@@ -305,8 +305,9 @@ export class PushNotificationService implements OnModuleInit, OnModuleDestroy {
         "JOIN devices d ON d.id = p.device_id AND d.user_id = p.user_id " +
         "WHERE p.device_id = $1 AND p.user_id = $2 AND d.device_status = 'ACTIVE' AND EXISTS (" +
         "SELECT 1 FROM auth_sessions s WHERE s.user_id = p.user_id AND s.device_id = p.device_id " +
-        "AND s.revoked_at IS NULL AND s.refresh_expires_at > now())",
-        [row.device_id, row.user_id],
+        "AND s.revoked_at IS NULL AND s.refresh_expires_at > now()) AND EXISTS (" +
+        "SELECT 1 FROM conversation_members m WHERE m.conversation_id=$3 AND m.user_id=p.user_id AND m.member_status='ACTIVE')",
+        [row.device_id, row.user_id, row.payload.conversationId],
       );
       if (!tokenResult.rows[0]) {
         await this.failOutboxRow(row.id, leaseToken, "TOKEN_UNAVAILABLE");
