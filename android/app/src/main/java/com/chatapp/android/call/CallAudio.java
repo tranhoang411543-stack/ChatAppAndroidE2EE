@@ -8,13 +8,19 @@ import android.media.AudioManager;
 import android.media.Ringtone;
 import android.media.RingtoneManager;
 
+import java.util.function.Consumer;
+
 final class CallAudio implements AutoCloseable {
+    enum RouteResult { APPLIED, NO_OUTPUT, REJECTED }
+
     private final AudioManager audio;
     private final AudioFocusRequest focus;
     private final int previousMode;
-    private boolean speakerSelected;
+    private final AudioManager.OnCommunicationDeviceChangedListener routeListener;
+    private int lastNonSpeakerId = -1;
+    private boolean routeRequested;
 
-    CallAudio(Context context) {
+    CallAudio(Context context, Consumer<Boolean> onSpeakerChanged) {
         audio = context.getSystemService(AudioManager.class);
         previousMode = audio.getMode();
         if (previousMode == AudioManager.MODE_IN_CALL || previousMode == AudioManager.MODE_RINGTONE) {
@@ -28,27 +34,52 @@ final class CallAudio implements AutoCloseable {
         if (audio.requestAudioFocus(focus) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
             throw new IllegalStateException("Cannot acquire call audio focus.");
         }
+        routeListener = device -> {
+            rememberNonSpeaker(device);
+            onSpeakerChanged.accept(isSpeaker(device));
+        };
         try {
             audio.setMode(AudioManager.MODE_IN_COMMUNICATION);
+            audio.addOnCommunicationDeviceChangedListener(context.getMainExecutor(), routeListener);
         } catch (RuntimeException error) {
-            audio.abandonAudioFocusRequest(focus);
+            restoreAudioModeAndFocus();
             throw error;
         }
     }
 
-    boolean setSpeaker(boolean enabled) {
-        if (!enabled) {
-            if (speakerSelected) audio.clearCommunicationDevice();
-            speakerSelected = false;
-            return true;
-        }
+    RouteResult setSpeaker(boolean enabled) {
+        rememberNonSpeaker(audio.getCommunicationDevice());
+        AudioDeviceInfo route = findRoute(enabled);
+        if (route == null) return RouteResult.NO_OUTPUT;
+        if (!audio.setCommunicationDevice(route)) return RouteResult.REJECTED;
+        routeRequested = true;
+        return RouteResult.APPLIED;
+    }
+
+    boolean isSpeakerActive() {
+        return isSpeaker(audio.getCommunicationDevice());
+    }
+
+    private AudioDeviceInfo findRoute(boolean speaker) {
+        AudioDeviceInfo fallback = null;
         for (AudioDeviceInfo device : audio.getAvailableCommunicationDevices()) {
-            if (device.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER && audio.setCommunicationDevice(device)) {
-                speakerSelected = true;
-                return true;
+            if (speaker) {
+                if (device.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) return device;
+            } else if (!isSpeaker(device)) {
+                if (device.getId() == lastNonSpeakerId) return device;
+                if (fallback == null || device.getType() == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) fallback = device;
             }
         }
-        return false;
+        return fallback;
+    }
+
+    private void rememberNonSpeaker(AudioDeviceInfo device) {
+        if (device != null && !isSpeaker(device)) lastNonSpeakerId = device.getId();
+    }
+
+    private static boolean isSpeaker(AudioDeviceInfo device) {
+        return device != null && (device.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                || device.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE);
     }
 
     static Ringtone ring(Context context) {
@@ -63,8 +94,19 @@ final class CallAudio implements AutoCloseable {
     }
 
     @Override public void close() {
-        if (speakerSelected) audio.clearCommunicationDevice();
-        if (audio.getMode() == AudioManager.MODE_IN_COMMUNICATION) audio.setMode(previousMode);
-        audio.abandonAudioFocusRequest(focus);
+        try {
+            audio.removeOnCommunicationDeviceChangedListener(routeListener);
+            if (routeRequested) audio.clearCommunicationDevice();
+        } finally {
+            restoreAudioModeAndFocus();
+        }
+    }
+
+    private void restoreAudioModeAndFocus() {
+        try {
+            if (audio.getMode() == AudioManager.MODE_IN_COMMUNICATION) audio.setMode(previousMode);
+        } finally {
+            audio.abandonAudioFocusRequest(focus);
+        }
     }
 }

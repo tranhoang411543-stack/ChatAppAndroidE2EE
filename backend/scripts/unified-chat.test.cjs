@@ -541,10 +541,13 @@ test("message interactions preserve history and scope repeated reactions and rec
     const chat = new ConversationService(db, {
       publishMessage() {}, publishMessageReaction(...event) { reactionEvents.push(event); },
       publishMessageRecall(...event) { recallEvents.push(event); },
+      publishConversationSettingsChanged() {},
     }, { enqueueNewMessage: async () => {} });
 
     for (const [index, { id, keyId, messageId, oldCiphertext }] of chats.entries()) {
       const unrelated = chats[1 - index].messageId;
+      const summary = async actor => (await chat.list(actor)).find(conversation => conversation.id === id);
+      assert.equal((await summary(b)).unreadCount, 0, "existing history starts at the migration read cursor");
       const [old] = await chat.latestMessages(b, id, 1);
       assert.equal(old.id, messageId);
       assert.equal(old.ciphertext, encoded(oldCiphertext));
@@ -560,6 +563,20 @@ test("message interactions preserve history and scope repeated reactions and rec
       await assert.rejects(chat.send(b, id, { ...reply, contextNonce: nonce }), protocolError("CHAT_NONCE_NOT_RESERVED"));
       const saved = await chat.send(b, id, reply);
       assert.deepEqual(await chat.send(b, id, reply), saved);
+      assert.equal((await summary(a)).unreadCount, 1);
+      assert.equal((await summary(b)).unreadCount, 0, "the sender must not count their own message");
+      await assert.rejects(chat.updateSettings(outsider, id, { readThroughSequence: saved.sequenceNumber }),
+        protocolError("CONVERSATION_ACCESS_DENIED"));
+      await chat.updateSettings(a, id, { notificationsMuted: true });
+      assert.equal((await summary(a)).unreadCount, 1, "muting must not clear unread messages");
+      if (index === 0) {
+        const read = await chat.updateSettings(a, id, { readThroughSequence: saved.sequenceNumber + 10 });
+        assert.equal(read.readThroughSequence, saved.sequenceNumber, "a read cannot include future messages");
+        const stale = await chat.updateSettings(a, id, { readThroughSequence: 1 });
+        assert.equal(stale.readThroughSequence, saved.sequenceNumber, "a delayed read cannot move the cursor backward");
+        assert.equal((await summary(a)).unreadCount, 0);
+        assert.equal((await summary(b)).settings.readThroughSequence, 1, "reading must be private to the member");
+      }
       await assert.rejects(chat.send(b, id, { ...reply, contextCiphertext: encoded(crypto.randomBytes(50)) }),
         protocolError("CLIENT_MESSAGE_ID_REUSED"));
       const [, received] = await chat.latestMessages(a, id, 2);
@@ -623,6 +640,7 @@ test("message interactions preserve history and scope repeated reactions and rec
       await assert.rejects(chat.recall(a, id, unrelated), protocolError("MESSAGE_NOT_FOUND"));
       const recalledReply = await chat.recall(b, id, saved.id);
       assert.deepEqual(await chat.recall(b, id, saved.id), recalledReply);
+      assert.equal((await summary(a)).unreadCount, 0, "recalled replies must not count as unread");
       const recalledOriginal = await chat.recall(a, id, messageId);
       assert.deepEqual(await chat.recallsAfter(b, id, 0), [recalledReply, recalledOriginal]);
       assert.deepEqual(await chat.recallsAfter(b, id, recalledReply.sequence), [recalledOriginal]);

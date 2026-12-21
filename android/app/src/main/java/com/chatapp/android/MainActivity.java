@@ -31,6 +31,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.IBinder;
 import android.os.PersistableBundle;
+import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.text.Editable;
 import android.text.InputFilter;
@@ -156,6 +157,7 @@ public final class MainActivity extends Activity {
     private static final long GLOBAL_SEARCH_DEBOUNCE_MS = 500L;
     private static final int MAX_GROUP_MEMBERS = 100;
     private static final int MAX_GROUP_INVITEES = MAX_GROUP_MEMBERS - 1;
+    private static final int UNREAD_BADGE_MAX_COUNT = 99;
     private static final String GROUP_LIMIT_MESSAGE = "Nhóm chỉ cho phép tối đa " + MAX_GROUP_MEMBERS + " thành viên";
     private static final int PICK_FILE = 201;
     private static final int PICK_CHAT_MEDIA = 202;
@@ -264,6 +266,7 @@ public final class MainActivity extends Activity {
     private final Map<LegacyVideoKey, LegacyVideoDownload> legacyVideoDownloads = new HashMap<>();
     private final Set<UUID> attachmentDownloadsInFlight = new HashSet<>();
     private final Map<UUID, MediaSave> mediaSaves = new HashMap<>();
+    private final Map<UUID, Runnable> savedVideoActions = new HashMap<>();
     private final LruCache<UUID, AttachmentPreview> attachmentPreviews = new LruCache<>(
             Math.max(2048, (int) (Runtime.getRuntime().maxMemory() / 1024 / 16))) {
         @Override
@@ -472,17 +475,22 @@ public final class MainActivity extends Activity {
         final HomeListAvatar marker;
         final TextView title;
         final TextView preview;
+        final ImageView muteIndicator;
+        final TextView unreadBadge;
         String previewMessageKey;
         String resolvedPreviewMessageKey;
         long previewSequence;
         long previewGeneration;
         boolean previewRequestPending;
 
-        HomeConversationRowBinding(LinearLayout row, HomeListAvatar marker, TextView title, TextView preview) {
+        HomeConversationRowBinding(LinearLayout row, HomeListAvatar marker, TextView title, TextView preview,
+                ImageView muteIndicator, TextView unreadBadge) {
             this.row = row;
             this.marker = marker;
             this.title = title;
             this.preview = preview;
+            this.muteIndicator = muteIndicator;
+            this.unreadBadge = unreadBadge;
         }
     }
     private final Map<String, HomeConversationRowBinding> homeConversationRows = new LinkedHashMap<>();
@@ -504,6 +512,7 @@ public final class MainActivity extends Activity {
     private boolean conversationOlderPageLoading;
     private long lastRenderedFirstSequence;
     private long lastRenderedLastSequence;
+    private long lastQueuedReadSequence;
     private int lastRenderedPendingCount;
     private Uri pendingCameraUri;
     private String pendingEmailVerification;
@@ -752,6 +761,12 @@ public final class MainActivity extends Activity {
             }
         }
         retryUnavailableAttachmentPreviews();
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) markVisibleConversationRead();
     }
 
     @Override
@@ -4114,7 +4129,32 @@ public final class MainActivity extends Activity {
         description.addView(title, Ui.matchWidthWrap());
         description.addView(detail, Ui.matchWidthWrap());
         row.addView(description, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        return new HomeConversationRowBinding(row, marker, title, detail);
+
+        ImageView muteIndicator = new ImageView(this);
+        muteIndicator.setImageResource(R.drawable.ic_notification_off);
+        muteIndicator.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout.LayoutParams muteParams = new LinearLayout.LayoutParams(Ui.dp(this, 24), Ui.dp(this, 24));
+        muteParams.setMarginStart(Ui.dp(this, 8));
+        row.addView(muteIndicator, muteParams);
+
+        TextView unreadBadge = Ui.muted(this, "");
+        unreadBadge.setTextColor(getColor(R.color.on_primary));
+        unreadBadge.setTextSize(12);
+        unreadBadge.setGravity(Gravity.CENTER);
+        unreadBadge.setSingleLine(true);
+        unreadBadge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        GradientDrawable badgeBackground = new GradientDrawable();
+        badgeBackground.setColor(getColor(R.color.primary));
+        badgeBackground.setShape(GradientDrawable.OVAL);
+        unreadBadge.setBackground(badgeBackground);
+        int labelWidth = (int) Math.ceil(unreadBadge.getPaint().measureText(UNREAD_BADGE_MAX_COUNT + "+"));
+        android.graphics.Paint.FontMetricsInt fontMetrics = unreadBadge.getPaint().getFontMetricsInt();
+        int labelHeight = fontMetrics.bottom - fontMetrics.top;
+        int badgeDiameter = Math.max(Ui.dp(this, 24), Math.max(labelWidth, labelHeight) + Ui.dp(this, 4));
+        LinearLayout.LayoutParams unreadParams = new LinearLayout.LayoutParams(badgeDiameter, badgeDiameter);
+        unreadParams.setMarginStart(Ui.dp(this, 8));
+        row.addView(unreadBadge, unreadParams);
+        return new HomeConversationRowBinding(row, marker, title, detail, muteIndicator, unreadBadge);
     }
 
     private void bindConversationRow(HomeConversationRowBinding binding, Models.Conversation conversation) {
@@ -4128,6 +4168,17 @@ public final class MainActivity extends Activity {
             bindPeerAvatar(binding.marker, peerUserId, conversationName);
         }
         binding.title.setText(conversationName);
+        boolean muted = conversation.settings.notificationsMuted();
+        long unread = conversation.unreadCount;
+        binding.muteIndicator.setVisibility(muted ? View.VISIBLE : View.GONE);
+        binding.unreadBadge.setVisibility(unread > 0 ? View.VISIBLE : View.GONE);
+        if (unread > 0) {
+            binding.unreadBadge.setText(unread > UNREAD_BADGE_MAX_COUNT ? UNREAD_BADGE_MAX_COUNT + "+" : Long.toString(unread));
+        }
+        String unreadState = unread > 0 ? unread + " tin chưa đọc" : null;
+        binding.row.setStateDescription(muted
+                ? unreadState == null ? "Đã tắt thông báo" : unreadState + ". Đã tắt thông báo"
+                : unreadState);
         binding.row.setOnClickListener(view -> showConversation(conversation));
 
         Models.WireMessage latest = conversation.latestMessage;
@@ -4224,22 +4275,25 @@ public final class MainActivity extends Activity {
             String plaintext = decryptChatPacket(conversation.id, latest, conversationKey);
             Models.AttachmentReference previewAttachment = "ATTACHMENT".equals(latest.packetKind)
                     ? attachmentMeta(plaintext, latest) : null;
-            boolean imagePreview = previewAttachment != null && isImageAttachment(previewAttachment);
-            summary = (imagePreview ? "Đã gửi một ảnh"
+            String mediaSummary = null;
+            if (previewAttachment != null) {
+                if (isVideoAttachment(previewAttachment)) {
+                    mediaSummary = "Đã gửi video";
+                } else if (isImageAttachment(previewAttachment)) {
+                    mediaSummary = "Đã gửi ảnh";
+                }
+            }
+            summary = (mediaSummary != null ? mediaSummary
                     : latestMessagePreviewText(latest, plaintext, previewAttachment))
                     .replace('\n', ' ').replace('\r', ' ').trim();
             if (summary.isEmpty()) summary = "Tin nhắn trống";
-            if (!imagePreview && "GROUP".equals(conversation.type)) {
-                String senderName = null;
-                if (session != null && session.userId().equals(latest.senderUserId)) {
-                    senderName = "Bạn";
-                } else if (latest.senderUserId != null) {
-                    senderName = conversation.memberDisplayNames.get(latest.senderUserId);
-                }
+            if (session != null && session.userId().equals(latest.senderUserId)) {
+                summary = "Bạn: " + summary;
+            } else if (mediaSummary == null && "GROUP".equals(conversation.type)) {
+                String senderName = latest.senderUserId == null
+                        ? null : conversation.memberDisplayNames.get(latest.senderUserId);
                 if (senderName == null || senderName.isBlank()) senderName = "Thành viên";
                 summary = senderName + ": " + summary;
-            } else if (!imagePreview && session != null && session.userId().equals(latest.senderUserId)) {
-                summary = "Bạn: " + summary;
             }
         } catch (Exception exception) {
             summary = "Tin nhắn chưa thể hiển thị";
@@ -4737,6 +4791,7 @@ public final class MainActivity extends Activity {
             refreshVisibleHomeData();
             return;
         }
+        chatRepository.retryConversationReads(accountId);
         chatRepository.syncAccount(accountId, new ChatRepository.Callback<>() {
             @Override
             public void onSuccess(Void ignored) {
@@ -4876,6 +4931,8 @@ public final class MainActivity extends Activity {
 
     private void removeConversationMessagesObserver() {
         conversationViewGeneration++;
+        lastQueuedReadSequence = 0;
+        savedVideoActions.clear();
         cancelConversationHistorySearch();
         clearReplyJump();
         if (messageActionsDialog != null) messageActionsDialog.dismiss();
@@ -8875,6 +8932,7 @@ public final class MainActivity extends Activity {
 
             @Override public void onScrollStateChanged(android.widget.AbsListView view, int state) {
                 scrollState = state;
+                if (state == SCROLL_STATE_IDLE) markVisibleConversationRead();
             }
 
             @Override public void onScroll(android.widget.AbsListView view, int firstVisibleItem,
@@ -8885,6 +8943,7 @@ public final class MainActivity extends Activity {
                     loadOlderConversationMessages(selectedConversation);
                 }
                 previousFirstVisible = firstVisibleItem;
+                if (scrollState == SCROLL_STATE_IDLE) markVisibleConversationRead();
             }
         });
 
@@ -9159,10 +9218,11 @@ public final class MainActivity extends Activity {
     private void showChatAttachmentChoices() {
         if (!requireNetworkForAction()) return;
         new AlertDialog.Builder(this)
-                .setItems(new CharSequence[] {"Chọn tệp", "Chọn ảnh hoặc video", "Chụp ảnh"}, (dialog, which) -> {
+                .setItems(new CharSequence[] {"Chọn tệp", "Chọn ảnh hoặc video", "Ảnh/video đã lưu", "Chụp ảnh"}, (dialog, which) -> {
                     if (!requireNetworkForAction()) return;
                     if (which == 0) openDocument("*/*", PICK_FILE);
                     else if (which == 1) openChatGallery();
+                    else if (which == 2) openSavedChatMedia();
                     else requestCamera();
                 })
                 .show();
@@ -10184,6 +10244,26 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void markVisibleConversationRead() {
+        ListView timeline = conversationTimelineView;
+        Models.Conversation conversation = selectedConversation;
+        String accountId = currentAccountId();
+        if (!activityResumed || !hasWindowFocus() || timeline == null || !timeline.isShown()
+                || conversation == null || accountId == null || conversationSearchActive
+                || conversationHistoryContextMode || conversationInitialScrollPending) return;
+
+        int lastVisible = Math.min(timeline.getLastVisiblePosition(), conversationTimelineRows.size() - 1);
+        for (int index = lastVisible; index >= Math.max(0, timeline.getFirstVisiblePosition()); index--) {
+            TimelineRow row = conversationTimelineRows.get(index);
+            if (row.dateHeader || row.message == null || row.message.pending) continue;
+            long sequence = row.message.wire.sequenceNumber;
+            if (sequence <= lastQueuedReadSequence) return;
+            lastQueuedReadSequence = sequence;
+            chatRepository.markConversationRead(accountId, conversation.id, sequence, networkAvailable);
+            return;
+        }
+    }
+
     private void renderConversationTimeline() {
         if (conversationTimelineView == null || conversationTimelineAdapter == null || conversationSearchActive) return;
         List<DecryptedMessage> timeline = visibleConversationMessages();
@@ -10514,12 +10594,6 @@ public final class MainActivity extends Activity {
             senderLabel.setMaxLines(1);
             senderLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
             bubble.addView(senderLabel, senderParams);
-        }
-        if (hasContext && context.forwarded()) {
-            TextView forwarded = Ui.muted(this, "Đã chuyển tiếp");
-            forwarded.setTextSize(12);
-            if (own && !media) forwarded.setTextColor(Color.argb(228, 255, 255, 255));
-            bubble.addView(forwarded, Ui.wrap());
         }
         View quotedMessageCard = null;
         if (hasContext && context.quote() != null) {
@@ -11212,6 +11286,7 @@ public final class MainActivity extends Activity {
     }
 
     private record ForwardDestination(String label, Models.Conversation conversation, Models.Friend friend) {}
+    private record ForwardPickerRow(String heading, ForwardDestination destination) {}
 
     private boolean canForwardMessage(DecryptedMessage message, Models.AttachmentReference attachment) {
         if (message.decryptionFailed) return false;
@@ -11309,8 +11384,9 @@ public final class MainActivity extends Activity {
         dialog.setTitle("Chuyển tiếp");
         dialog.setCanceledOnTouchOutside(false);
 
+        int pickerBackground = 0xFFF5F5F5;
         LinearLayout page = Ui.column(this, 0);
-        page.setBackgroundColor(getColor(R.color.surface));
+        page.setBackgroundColor(pickerBackground);
         page.setFocusableInTouchMode(true);
         LinearLayout header = Ui.row(this, 0);
         header.setBackgroundResource(R.drawable.bg_chat_toolbar);
@@ -11352,14 +11428,21 @@ public final class MainActivity extends Activity {
             hideSoftKeyboard(search);
             return true;
         });
+        LinearLayout searchArea = Ui.column(this, 0);
+        searchArea.setBackgroundColor(getColor(R.color.surface));
         LinearLayout.LayoutParams searchParams = Ui.matchWidthWrap();
-        searchParams.setMargins(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 8));
-        page.addView(search, searchParams);
+        searchParams.setMargins(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12));
+        searchArea.addView(search, searchParams);
+
+        View searchDivider = new View(this);
+        searchDivider.setBackgroundColor(getColor(R.color.chat_divider));
+        searchArea.addView(searchDivider, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 1)));
+        page.addView(searchArea, Ui.matchWidthWrap());
 
         FrameLayout listArea = new FrameLayout(this);
         ListView list = new ListView(this);
-        list.setDivider(new ColorDrawable(getColor(R.color.chat_divider)));
-        list.setDividerHeight(Ui.dp(this, 1));
+        list.setBackgroundColor(pickerBackground);
+        list.setDivider(null);
         list.setItemsCanFocus(true);
         listArea.addView(list, Ui.match());
         TextView empty = Ui.muted(this, "Chưa có bạn bè hoặc nhóm để chuyển tiếp.");
@@ -11372,11 +11455,15 @@ public final class MainActivity extends Activity {
         divider.setBackgroundColor(getColor(R.color.outline));
         page.addView(divider, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 1)));
         LinearLayout footer = Ui.column(this, 0);
+        footer.setBackgroundColor(getColor(R.color.surface));
         footer.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12));
         TextView preview = Ui.body(this, messagePreview);
-        preview.setBackgroundResource(R.drawable.bg_group_member_panel);
+        GradientDrawable previewBackground = new GradientDrawable();
+        previewBackground.setColor(0xFFF2F2F2);
+        previewBackground.setCornerRadius(Ui.dp(this, 8));
+        preview.setBackground(previewBackground);
         preview.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
-        preview.setMaxLines(3);
+        preview.setSingleLine(true);
         preview.setEllipsize(android.text.TextUtils.TruncateAt.END);
         preview.setContentDescription("Tin nhắn chuyển tiếp. " + messagePreview);
         footer.addView(preview, Ui.matchWidthWrap());
@@ -11386,13 +11473,13 @@ public final class MainActivity extends Activity {
         page.addView(footer, Ui.matchWidthWrap());
 
         Set<ForwardDestination> selected = new LinkedHashSet<>();
-        List<ForwardDestination> visible = new ArrayList<>(destinations);
         Map<ForwardDestination, String> searchKeys = new LinkedHashMap<>();
         for (ForwardDestination destination : destinations) {
             Models.Friend friend = destination.friend();
             String handle = friend == null || friend.handle == null ? "" : friend.handle;
             searchKeys.put(destination, forwardSearchKey(destination.label() + " " + handle));
         }
+        List<ForwardPickerRow> visible = forwardPickerRows(searchKeys, "");
         Runnable updateSelection = () -> {
             selectionCount.setText("Đã chọn " + selected.size());
             send.setEnabled(!selected.isEmpty());
@@ -11400,10 +11487,28 @@ public final class MainActivity extends Activity {
         };
         BaseAdapter adapter = new BaseAdapter() {
             @Override public int getCount() { return visible.size(); }
-            @Override public ForwardDestination getItem(int position) { return visible.get(position); }
+            @Override public ForwardPickerRow getItem(int position) { return visible.get(position); }
             @Override public long getItemId(int position) { return position; }
+            @Override public boolean areAllItemsEnabled() { return false; }
+            @Override public boolean isEnabled(int position) { return getItem(position).destination() != null; }
+            @Override public int getViewTypeCount() { return 2; }
+            @Override public int getItemViewType(int position) { return isEnabled(position) ? 0 : 1; }
             @Override public View getView(int position, View convertView, ViewGroup parent) {
-                ForwardDestination destination = getItem(position);
+                ForwardPickerRow item = getItem(position);
+                ForwardDestination destination = item.destination();
+                if (destination == null) {
+                    TextView sectionTitle = Ui.titleSmall(MainActivity.this, item.heading());
+                    sectionTitle.setTypeface(sectionTitle.getTypeface(), android.graphics.Typeface.BOLD);
+                    sectionTitle.setBackgroundColor(pickerBackground);
+                    sectionTitle.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+                    int inset = Ui.dp(MainActivity.this, 16);
+                    int verticalInset = Ui.dp(MainActivity.this, 8);
+                    sectionTitle.setPaddingRelative(inset, verticalInset, inset, verticalInset);
+                    sectionTitle.setLayoutParams(new android.widget.AbsListView.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                    sectionTitle.setAccessibilityHeading(true);
+                    return sectionTitle;
+                }
                 boolean checked = selected.contains(destination);
                 HomeListAvatar avatar = homeListAvatar(destination.label());
                 if (destination.friend() != null) {
@@ -11413,6 +11518,7 @@ public final class MainActivity extends Activity {
                 }
                 avatar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
                 LinearLayout row = recipientChoiceRow(destination.label(), avatar, checked);
+                row.setBackgroundResource(R.drawable.bg_forward_recipient_row);
                 row.setActivated(checked);
                 row.setContentDescription(destination.label());
                 row.setAccessibilityDelegate(new View.AccessibilityDelegate() {
@@ -11439,9 +11545,7 @@ public final class MainActivity extends Activity {
             @Override public void onTextChanged(CharSequence value, int start, int before, int count) {
                 String query = forwardSearchKey(value.toString());
                 visible.clear();
-                for (Map.Entry<ForwardDestination, String> entry : searchKeys.entrySet()) {
-                    if (entry.getValue().contains(query)) visible.add(entry.getKey());
-                }
+                visible.addAll(forwardPickerRows(searchKeys, query));
                 empty.setText(query.isEmpty() ? "Chưa có bạn bè hoặc nhóm để chuyển tiếp."
                         : "Không tìm thấy bạn bè hoặc nhóm phù hợp.");
                 adapter.notifyDataSetChanged();
@@ -11464,7 +11568,7 @@ public final class MainActivity extends Activity {
         });
         Window window = dialog.getWindow();
         if (window != null) {
-            window.setBackgroundDrawable(new ColorDrawable(getColor(R.color.surface)));
+            window.setBackgroundDrawable(new ColorDrawable(pickerBackground));
             window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
                     | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
         }
@@ -11473,6 +11577,21 @@ public final class MainActivity extends Activity {
         if (window != null) window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
         page.requestFocus();
         return dialog;
+    }
+
+    private List<ForwardPickerRow> forwardPickerRows(Map<ForwardDestination, String> searchKeys, String query) {
+        List<ForwardPickerRow> groups = new ArrayList<>();
+        List<ForwardPickerRow> friends = new ArrayList<>();
+        for (Map.Entry<ForwardDestination, String> entry : searchKeys.entrySet()) {
+            if (!entry.getValue().contains(query)) continue;
+            ForwardDestination destination = entry.getKey();
+            boolean group = destination.friend() == null;
+            List<ForwardPickerRow> section = group ? groups : friends;
+            if (section.isEmpty()) section.add(new ForwardPickerRow(group ? "Nhóm" : "Bạn bè", null));
+            section.add(new ForwardPickerRow(null, destination));
+        }
+        groups.addAll(friends);
+        return groups;
     }
 
     private String forwardSearchKey(String text) {
@@ -12454,6 +12573,7 @@ public final class MainActivity extends Activity {
 
     private void saveMedia(Models.Conversation conversation, Models.WireMessage message,
             Models.AttachmentReference attachment, Session owner, Runnable finished) {
+        int generation = conversationViewGeneration;
         UUID attachmentId = attachment.attachmentId();
         MediaSave previous = mediaSaves.get(attachmentId);
         if ((previous != null && isChatSessionCurrent(previous.owner)) || !requireNetworkForAction()) {
@@ -12477,9 +12597,19 @@ public final class MainActivity extends Activity {
                 });
             }
 
-            @Override public void onSaved() {
+            @Override public void onSaved(Uri savedUri, String directoryName) {
                 runOnUiThread(() -> finishMediaSave(attachmentId, save, video, finished,
-                        () -> showToast("Đã lưu " + mediaName + " vào Thư viện.")));
+                        () -> {
+                            showToast("Đã lưu " + mediaName + " vào thư mục " + directoryName + ".");
+                            if (video && isCurrentMessageView(conversation, generation, owner)) {
+                                Runnable open = () -> openSavedVideo(savedUri, directoryName);
+                                savedVideoActions.put(message.id, open);
+                                if (videoAttachmentDialog != null && videoAttachmentDialog.isShowing()
+                                        && videoAttachmentDialog.messageId().equals(message.id)) {
+                                    videoAttachmentDialog.showSavedVideoAction(open);
+                                }
+                            }
+                        }));
             }
 
             @Override public void onFailure(String userMessage) {
@@ -12512,6 +12642,15 @@ public final class MainActivity extends Activity {
         if (!mediaSaves.remove(attachmentId, save)) return;
         if (video) renderVideoSave(save, -1);
         if (!activityStopped && isChatSessionCurrent(save.owner)) feedback.run();
+    }
+
+    private void openSavedVideo(Uri savedUri, String directoryName) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(savedUri, "video/*")
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+        } catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
+            showToast("Hãy mở video trong thư mục " + directoryName + ".");
+        }
     }
 
     private void downloadAttachment(Models.AttachmentReference meta) {
@@ -12657,6 +12796,8 @@ public final class MainActivity extends Activity {
         VideoAttachmentDialog preview = new VideoAttachmentDialog(this, message.id, name, avatar,
                 attachmentDownloadAction(conversation, message, attachment), this::showToast);
         videoAttachmentDialog = preview;
+        Runnable openSaved = savedVideoActions.get(message.id);
+        if (openSaved != null) preview.showSavedVideoAction(openSaved);
         MediaSave currentSave = mediaSaves.get(attachment.attachmentId());
         if (currentSave != null && message.id.equals(currentSave.messageId) && isChatSessionCurrent(currentSave.owner)) {
             preview.setSaveProgress(currentSave.percent);
@@ -12725,29 +12866,43 @@ public final class MainActivity extends Activity {
 
     private record ChatGalleryTarget(Models.Conversation conversation, int generation, Session session) { }
 
-    private void openChatGallery() {
-        if (selectedConversation == null || session == null || !requireNetworkForAction()) return;
+    private boolean beginChatMediaSelection() {
+        if (selectedConversation == null || session == null || !requireNetworkForAction()) return false;
         chatGalleryTarget = new ChatGalleryTarget(selectedConversation, conversationViewGeneration, session);
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-            try {
-                startActivityForResult(new Intent(MediaStore.ACTION_PICK_IMAGES), PICK_CHAT_MEDIA);
-                return;
-            } catch (android.content.ActivityNotFoundException ignored) {
-                // Use the document picker if this device does not provide Photo Picker.
-            }
+        return true;
+    }
+
+    private void openChatGallery() {
+        if (!beginChatMediaSelection()) return;
+        try {
+            startActivityForResult(new Intent(MediaStore.ACTION_PICK_IMAGES), PICK_CHAT_MEDIA);
+            return;
+        } catch (android.content.ActivityNotFoundException unavailable) {
+            // Older devices may only provide the document picker.
         }
         openDocument("*/*", PICK_CHAT_MEDIA, "image/*", "video/*");
     }
 
-    private void openDocument(String mimeType, int requestCode, String... mediaTypes) {
+    private void openSavedChatMedia() {
+        if (!beginChatMediaSelection()) return;
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT)
-                .addCategory(Intent.CATEGORY_OPENABLE)
+                .putExtra(DocumentsContract.EXTRA_INITIAL_URI, AttachmentDownloader.savedMediaDirectoryUri());
+        openDocument(intent, "*/*", PICK_CHAT_MEDIA, "image/*", "video/*");
+    }
+
+    private void openDocument(String mimeType, int requestCode, String... mediaTypes) {
+        openDocument(new Intent(Intent.ACTION_OPEN_DOCUMENT), mimeType, requestCode, mediaTypes);
+    }
+
+    private void openDocument(Intent intent, String mimeType, int requestCode, String... mediaTypes) {
+        intent.addCategory(Intent.CATEGORY_OPENABLE)
                 .setType(mimeType)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         if (mediaTypes.length != 0) intent.putExtra(Intent.EXTRA_MIME_TYPES, mediaTypes);
         try {
             startActivityForResult(intent, requestCode);
         } catch (android.content.ActivityNotFoundException unavailable) {
+            if (requestCode == PICK_CHAT_MEDIA) chatGalleryTarget = null;
             showToast("Không thể mở thư viện trên thiết bị này.");
         }
     }

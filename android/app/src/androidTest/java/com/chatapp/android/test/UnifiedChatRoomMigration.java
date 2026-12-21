@@ -42,6 +42,7 @@ final class UnifiedChatRoomMigration {
                 raw.execSQL("DROP TABLE message_outbox");
                 raw.execSQL("CREATE TABLE message_outbox (membershipVersion INTEGER, ciphertext TEXT)");
                 raw.execSQL("INSERT INTO message_outbox VALUES (1, 'old draft')");
+                raw.execSQL("DROP TABLE attachment_uploads");
                 raw.execSQL("ALTER TABLE conversations ADD COLUMN membershipVersion INTEGER NOT NULL DEFAULT 1");
                 raw.setVersion(5);
             } finally {
@@ -60,9 +61,14 @@ final class UnifiedChatRoomMigration {
             callHistoryField.setAccessible(true);
             Field settingsField = ChatLocalDatabase.class.getDeclaredField("MIGRATION_9_10");
             settingsField.setAccessible(true);
+            Field uploadsField = ChatLocalDatabase.class.getDeclaredField("MIGRATION_10_11");
+            uploadsField.setAccessible(true);
+            Field readField = ChatLocalDatabase.class.getDeclaredField("MIGRATION_11_12");
+            readField.setAccessible(true);
             ChatLocalDatabase after = Room.databaseBuilder(app, ChatLocalDatabase.class, name)
                     .addMigrations(migration, contextMigration, recallMigration,
-                            (Migration) callHistoryField.get(null), (Migration) settingsField.get(null)).build();
+                            (Migration) callHistoryField.get(null), (Migration) settingsField.get(null),
+                            (Migration) uploadsField.get(null), (Migration) readField.get(null)).build();
             try {
                 SupportSQLiteDatabase raw = after.getOpenHelper().getWritableDatabase();
                 try (android.database.Cursor rows = raw.query("SELECT COUNT(*) FROM message_outbox")) {
@@ -76,6 +82,8 @@ final class UnifiedChatRoomMigration {
                         "Conversation metadata was lost or its key state was stale.");
                 require(!saved.notificationsMuted && saved.clearedThroughSequence == null && saved.settingsVersion == 0,
                         "Migrated conversations must have an unmuted, visible history by default.");
+                require(saved.readThroughSequence == 0 && saved.pendingReadThroughSequence == 0 && saved.unreadCount == 0,
+                        "The unread migration added state to old cached conversations.");
 
                 MessageEntity message = new MessageEntity();
                 message.accountId = accountId;

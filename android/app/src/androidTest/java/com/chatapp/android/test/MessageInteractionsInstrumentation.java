@@ -69,6 +69,7 @@ final class MessageInteractionsInstrumentation {
             try {
                 SupportSQLiteDatabase raw = before.getOpenHelper().getWritableDatabase();
                 migration("MIGRATION_5_6").migrate(raw);
+                raw.execSQL("DROP TABLE attachment_uploads");
                 raw.execSQL("INSERT INTO messages(accountId,messageId,conversationId,clientMessageId,senderDeviceId," +
                         "senderUserId,sequenceNumber,keyId,packetKind,nonce,ciphertext,createdAt,attachmentIdsJson) " +
                         "VALUES(?,?,?,?,?,?,1,?,'TEXT',?,?,?,'[]')", new Object[] {account, wire.id.toString(),
@@ -84,7 +85,8 @@ final class MessageInteractionsInstrumentation {
             }
             ChatLocalDatabase after = Room.databaseBuilder(app, ChatLocalDatabase.class, databaseName)
                     .addMigrations(migration("MIGRATION_6_7"), migration("MIGRATION_7_8"),
-                            migration("MIGRATION_8_9"), migration("MIGRATION_9_10")).build();
+                            migration("MIGRATION_8_9"), migration("MIGRATION_9_10"),
+                            migration("MIGRATION_10_11"), migration("MIGRATION_11_12")).build();
             try {
                 MessageEntity stored = after.messageDao().getBySequence(account, conversationId, 1);
                 MessageOutboxEntity pending = after.messageOutboxDao().get(account, clientId);

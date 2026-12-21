@@ -1,9 +1,11 @@
 package com.chatapp.android.storage;
 
 import android.content.Context;
+import android.net.Uri;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.DocumentsContract;
 import com.chatapp.android.crypto.AttachmentCrypto;
 import com.chatapp.android.crypto.Base64Url;
 import com.chatapp.android.crypto.ConversationKeyManager;
@@ -78,7 +80,12 @@ public final class AttachmentDownloader implements AutoCloseable {
     }
 
     public interface MediaSaveCallback extends DownloadProgress {
-        void onSaved();
+        void onSaved(Uri savedUri, String directoryName);
+    }
+
+    public static Uri savedMediaDirectoryUri() {
+        return DocumentsContract.buildDocumentUri("com.android.externalstorage.documents",
+                "primary:" + GalleryMedia.DIRECTORY);
     }
 
     private enum OutputKind {
@@ -169,29 +176,32 @@ public final class AttachmentDownloader implements AutoCloseable {
 
     public void downloadAndDecrypt(UUID conversationId, Models.AttachmentReference reference,
             DeviceIdentityManager.DeviceIdentity identity, Callback callback) {
-        download(conversationId, reference, identity, callback, OutputKind.PRIVATE_FILE, null, callback::onSuccess);
+        download(conversationId, reference, identity, callback, OutputKind.PRIVATE_FILE, null,
+                (published, hashes) -> callback.onSuccess(published.file(), hashes));
     }
 
     public void downloadAndDecryptPreview(UUID conversationId, Models.AttachmentReference reference,
             DeviceIdentityManager.DeviceIdentity identity, Callback callback) {
-        download(conversationId, reference, identity, callback, OutputKind.PREVIEW, null, callback::onSuccess);
+        download(conversationId, reference, identity, callback, OutputKind.PREVIEW, null,
+                (published, hashes) -> callback.onSuccess(published.file(), hashes));
     }
 
     public void downloadVideoPreview(UUID conversationId, Models.AttachmentReference reference,
             DeviceIdentityManager.DeviceIdentity identity, VideoAttachmentCache.Entry disk, Callback callback) {
-        download(conversationId, reference, identity, callback, OutputKind.PREVIEW, disk, callback::onSuccess);
+        download(conversationId, reference, identity, callback, OutputKind.PREVIEW, disk,
+                (published, hashes) -> callback.onSuccess(published.file(), hashes));
     }
 
     public void saveVideoToGallery(UUID conversationId, Models.AttachmentReference reference,
             DeviceIdentityManager.DeviceIdentity identity, VideoAttachmentCache.Entry disk, MediaSaveCallback callback) {
         download(conversationId, reference, identity, callback, OutputKind.GALLERY_VIDEO, disk,
-                (ignoredFile, ignoredHashes) -> callback.onSaved());
+                (published, ignoredHashes) -> callback.onSaved(published.savedUri(), GalleryMedia.DIRECTORY));
     }
 
     public void saveImageToGallery(UUID conversationId, Models.AttachmentReference reference,
             DeviceIdentityManager.DeviceIdentity identity, MediaSaveCallback callback) {
         download(conversationId, reference, identity, callback, OutputKind.GALLERY_IMAGE, null,
-                (ignoredFile, ignoredHashes) -> callback.onSaved());
+                (published, ignoredHashes) -> callback.onSaved(published.savedUri(), GalleryMedia.DIRECTORY));
     }
 
     public interface ForwardCallback {
@@ -254,7 +264,7 @@ public final class AttachmentDownloader implements AutoCloseable {
 
     private void download(UUID conversationId, Models.AttachmentReference reference,
             DeviceIdentityManager.DeviceIdentity identity, DownloadProgress callback, OutputKind outputKind,
-            VideoAttachmentCache.Entry disk, BiConsumer<File, List<String>> onSuccess) {
+            VideoAttachmentCache.Entry disk, BiConsumer<PublishedDownload, List<String>> onSuccess) {
         Session session = api.currentSessionOrNull();
         if (session == null || identity == null || !session.deviceId().equals(identity.deviceId())
                 || (disk != null && (!disk.belongsTo(session) || !disk.isUsable()))) {
@@ -300,7 +310,7 @@ public final class AttachmentDownloader implements AutoCloseable {
 
     private void beginDownload(Models.AttachmentManifest manifest, Models.AttachmentReference reference,
             String accountId, byte[] fileKey, DownloadProgress callback, OutputKind outputKind,
-            VideoAttachmentCache.Entry disk, BiConsumer<File, List<String>> onSuccess) {
+            VideoAttachmentCache.Entry disk, BiConsumer<PublishedDownload, List<String>> onSuccess) {
         DownloadDestination destination = null;
         DownloadJob job = null;
         try {
@@ -344,17 +354,21 @@ public final class AttachmentDownloader implements AutoCloseable {
         return new DownloadDestination(temporary, file, null);
     }
 
+    private record PublishedDownload(File file, Uri savedUri) { }
+
     private record DownloadDestination(File temporary, File file, GalleryMedia gallery) {
         FileOutputStream open() throws IOException {
             return gallery == null ? new FileOutputStream(temporary) : gallery.open();
         }
 
-        void publish() throws IOException {
+        PublishedDownload publish() throws IOException {
             if (gallery != null) {
-                gallery.publish();
-            } else if (file.exists() || !temporary.renameTo(file)) {
+                return new PublishedDownload(null, gallery.publish());
+            }
+            if (file.exists() || !temporary.renameTo(file)) {
                 throw new IOException("Could not finalize the attachment.");
             }
+            return new PublishedDownload(file, null);
         }
 
         void discard() {
@@ -375,7 +389,7 @@ public final class AttachmentDownloader implements AutoCloseable {
         private final DownloadDestination destination;
         private final DownloadProgress callback;
         private final VideoAttachmentCache.Entry disk;
-        private final BiConsumer<File, List<String>> onSuccess;
+        private final BiConsumer<PublishedDownload, List<String>> onSuccess;
         private final List<String> localHashes;
         private final ArrayList<String> chunkHashes;
         private final MessageDigest chunkDigest;
@@ -386,7 +400,7 @@ public final class AttachmentDownloader implements AutoCloseable {
 
         private DownloadJob(Models.AttachmentManifest manifest, byte[] fileKey, String accountId, long originalSize,
                 DownloadDestination destination, DownloadProgress callback, VideoAttachmentCache.Entry disk,
-                BiConsumer<File, List<String>> onSuccess) throws Exception {
+                BiConsumer<PublishedDownload, List<String>> onSuccess) throws Exception {
             this.manifest = manifest;
             this.fileKey = fileKey;
             this.accountId = accountId;
@@ -474,6 +488,7 @@ public final class AttachmentDownloader implements AutoCloseable {
         }
 
         private void finish() {
+            PublishedDownload published;
             try {
                 output.getFD().sync();
                 output.close();
@@ -487,13 +502,13 @@ public final class AttachmentDownloader implements AutoCloseable {
                     throw new IllegalStateException("Chat session changed.");
                 }
                 if (chunkHashes != null) disk.storeVerifiedHashes(chunkHashes);
-                destination.publish();
+                published = destination.publish();
             } catch (Exception failure) {
                 abort(destination.writeFailure(failure, "Không thể lưu tệp đã tải."));
                 return;
             }
             Arrays.fill(fileKey, (byte) 0);
-            onSuccess.accept(destination.file(), chunkHashes == null ? List.of() : List.copyOf(chunkHashes));
+            onSuccess.accept(published, chunkHashes == null ? List.of() : List.copyOf(chunkHashes));
         }
 
         private void abort(String message) {

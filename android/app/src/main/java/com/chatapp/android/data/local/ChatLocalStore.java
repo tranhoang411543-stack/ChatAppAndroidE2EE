@@ -67,10 +67,16 @@ public final class ChatLocalStore {
             if (current != null && current.latestSequence > incoming.latestSequence) {
                 incoming.latestSequence = current.latestSequence;
                 incoming.latestActivityAt = current.latestActivityAt;
+                if (current.settingsVersion >= incoming.settingsVersion) incoming.unreadCount = current.unreadCount;
             }
             if (current != null && current.settingsVersion > incoming.settingsVersion) {
                 incoming.applySettings(current.settings());
+                incoming.unreadCount = current.unreadCount;
             }
+            if (current != null && current.pendingReadThroughSequence > incoming.acknowledgedReadThroughSequence()) {
+                incoming.pendingReadThroughSequence = current.pendingReadThroughSequence;
+            }
+            if (incoming.effectiveReadThroughSequence() >= incoming.latestSequence) incoming.unreadCount = 0;
             if (incoming.clearedThroughSequence != null
                     && (current == null || !incoming.clearedThroughSequence.equals(current.clearedThroughSequence))) {
                 database.messageDao().deleteThrough(account, incoming.conversationId, incoming.clearedThroughSequence);
@@ -96,6 +102,10 @@ public final class ChatLocalStore {
                 database.messageDao().deleteThrough(account, conversation, settings.clearedThroughSequence());
             }
             current.applySettings(settings);
+            if (current.pendingReadThroughSequence <= current.acknowledgedReadThroughSequence()) {
+                current.pendingReadThroughSequence = 0;
+            }
+            if (current.effectiveReadThroughSequence() >= current.latestSequence) current.unreadCount = 0;
             database.conversationDao().upsertAll(List.of(current));
             return settings;
         });

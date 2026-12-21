@@ -18,20 +18,20 @@ import java.util.Locale;
 
 /** An app-owned MediaStore item that stays hidden until the download is verified. */
 final class GalleryMedia {
+    static final String DIRECTORY = Environment.DIRECTORY_PICTURES;
+
     enum Kind {
         IMAGE(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
-                Environment.DIRECTORY_PICTURES, "image/", "image/jpeg"),
+                "image/", "image/jpeg"),
         VIDEO(MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
-                Environment.DIRECTORY_MOVIES, "video/", "video/mp4");
+                "video/", "video/mp4");
 
         final Uri collection;
-        final String directory;
         final String mimePrefix;
         final String fallbackMime;
 
-        Kind(Uri collection, String directory, String mimePrefix, String fallbackMime) {
+        Kind(Uri collection, String mimePrefix, String fallbackMime) {
             this.collection = collection;
-            this.directory = directory;
             this.mimePrefix = mimePrefix;
             this.fallbackMime = fallbackMime;
         }
@@ -50,10 +50,12 @@ final class GalleryMedia {
 
     private final ContentResolver resolver;
     private final Uri uri;
+    private final Kind kind;
 
-    private GalleryMedia(ContentResolver resolver, Uri uri) {
+    private GalleryMedia(ContentResolver resolver, Uri uri, Kind kind) {
         this.resolver = resolver;
         this.uri = uri;
+        this.kind = kind;
     }
 
     static GalleryMedia create(Context context, Kind kind, String name, String mimeType, long size) throws IOException {
@@ -63,12 +65,12 @@ final class GalleryMedia {
         ContentValues values = new ContentValues();
         values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
         values.put(MediaStore.MediaColumns.MIME_TYPE, kind.mimeType(name, mimeType));
-        values.put(MediaStore.MediaColumns.RELATIVE_PATH, kind.directory + "/ChatApp");
+        values.put(MediaStore.MediaColumns.RELATIVE_PATH, DIRECTORY + "/");
         values.put(MediaStore.MediaColumns.IS_PENDING, 1);
         ContentResolver resolver = context.getContentResolver();
         Uri uri = resolver.insert(kind.collection, values);
         if (uri == null) throw new IOException("Could not create the gallery item.");
-        return new GalleryMedia(resolver, uri);
+        return new GalleryMedia(resolver, uri, kind);
     }
 
     FileOutputStream open() throws IOException {
@@ -77,10 +79,18 @@ final class GalleryMedia {
         return new ParcelFileDescriptor.AutoCloseOutputStream(file);
     }
 
-    void publish() throws IOException {
+    Uri publish() throws IOException {
+        if (kind == Kind.VIDEO) {
+            // MediaStore reads this date from the saved copy when the pending item is published.
+            try (ParcelFileDescriptor file = resolver.openFileDescriptor(uri, "rw")) {
+                if (file == null) throw new IOException("Could not open the saved video.");
+                Mp4CreationTime.setIfPresent(file.getFileDescriptor(), System.currentTimeMillis());
+            }
+        }
         ContentValues values = new ContentValues();
         values.put(MediaStore.MediaColumns.IS_PENDING, 0);
         if (resolver.update(uri, values, null, null) != 1) throw new IOException("Could not publish the gallery item.");
+        return uri;
     }
 
     void discard() {

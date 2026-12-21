@@ -108,6 +108,12 @@ export class UpdateConversationSettingsDto {
   @Min(0)
   @Max(Number.MAX_SAFE_INTEGER)
   clearThroughSequence?: number;
+
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsInt()
+  @Min(0)
+  @Max(Number.MAX_SAFE_INTEGER)
+  readThroughSequence?: number;
 }
 
 export class RecipientEnvelopeDto {
@@ -257,7 +263,7 @@ export class ConversationService {
         const [low, high] = this.orderedPair(actor.userId, requested[0]);
         await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", ["direct:" + low + ":" + high]);
         const existing = await client.query<Row>(
-          "SELECT c.*, m.notifications_muted, m.cleared_through_sequence, m.settings_version " +
+          "SELECT c.*, m.notifications_muted, m.cleared_through_sequence, m.settings_version, m.read_through_sequence " +
           "FROM conversations c JOIN conversation_members m ON m.conversation_id = c.id AND m.user_id = $3 " +
           "WHERE c.direct_user_low_id = $1 AND c.direct_user_high_id = $2",
           [low, high, actor.userId],
@@ -295,7 +301,11 @@ export class ConversationService {
 
   async list(actor: AuthenticatedActor, includeCalls = false): Promise<Array<Record<string, unknown>>> {
     const result = await this.db.query<Row>(
-      "SELECT c.*, m.notifications_muted, m.cleared_through_sequence, m.settings_version " +
+      "SELECT c.*, m.notifications_muted, m.cleared_through_sequence, m.settings_version, m.read_through_sequence, " +
+      "(SELECT COUNT(*) FROM encrypted_messages message JOIN devices sender ON sender.id = message.sender_device_id " +
+      " WHERE message.conversation_id = c.id AND sender.user_id <> m.user_id " +
+      " AND message.sequence_number > GREATEST(m.read_through_sequence, m.cleared_through_sequence) " +
+      " AND message.recalled_at IS NULL AND message.packet_kind IN ('TEXT', 'ATTACHMENT')) AS unread_count " +
       "FROM conversations c JOIN conversation_members m ON m.conversation_id = c.id " +
       "WHERE m.user_id = $1 AND m.member_status = 'ACTIVE' " +
       "AND (c.conversation_status = 'ACTIVE' OR " +
@@ -340,7 +350,8 @@ export class ConversationService {
   }
 
   async updateSettings(actor: AuthenticatedActor, conversationId: string, request: UpdateConversationSettingsDto) {
-    if (request.notificationsMuted === undefined && request.clearThroughSequence === undefined) {
+    const changesNotificationOrHistory = request.notificationsMuted !== undefined || request.clearThroughSequence !== undefined;
+    if (!changesNotificationOrHistory && request.readThroughSequence === undefined) {
       throw badRequest("VALIDATION_FAILED", "Provide a conversation setting.");
     }
     const settings = await this.db.tx(async (client) => {
@@ -348,13 +359,16 @@ export class ConversationService {
       const conversation = await this.lockConversation(client, conversationId);
       const through = request.clearThroughSequence === undefined ? null
         : Math.min(request.clearThroughSequence, Number(conversation.next_sequence) - 1);
+      const readThrough = request.readThroughSequence === undefined ? null
+        : Math.min(request.readThroughSequence, Number(conversation.next_sequence) - 1);
       const { rows: [member] } = await client.query<Row>(
         "UPDATE conversation_members SET notifications_muted = COALESCE($3, notifications_muted), " +
         "cleared_through_sequence = GREATEST(cleared_through_sequence, $4::bigint), " +
+        "read_through_sequence = GREATEST(read_through_sequence, $5::bigint), " +
         "settings_version = settings_version + 1 " +
         "WHERE conversation_id = $1 AND user_id = $2 AND member_status = 'ACTIVE' " +
-        "RETURNING notifications_muted, cleared_through_sequence, settings_version",
-        [conversationId, actor.userId, request.notificationsMuted ?? null, through],
+        "RETURNING notifications_muted, cleared_through_sequence, settings_version, read_through_sequence",
+        [conversationId, actor.userId, request.notificationsMuted ?? null, through, readThrough],
       );
       if (!member) throw forbidden("CONVERSATION_ACCESS_DENIED");
       if (request.notificationsMuted === true || through !== null) {
@@ -369,7 +383,7 @@ export class ConversationService {
       }
       return this.settingsResponse(member);
     });
-    this.realtime.publishConversationSettingsChanged(conversationId, actor.userId);
+    if (changesNotificationOrHistory) this.realtime.publishConversationSettingsChanged(conversationId, actor.userId);
     return settings;
   }
 
@@ -1138,6 +1152,7 @@ export class ConversationService {
       keyId: conversation.active_key_id ?? null,
       keyReady: keyState.keyReady,
       keySetupRequired: keyState.keySetupRequired,
+      unreadCount: Number(conversation.unread_count ?? 0),
       settings: this.settingsResponse(conversation),
       members: result.rows.map((member) => ({
         userId: member.user_id,
@@ -1154,6 +1169,7 @@ export class ConversationService {
       notificationsMuted: row.notifications_muted === true,
       clearedThroughSequence: row.cleared_through_sequence == null ? null : Number(row.cleared_through_sequence),
       version: Number(row.settings_version ?? 0),
+      readThroughSequence: Number(row.read_through_sequence ?? 0),
     };
   }
 

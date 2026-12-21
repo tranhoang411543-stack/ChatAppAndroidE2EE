@@ -5,7 +5,6 @@ import android.app.Instrumentation;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
-import android.content.IntentFilter;
 import android.graphics.Bitmap;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
@@ -16,6 +15,7 @@ import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.util.Base64;
 import android.view.View;
@@ -446,8 +446,21 @@ public final class ChatMediaInstrumentation {
 
         Activity activity = test.startActivitySync(new Intent(test.getTargetContext(), MainActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-        Instrumentation.ActivityMonitor picker = test.addMonitor(new IntentFilter(MediaStore.ACTION_PICK_IMAGES),
-                new Instrumentation.ActivityResult(Activity.RESULT_CANCELED, null), true);
+        AtomicReference<Intent> pickerRequest = new AtomicReference<>();
+        AtomicReference<Intent> savedPickerRequest = new AtomicReference<>();
+        Instrumentation.ActivityMonitor picker = new Instrumentation.ActivityMonitor() {
+            @Override public Instrumentation.ActivityResult onStartActivity(Intent intent) {
+                if (MediaStore.ACTION_PICK_IMAGES.equals(intent.getAction())) {
+                    pickerRequest.set(intent);
+                } else if (Intent.ACTION_OPEN_DOCUMENT.equals(intent.getAction())) {
+                    savedPickerRequest.set(intent);
+                } else {
+                    return null;
+                }
+                return new Instrumentation.ActivityResult(Activity.RESULT_CANCELED, null);
+            }
+        };
+        test.addMonitor(picker);
         AtomicReference<VideoAttachmentDialog> preview = new AtomicReference<>();
         AtomicReference<String> playbackError = new AtomicReference<>();
         AtomicReference<Throwable> setupError = new AtomicReference<>();
@@ -467,6 +480,9 @@ public final class ChatMediaInstrumentation {
                             user, null, "ACTIVE", true, false, List.of(user), Map.of(), null));
                     try {
                         gallery.invoke(activity);
+                        Method savedMedia = MainActivity.class.getDeclaredMethod("openSavedChatMedia");
+                        savedMedia.setAccessible(true);
+                        savedMedia.invoke(activity);
                     } finally {
                         account.set(activity, previousAccount);
                         selected.set(activity, previousSelection);
@@ -483,7 +499,18 @@ public final class ChatMediaInstrumentation {
                 }
             });
             if (setupError.get() != null) throw new AssertionError("Could not open chat media.", setupError.get());
-            require(picker.getHits() == 1, "Chat did not launch the system gallery with both media types.");
+            Intent request = pickerRequest.get();
+            require(request != null, "Chat did not launch Android Photo Picker.");
+            require(request.getType() == null, "Photo Picker must show both images and videos.");
+            Intent savedRequest = savedPickerRequest.get();
+            require(savedRequest != null && picker.getHits() == 2, "Chat did not open the saved-media folder.");
+            Uri folder = savedRequest.getParcelableExtra(DocumentsContract.EXTRA_INITIAL_URI);
+            require(folder != null && "com.android.externalstorage.documents".equals(folder.getAuthority())
+                            && "primary:Pictures".equals(DocumentsContract.getDocumentId(folder)),
+                    "The saved-media shortcut did not open Pictures.");
+            require(Arrays.equals(new String[] {"image/*", "video/*"},
+                            savedRequest.getStringArrayExtra(Intent.EXTRA_MIME_TYPES)),
+                    "The saved-media shortcut must show both images and videos.");
             VideoAttachmentDialog viewer = preview.get();
             ImageButton playback = (ImageButton) field(VideoAttachmentDialog.class, "playbackButton").get(viewer);
             SeekBar timeline = (SeekBar) field(VideoAttachmentDialog.class, "timeline").get(viewer);
@@ -521,6 +548,12 @@ public final class ChatMediaInstrumentation {
                         "Saving did not show circular progress separately from playback.");
                 viewer.setSaveProgress(-1);
                 require(saveProgress.getVisibility() == View.GONE, "Completed save progress remained visible.");
+                View openSaved = findControl(root, "Mở video đã lưu");
+                require(openSaved != null && !openSaved.isShown(), "An unpublished video could be opened.");
+                AtomicBoolean savedOpened = new AtomicBoolean();
+                viewer.showSavedVideoAction(() -> savedOpened.set(true));
+                require(openSaved.isShown() && openSaved.performClick() && savedOpened.get(),
+                        "The video viewer did not expose the saved copy.");
             });
             require(awaitUi(test, () -> "Tạm dừng video".contentEquals(playback.getContentDescription())),
                     "The center control did not resume playback.");

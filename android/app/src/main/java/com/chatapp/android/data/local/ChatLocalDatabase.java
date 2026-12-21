@@ -31,7 +31,7 @@ import java.util.stream.Stream;
                 MessageRecallEntity.class,
                 AttachmentUploadEntity.class
         },
-        version = 11,
+        version = 12,
         exportSchema = false)
 public abstract class ChatLocalDatabase extends RoomDatabase {
     private static volatile ChatLocalDatabase instance;
@@ -182,6 +182,14 @@ public abstract class ChatLocalDatabase extends RoomDatabase {
         }
     };
 
+    private static final Migration MIGRATION_11_12 = new Migration(11, 12) {
+        @Override public void migrate(SupportSQLiteDatabase database) {
+            database.execSQL("ALTER TABLE conversations ADD COLUMN readThroughSequence INTEGER NOT NULL DEFAULT 0");
+            database.execSQL("ALTER TABLE conversations ADD COLUMN pendingReadThroughSequence INTEGER NOT NULL DEFAULT 0");
+            database.execSQL("ALTER TABLE conversations ADD COLUMN unreadCount INTEGER NOT NULL DEFAULT 0");
+        }
+    };
+
     public static ChatLocalDatabase getInstance(Context context) {
         ChatLocalDatabase current = instance;
         if (current != null) return current;
@@ -194,7 +202,8 @@ public abstract class ChatLocalDatabase extends RoomDatabase {
                                 ChatLocalDatabase.class,
                                 "chat_local.db")
                         .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6,
-                                MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11)
+                                MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11,
+                                MIGRATION_11_12)
                         .addCallback(new Callback() {
                             @Override public void onOpen(SupportSQLiteDatabase db) {
                                 removePreviousChatPreviews(app);

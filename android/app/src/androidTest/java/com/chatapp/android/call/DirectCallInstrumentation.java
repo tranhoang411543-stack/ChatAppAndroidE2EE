@@ -7,6 +7,8 @@ import android.graphics.Color;
 import android.graphics.Rect;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -64,12 +66,53 @@ public final class DirectCallInstrumentation {
         Activity activity = test.startActivitySync(new Intent(test.getTargetContext(), MainActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         try {
+            verifyAudioRouting(test, activity);
             verifyVideoLayout(test, activity, false);
             verifyVideoLayout(test, activity, true);
             verifyVoiceLayout(test, activity);
             verifyRecipientBusy(test, activity);
         } finally {
             test.runOnMainSync(activity::finish);
+        }
+    }
+
+    private static void verifyAudioRouting(Instrumentation test, Activity activity) {
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        AudioManager manager = activity.getSystemService(AudioManager.class);
+        test.runOnMainSync(() -> {
+            try (CallAudio audio = new CallAudio(activity, enabled -> { })) {
+                List<AudioDeviceInfo> devices = manager.getAvailableCommunicationDevices();
+                boolean hasSpeaker = devices.stream().anyMatch(device ->
+                        device.getType() == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER);
+                boolean hasOtherOutput = devices.stream().anyMatch(device ->
+                        device.getType() != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                                && device.getType() != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER_SAFE);
+                if (hasSpeaker) {
+                    require(audio.setSpeaker(true) == CallAudio.RouteResult.APPLIED,
+                            "Could not select the speaker for call audio.");
+                    CallAudio.RouteResult expected = hasOtherOutput
+                            ? CallAudio.RouteResult.APPLIED : CallAudio.RouteResult.NO_OUTPUT;
+                    require(audio.setSpeaker(false) == expected,
+                            "Turning off the speaker did not distinguish a missing call audio output.");
+                    if (!hasOtherOutput) require(audio.isSpeakerActive(), "The only available speaker lost its active state.");
+                }
+            } catch (Throwable error) {
+                failure.set(error);
+            }
+        });
+        if (failure.get() != null) throw new AssertionError("Call audio routing regression.", failure.get());
+    }
+
+    private static void verifyMicLabel(CallScreen screen, View root) {
+        for (boolean muted : new boolean[] {true, false}) {
+            screen.microphoneMuted(muted);
+            ArrayList<View> captions = new ArrayList<>();
+            root.findViewsWithText(captions, "Mic", View.FIND_VIEWS_WITH_TEXT);
+            require(captions.stream().anyMatch(view -> view instanceof TextView label
+                            && label.isShown() && "Mic".contentEquals(label.getText())),
+                    "The visible Mic label changed after toggling mute.");
+            require(hasControl(root, muted ? "Bật mic" : "Tắt mic"),
+                    "The Mic action was not announced for the current mute state.");
         }
     }
 
@@ -130,6 +173,7 @@ public final class DirectCallInstrumentation {
                     screen.setStatus("Đang kết nối lại…");
                     require(hasControl(root, "Kết thúc") && hasControl(root, "Loa") && hasControl(root, "Mic"),
                             "The accepted video controls are missing.");
+                    verifyMicLabel(screen, root);
                     require(!screen.avatar().isShown() && visibleTextCount(root) == 3,
                             "The accepted video shows the avatar, name, timer, or status above the three controls.");
                     screen.showRemoteVideo();
@@ -159,6 +203,7 @@ public final class DirectCallInstrumentation {
                 View root = screen.avatar().getRootView();
                 require(hasVisibleChronometer(root) && hasControl(root, "Kết thúc"),
                         "The connected voice call lost its elapsed timer or hang-up button.");
+                verifyMicLabel(screen, root);
             } catch (Throwable error) {
                 failure.set(error);
             } finally {

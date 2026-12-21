@@ -8,6 +8,7 @@ import android.database.DataSetObserver;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Rect;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.util.DisplayMetrics;
 import android.util.LruCache;
@@ -269,9 +270,9 @@ final class MessageRecallInstrumentation {
             instrumentation.waitForIdleSync();
             runOnMain(instrumentation, () -> {
                 View before = list.findViewWithTag(previewTag);
-                require(list.getFirstVisiblePosition() > 0 && before != null
-                                && findText(list, "Đã chuyển tiếp") != null,
+                require(list.getFirstVisiblePosition() > 0 && before != null,
                         "The forwarded photo was not visible at the end of the group.");
+                require(findText(list, "Đã chuyển tiếp") == null, "The forwarded photo showed a forwarding label.");
                 firstVisible.set(list.getFirstVisiblePosition());
                 topOffset.set(list.getChildAt(0).getTop());
                 adapter.registerDataSetObserver(observer);
@@ -285,9 +286,9 @@ final class MessageRecallInstrumentation {
                 require(list.getFirstVisiblePosition() == firstVisible.get()
                                 && list.getChildAt(0).getTop() == topOffset.get(),
                         "The timeline moved when a forwarded photo loaded.");
-                require(after != null && after.getChildAt(0) instanceof ImageView image && image.getDrawable() != null
-                                && findText(list, "Đã chuyển tiếp") != null,
+                require(after != null && after.getChildAt(0) instanceof ImageView image && image.getDrawable() != null,
                         "The forwarded photo did not stay visible when its preview loaded.");
+                require(findText(list, "Đã chuyển tiếp") == null, "Loading the photo added a forwarding label.");
             });
         } finally {
             runOnMain(instrumentation, () -> {
@@ -349,7 +350,7 @@ final class MessageRecallInstrumentation {
                 UUID.randomUUID(), null, "ACTIVE", true, false, List.of(), Map.of(), null);
         Object friendTarget = destination.newInstance("Đặng Ngọc", null, friend);
         Object groupTarget = destination.newInstance("Nhóm Kỹ thuật · Nhóm", group, null);
-        String preview = "Nội dung cần chuyển tiếp";
+        String preview = "Nội dung cần chuyển tiếp ".repeat(12).trim();
         Method showPicker = MainActivity.class.getDeclaredMethod("showForwardPicker", List.class, String.class, Predicate.class);
         showPicker.setAccessible(true);
         AtomicReference<Dialog> picker = new AtomicReference<>();
@@ -370,14 +371,63 @@ final class MessageRecallInstrumentation {
                 TextView messagePreview = findText(content, preview);
                 ListView list = findView(content, ListView.class);
                 require(send != null && !send.isEnabled() && messagePreview != null
-                                && findText(content, "Đã chọn 0") != null && list.getCount() == 2,
+                                && findText(content, "Đã chọn 0") != null && list.getCount() == 4,
                         "The forwarding picker did not show its preview, targets, and initial selection state.");
+                require(messagePreview.getMaxLines() == 1
+                                && messagePreview.getEllipsize() == android.text.TextUtils.TruncateAt.END,
+                        "The message preview was not limited to one line with an ellipsis.");
+                TextView groups = findText(list.getChildAt(0), "Nhóm");
+                TextView friends = findText(list.getChildAt(2), "Bạn bè");
+                android.util.DisplayMetrics metrics = activity.getResources().getDisplayMetrics();
+                int headingPadding = Math.round(8 * metrics.density);
+                float headingTextSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 20, metrics);
+                require(groups != null && friends != null
+                                && groups.getLayoutParams().height == ViewGroup.LayoutParams.WRAP_CONTENT
+                                && friends.getLayoutParams().height == ViewGroup.LayoutParams.WRAP_CONTENT
+                                && groups.getPaddingTop() == headingPadding && groups.getPaddingBottom() == headingPadding
+                                && friends.getPaddingTop() == headingPadding && friends.getPaddingBottom() == headingPadding
+                                && groups.getTextSize() == headingTextSize && friends.getTextSize() == headingTextSize
+                                && groups.getTypeface().isBold()
+                                && friends.getTypeface().isBold() && !list.getAdapter().isEnabled(0)
+                                && !list.getAdapter().isEnabled(2),
+                        "The picker did not show separate, non-selectable group and friend headings.");
+                TextView groupName = findText(list.getChildAt(1), "Nhóm Kỹ thuật · Nhóm");
+                TextView friendName = findText(list.getChildAt(3), "Đặng Ngọc");
+                require(groupName != null && friendName != null
+                                && groups.getCurrentTextColor() == groupName.getCurrentTextColor()
+                                && friends.getCurrentTextColor() == friendName.getCurrentTextColor(),
+                        "The section headings did not match the recipient names' text color.");
                 Rect listBounds = new Rect();
                 Rect footerBounds = new Rect();
                 require(list.getGlobalVisibleRect(listBounds) && messagePreview.getGlobalVisibleRect(footerBounds)
                                 && listBounds.bottom <= footerBounds.top && send.getHeight() > 0,
                         "The forwarded message preview and Send button were not below the recipient list.");
-                findView(content, EditText.class).setText("dang ngoc");
+                EditText search = findView(content, EditText.class);
+                ViewGroup searchArea = (ViewGroup) search.getParent();
+                View footer = (View) messagePreview.getParent();
+                require(searchArea.getBackground() instanceof ColorDrawable searchBackground
+                                && searchBackground.getColor() == android.graphics.Color.WHITE
+                                && footer.getBackground() instanceof ColorDrawable footerBackground
+                                && footerBackground.getColor() == android.graphics.Color.WHITE,
+                        "The search area and footer did not have white backgrounds.");
+                View searchDivider = searchArea.getChildAt(searchArea.indexOfChild(search) + 1);
+                require(searchDivider != null && searchDivider.getHeight() == Math.round(metrics.density)
+                                && searchDivider.getWidth() == searchArea.getWidth()
+                                && searchDivider.getTop() - search.getBottom() == Math.round(12 * metrics.density),
+                        "The search field did not have a full-width divider after its 12 dp margin.");
+                View lastRecipient = list.getChildAt(3);
+                require(lastRecipient != null && lastRecipient.getHeight() > 0, "The last recipient was not visible.");
+                Bitmap rowEdge = Bitmap.createBitmap(1, lastRecipient.getHeight(), Bitmap.Config.ARGB_8888);
+                try {
+                    lastRecipient.draw(new android.graphics.Canvas(rowEdge));
+                    require(rowEdge.getPixel(0, rowEdge.getHeight() / 2) == android.graphics.Color.WHITE
+                                    && rowEdge.getPixel(0, rowEdge.getHeight() - 1)
+                                            == activity.getColor(com.chatapp.android.R.color.chat_divider),
+                            "The last recipient was missing its white surface or bottom divider.");
+                } finally {
+                    rowEdge.recycle();
+                }
+                search.setText("dang ngoc");
             });
 
             instrumentation.waitForIdleSync();
@@ -385,8 +435,9 @@ final class MessageRecallInstrumentation {
                 View content = picker.get().getWindow().getDecorView();
                 ListView list = findView(content, ListView.class);
                 list.layout(list.getLeft(), list.getTop(), list.getRight(), list.getBottom());
-                View row = list.getChildAt(0);
-                require(list.getCount() == 1 && row != null && "Đặng Ngọc".contentEquals(row.getContentDescription())
+                View row = list.getChildAt(1);
+                require(list.getCount() == 2 && findText(list.getChildAt(0), "Bạn bè") != null
+                                && row != null && "Đặng Ngọc".contentEquals(row.getContentDescription())
                                 && row.performClick() && findText(content, "Đã chọn 1") != null,
                         "The picker did not select the friend from an unaccented name search.");
                 findView(content, EditText.class).setText("ky thuat");
@@ -397,8 +448,9 @@ final class MessageRecallInstrumentation {
                 View content = picker.get().getWindow().getDecorView();
                 ListView list = findView(content, ListView.class);
                 list.layout(list.getLeft(), list.getTop(), list.getRight(), list.getBottom());
-                View row = list.getChildAt(0);
-                require(list.getCount() == 1 && row != null && "Nhóm Kỹ thuật · Nhóm".contentEquals(row.getContentDescription())
+                View row = list.getChildAt(1);
+                require(list.getCount() == 2 && findText(list.getChildAt(0), "Nhóm") != null
+                                && row != null && "Nhóm Kỹ thuật · Nhóm".contentEquals(row.getContentDescription())
                                 && row.performClick() && findText(content, "Đã chọn 2") != null,
                         "Searching for a group did not preserve the previously selected friend.");
                 findView(content, EditText.class).setText("không khớp");
@@ -451,7 +503,7 @@ final class MessageRecallInstrumentation {
 
             ChatLocalDatabase after = Room.databaseBuilder(app, ChatLocalDatabase.class, name)
                     .addMigrations(migration("MIGRATION_7_8"), migration("MIGRATION_8_9"), migration("MIGRATION_9_10"),
-                            migration("MIGRATION_10_11")).build();
+                            migration("MIGRATION_10_11"), migration("MIGRATION_11_12")).build();
             try {
                 ChatLocalStore store = new ChatLocalStore(after);
                 MessageEntity existing = after.messageDao().getBySequence(account, conversation, 2);

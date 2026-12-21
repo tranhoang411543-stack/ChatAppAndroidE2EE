@@ -77,6 +77,7 @@ public final class ChatRepository implements AutoCloseable {
     // These sets are only accessed by databaseExecutor.
     private final Set<String> preparedOutboxAccounts = new HashSet<>();
     private final Set<String> inFlightOutboxMessages = new HashSet<>();
+    private final Set<String> inFlightReadCursors = new HashSet<>();
 
     public ChatRepository(Context context, ApiClient api) {
         this(context, api, new ChatLocalStore(context));
@@ -167,6 +168,62 @@ public final class ChatRepository implements AutoCloseable {
             @Override public void onFailure(ApiClient.ApiFailure failure) {
                 if (syncCoordinator.isGenerationCurrent(account, generation)) postFailure(callback, failure);
             }
+        });
+    }
+
+    public void markConversationRead(String accountId, UUID conversationId, long sequence, boolean syncNow) {
+        String account = required(accountId, "accountId");
+        String conversation = requiredId(conversationId, "conversationId");
+        if (sequence <= 0) return;
+        long generation = syncCoordinator.generationForAccount(account);
+        databaseExecutor.execute(() -> {
+            if (!syncCoordinator.isGenerationCurrent(account, generation)) return;
+            int queued = localStore.database().conversationDao().queueRead(account, conversation, sequence);
+            if (queued > 0 && syncNow) sendQueuedRead(account, conversation, generation);
+        });
+    }
+
+    public void retryConversationReads(String accountId) {
+        String account = required(accountId, "accountId");
+        long generation = syncCoordinator.generationForAccount(account);
+        databaseExecutor.execute(() -> {
+            if (!syncCoordinator.isGenerationCurrent(account, generation)) return;
+            for (ConversationEntity row : localStore.database().conversationDao().pendingReads(account)) {
+                sendQueuedRead(account, row.conversationId, generation);
+            }
+        });
+    }
+
+    /** Called by databaseExecutor. In-flight writes are ordered per account and conversation. */
+    private void sendQueuedRead(String account, String conversation, long generation) {
+        if (!syncCoordinator.isGenerationCurrent(account, generation)) return;
+        ConversationEntity row = localStore.database().conversationDao().get(account, conversation);
+        if (row == null || row.pendingReadThroughSequence <= row.acknowledgedReadThroughSequence()) return;
+        String requestKey = account + ":" + conversation + ":" + generation;
+        if (!inFlightReadCursors.add(requestKey)) return;
+        long through = row.pendingReadThroughSequence;
+        mainHandler.post(() -> {
+            if (!syncCoordinator.isGenerationCurrent(account, generation)) {
+                databaseExecutor.execute(() -> inFlightReadCursors.remove(requestKey));
+                return;
+            }
+            api.markConversationRead(UUID.fromString(conversation), account, through, new ApiClient.Callback<>() {
+                @Override public void onSuccess(Models.ConversationSettings settings) {
+                    databaseExecutor.execute(() -> {
+                        inFlightReadCursors.remove(requestKey);
+                        if (!syncCoordinator.isGenerationCurrent(account, generation)) return;
+                        Models.ConversationSettings saved = localStore.saveConversationSettings(account, conversation, settings);
+                        if (saved.readThroughSequence() >= through) {
+                            sendQueuedRead(account, conversation, generation);
+                            syncCoordinator.syncConversations(account, null);
+                        }
+                    });
+                }
+
+                @Override public void onFailure(ApiClient.ApiFailure failure) {
+                    databaseExecutor.execute(() -> inFlightReadCursors.remove(requestKey));
+                }
+            });
         });
     }
 
@@ -625,6 +682,7 @@ public final class ChatRepository implements AutoCloseable {
         } else if ("message.recalled".equals(event.type) && event.conversationId != null) {
             try {
                 syncCoordinator.syncMessageRecalls(required(accountId, "accountId"), UUID.fromString(event.conversationId));
+                syncConversations(accountId, null);
             } catch (IllegalArgumentException ignored) {
                 // Reconnect still reconciles through the persisted recall cursor.
             }

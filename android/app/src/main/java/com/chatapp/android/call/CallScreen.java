@@ -267,7 +267,6 @@ final class CallScreen {
         mic.button().setSelected(muted);
         mic.button().setBackground(buttonBackground(muted ? SELECTED : PANEL));
         mic.button().setImageResource(muted ? R.drawable.ic_call_mic_off : R.drawable.ic_call_mic);
-        mic.label().setText(muted ? "Mic đã tắt" : "Mic");
         mic.button().setContentDescription(muted ? "Bật mic" : "Tắt mic");
     }
 

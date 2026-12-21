@@ -195,12 +195,18 @@ public final class DirectCallController {
             @Override public void speaker() {
                 if (!current(target)) return;
                 boolean enabled = !target.speaker;
-                if (target.audio != null && !target.audio.setSpeaker(enabled)) {
-                    toast.accept("Không thể bật loa ngoài.");
-                    return;
+                if (target.audio != null) {
+                    CallAudio.RouteResult result = target.audio.setSpeaker(enabled);
+                    if (result != CallAudio.RouteResult.APPLIED) {
+                        showSpeakerState(target, target.audio.isSpeakerActive());
+                        if (enabled) toast.accept("Không thể bật loa ngoài.");
+                        else if (result == CallAudio.RouteResult.NO_OUTPUT) {
+                            toast.accept("Thiết bị không có đầu ra âm thanh khác.");
+                        } else toast.accept("Không thể chuyển sang loa thoại hoặc tai nghe.");
+                        return;
+                    }
                 }
-                target.speaker = enabled;
-                target.screen.speakerSelected(enabled);
+                showSpeakerState(target, enabled);
             }
             @Override public void microphone() {
                 if (!current(target)) return;
@@ -249,10 +255,13 @@ public final class DirectCallController {
 
     private boolean prepareMedia(Call target) {
         try {
-            target.audio = new CallAudio(activity);
-            if (target.speaker && !target.audio.setSpeaker(true)) {
-                target.speaker = false;
-                target.screen.speakerSelected(false);
+            target.audio = new CallAudio(activity, enabled -> {
+                if (current(target)) showSpeakerState(target, enabled);
+            });
+            boolean speakerActive = target.audio.isSpeakerActive();
+            if ((target.speaker || speakerActive)
+                    && target.audio.setSpeaker(target.speaker) != CallAudio.RouteResult.APPLIED) {
+                showSpeakerState(target, speakerActive);
             }
             target.mediaConnection = WebRtcCall.prepare(activity.getApplicationContext(),
                     target.screen.localVideo(), target.screen.remoteVideo(), new WebRtcCall.Listener() {
@@ -275,6 +284,11 @@ public final class DirectCallController {
             close(target, true, "Không thể mở mic hoặc camera cho cuộc gọi.");
             return false;
         }
+    }
+
+    private void showSpeakerState(Call target, boolean enabled) {
+        target.speaker = enabled;
+        target.screen.speakerSelected(enabled);
     }
 
     private void loadIce(Call target) {

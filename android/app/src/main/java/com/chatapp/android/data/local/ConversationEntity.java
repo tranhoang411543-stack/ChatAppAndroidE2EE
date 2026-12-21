@@ -40,6 +40,9 @@ public final class ConversationEntity {
     @ColumnInfo(defaultValue = "0") public boolean notificationsMuted;
     public Long clearedThroughSequence;
     @ColumnInfo(defaultValue = "0") public long settingsVersion;
+    @ColumnInfo(defaultValue = "0") public long readThroughSequence;
+    @ColumnInfo(defaultValue = "0") public long pendingReadThroughSequence;
+    @ColumnInfo(defaultValue = "0") public long unreadCount;
     public String latestActivityAt;
     public String snapshotAt;
 
@@ -71,6 +74,7 @@ public final class ConversationEntity {
                 : conversation.latestMessage.createdAt;
         entity.snapshotAt = snapshotAt;
         entity.applySettings(conversation.settings);
+        entity.unreadCount = conversation.unreadCount;
         return entity;
     }
 
@@ -90,17 +94,28 @@ public final class ConversationEntity {
                 latestSequence,
                 latestMessage,
                 groupAvatarId,
-                settings());
+                settings(),
+                effectiveReadThroughSequence() >= latestSequence ? 0 : unreadCount);
     }
 
     public Models.ConversationSettings settings() {
-        return new Models.ConversationSettings(notificationsMuted, clearedThroughSequence, settingsVersion);
+        return new Models.ConversationSettings(notificationsMuted, clearedThroughSequence, settingsVersion,
+                readThroughSequence);
     }
 
     public void applySettings(Models.ConversationSettings settings) {
         notificationsMuted = settings.notificationsMuted();
         clearedThroughSequence = settings.clearedThroughSequence();
         settingsVersion = settings.version();
+        readThroughSequence = Math.max(readThroughSequence, settings.readThroughSequence());
+    }
+
+    public long acknowledgedReadThroughSequence() {
+        return Math.max(readThroughSequence, clearedThroughSequence == null ? 0 : clearedThroughSequence);
+    }
+
+    long effectiveReadThroughSequence() {
+        return Math.max(acknowledgedReadThroughSequence(), pendingReadThroughSequence);
     }
 
     private static String encodeIds(List<UUID> ids) {

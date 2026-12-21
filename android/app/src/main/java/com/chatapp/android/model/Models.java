@@ -182,8 +182,13 @@ public final class Models {
         }
     }
 
-    public record ConversationSettings(boolean notificationsMuted, Long clearedThroughSequence, long version) {
+    public record ConversationSettings(boolean notificationsMuted, Long clearedThroughSequence, long version,
+            long readThroughSequence) {
         public static final ConversationSettings DEFAULT = new ConversationSettings(false, null, 0);
+
+        public ConversationSettings(boolean notificationsMuted, Long clearedThroughSequence, long version) {
+            this(notificationsMuted, clearedThroughSequence, version, 0);
+        }
 
         public boolean hidesSequence(long sequence) {
             return clearedThroughSequence != null && sequence <= clearedThroughSequence;
@@ -205,6 +210,7 @@ public final class Models {
         public final long latestSequence;
         public final WireMessage latestMessage;
         public final ConversationSettings settings;
+        public final long unreadCount;
 
         public Conversation(
                 UUID id,
@@ -274,6 +280,26 @@ public final class Models {
                 WireMessage latestMessage,
                 String groupAvatarId,
                 ConversationSettings settings) {
+            this(id, type, title, ownerUserId, keyId, status, keyReady, keySetupRequired,
+                    memberUserIds, memberDisplayNames, latestSequence, latestMessage, groupAvatarId, settings, 0);
+        }
+
+        public Conversation(
+                UUID id,
+                String type,
+                String title,
+                UUID ownerUserId,
+                UUID keyId,
+                String status,
+                boolean keyReady,
+                boolean keySetupRequired,
+                List<UUID> memberUserIds,
+                Map<UUID, String> memberDisplayNames,
+                long latestSequence,
+                WireMessage latestMessage,
+                String groupAvatarId,
+                ConversationSettings settings,
+                long unreadCount) {
             this.id = id;
             this.type = type;
             this.title = title;
@@ -288,6 +314,7 @@ public final class Models {
             this.latestSequence = latestSequence;
             this.latestMessage = latestMessage;
             this.settings = settings;
+            this.unreadCount = Math.max(0, unreadCount);
         }
 
         public String displayName() {

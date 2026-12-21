@@ -47,6 +47,7 @@ final class VideoAttachmentDialog {
     private final LinearLayout loading;
     private final TextView loadingStatus;
     private final AttachmentProgress saveProgress;
+    private final ImageButton openSavedVideo;
     private final ImageButton playbackButton;
     private final SeekBar timeline;
     private final TextView elapsed;
@@ -135,6 +136,9 @@ final class VideoAttachmentDialog {
 
         LinearLayout header = MediaViewerHeader.create(activity, conversationName, avatar, this::dismiss,
                 "Tải xuống video", download);
+        openSavedVideo = MediaViewerHeader.iconButton(activity, android.R.drawable.ic_menu_view, "Mở video đã lưu");
+        openSavedVideo.setVisibility(View.GONE);
+        header.addView(openSavedVideo, new LinearLayout.LayoutParams(dp(activity, 48), dp(activity, 52)));
         LinearLayout top = new LinearLayout(activity);
         top.setOrientation(LinearLayout.VERTICAL);
         top.addView(header, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -227,6 +231,12 @@ final class VideoAttachmentDialog {
         if (closed) return;
         if (percent >= 0) saveProgress.setPercent(percent);
         saveProgress.setVisibility(percent < 0 ? View.GONE : View.VISIBLE);
+    }
+
+    void showSavedVideoAction(Runnable open) {
+        if (closed) return;
+        openSavedVideo.setOnClickListener(view -> open.run());
+        openSavedVideo.setVisibility(View.VISIBLE);
     }
 
     void dismiss() {

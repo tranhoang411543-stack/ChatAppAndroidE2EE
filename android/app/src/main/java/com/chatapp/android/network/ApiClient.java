@@ -700,10 +700,21 @@ public final class ApiClient implements AutoCloseable {
 
     public void updateConversationSettings(UUID conversationId, String accountId,
             Boolean muted, Long clearThroughSequence, Callback<Models.ConversationSettings> callback) {
+        updateConversationSettings(conversationId, accountId, muted, clearThroughSequence, null, callback);
+    }
+
+    public void markConversationRead(UUID conversationId, String accountId, long readThroughSequence,
+            Callback<Models.ConversationSettings> callback) {
+        updateConversationSettings(conversationId, accountId, null, null, readThroughSequence, callback);
+    }
+
+    private void updateConversationSettings(UUID conversationId, String accountId, Boolean muted,
+            Long clearThroughSequence, Long readThroughSequence, Callback<Models.ConversationSettings> callback) {
         try {
             JSONObject body = new JSONObject();
             if (muted != null) body.put("notificationsMuted", muted.booleanValue());
             if (clearThroughSequence != null) body.put("clearThroughSequence", clearThroughSequence.longValue());
+            if (readThroughSequence != null) body.put("readThroughSequence", readThroughSequence.longValue());
             json("PUT", "v1/conversations/" + conversationId + "/settings", body, true, accountId,
                     ApiClient::parseConversationSettings, callback);
         } catch (JSONException exception) {
@@ -1788,14 +1799,15 @@ public final class ApiClient implements AutoCloseable {
                 latestMessage == null ? 0 : latestMessage.sequenceNumber,
                 latestMessage,
                 object.isNull("groupAvatarId") ? null : object.optString("groupAvatarId", null),
-                parseConversationSettings(object.optJSONObject("settings")));
+                parseConversationSettings(object.optJSONObject("settings")),
+                object.optLong("unreadCount", 0));
     }
 
     private static Models.ConversationSettings parseConversationSettings(JSONObject object) throws JSONException {
         if (object == null) return Models.ConversationSettings.DEFAULT;
         return new Models.ConversationSettings(object.getBoolean("notificationsMuted"),
                 object.isNull("clearedThroughSequence") ? null : object.getLong("clearedThroughSequence"),
-                object.getLong("version"));
+                object.getLong("version"), object.optLong("readThroughSequence", 0));
     }
 
     private static List<Models.RemoteDevice> parseRemoteDevices(JSONObject object) throws Exception {
