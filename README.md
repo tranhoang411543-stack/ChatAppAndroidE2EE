@@ -1,6 +1,6 @@
 # ChatAppAndroid
 
-Ứng dụng nhắn tin thời gian thực chạy local.
+Ứng dụng nhắn tin thời gian thực.
 
 ## Phạm vi
 
