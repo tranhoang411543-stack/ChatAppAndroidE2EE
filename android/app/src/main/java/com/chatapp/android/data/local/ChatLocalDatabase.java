@@ -27,9 +27,11 @@ import java.util.stream.Stream;
                 FriendshipEntity.class,
                 ProfileSnapshotEntity.class,
                 ConversationSyncStateEntity.class,
-                MessageOutboxEntity.class
+                MessageOutboxEntity.class,
+                MessageRecallEntity.class,
+                AttachmentUploadEntity.class
         },
-        version = 6,
+        version = 11,
         exportSchema = false)
 public abstract class ChatLocalDatabase extends RoomDatabase {
     private static volatile ChatLocalDatabase instance;
@@ -40,6 +42,8 @@ public abstract class ChatLocalDatabase extends RoomDatabase {
     public abstract ProfileSnapshotDao profileSnapshotDao();
     public abstract ConversationSyncStateDao conversationSyncStateDao();
     public abstract MessageOutboxDao messageOutboxDao();
+    public abstract MessageRecallDao messageRecallDao();
+    public abstract AttachmentUploadDao attachmentUploadDao();
 
     private static final Migration MIGRATION_1_2 = new Migration(1, 2) {
         @Override
@@ -126,6 +130,58 @@ public abstract class ChatLocalDatabase extends RoomDatabase {
         }
     };
 
+    private static final Migration MIGRATION_6_7 = new Migration(6, 7) {
+        @Override public void migrate(SupportSQLiteDatabase database) {
+            database.execSQL("ALTER TABLE messages ADD COLUMN contextNonce TEXT");
+            database.execSQL("ALTER TABLE messages ADD COLUMN contextCiphertext TEXT");
+            database.execSQL("ALTER TABLE message_outbox ADD COLUMN contextNonce TEXT");
+            database.execSQL("ALTER TABLE message_outbox ADD COLUMN contextCiphertext TEXT");
+        }
+    };
+
+    private static final Migration MIGRATION_7_8 = new Migration(7, 8) {
+        @Override public void migrate(SupportSQLiteDatabase database) {
+            database.execSQL("ALTER TABLE messages ADD COLUMN recalledAt TEXT");
+            database.execSQL("CREATE TABLE IF NOT EXISTS message_recalls (accountId TEXT NOT NULL, " +
+                    "conversationId TEXT NOT NULL, messageId TEXT NOT NULL, recalledAt TEXT NOT NULL, " +
+                    "sequence INTEGER NOT NULL, PRIMARY KEY(accountId,messageId))");
+            database.execSQL("CREATE INDEX IF NOT EXISTS index_message_recalls_accountId_conversationId_sequence " +
+                    "ON message_recalls(accountId,conversationId,sequence)");
+        }
+    };
+
+    private static final Migration MIGRATION_8_9 = new Migration(8, 9) {
+        @Override public void migrate(SupportSQLiteDatabase database) {
+            database.execSQL("ALTER TABLE messages ADD COLUMN callMedia TEXT");
+            database.execSQL("ALTER TABLE messages ADD COLUMN callOutcome TEXT");
+            database.execSQL("ALTER TABLE messages ADD COLUMN callDurationSeconds INTEGER");
+            // Older builds could advance past call rows while talking to a newer server.
+            // Rescan direct chats once, keeping their cached messages available meanwhile.
+            database.execSQL("UPDATE conversation_sync_state SET lastSyncedSequence=-1,historyComplete=0 "
+                    + "WHERE EXISTS (SELECT 1 FROM conversations WHERE type='DIRECT' "
+                    + "AND conversations.accountId=conversation_sync_state.accountId "
+                    + "AND conversations.conversationId=conversation_sync_state.conversationId)");
+        }
+    };
+
+    private static final Migration MIGRATION_9_10 = new Migration(9, 10) {
+        @Override public void migrate(SupportSQLiteDatabase database) {
+            database.execSQL("ALTER TABLE conversations ADD COLUMN notificationsMuted INTEGER NOT NULL DEFAULT 0");
+            database.execSQL("ALTER TABLE conversations ADD COLUMN clearedThroughSequence INTEGER");
+            database.execSQL("ALTER TABLE conversations ADD COLUMN settingsVersion INTEGER NOT NULL DEFAULT 0");
+        }
+    };
+
+    private static final Migration MIGRATION_10_11 = new Migration(10, 11) {
+        @Override public void migrate(SupportSQLiteDatabase database) {
+            database.execSQL("CREATE TABLE attachment_uploads (accountId TEXT NOT NULL, conversationId TEXT NOT NULL, " +
+                    "clientMessageId TEXT NOT NULL, attachmentId TEXT NOT NULL, senderDeviceId TEXT NOT NULL, createdAt TEXT NOT NULL, " +
+                    "PRIMARY KEY(accountId,clientMessageId))");
+            database.execSQL("CREATE INDEX index_attachment_uploads_accountId_conversationId_createdAt " +
+                    "ON attachment_uploads(accountId,conversationId,createdAt)");
+        }
+    };
+
     public static ChatLocalDatabase getInstance(Context context) {
         ChatLocalDatabase current = instance;
         if (current != null) return current;
@@ -137,7 +193,8 @@ public abstract class ChatLocalDatabase extends RoomDatabase {
                                 app,
                                 ChatLocalDatabase.class,
                                 "chat_local.db")
-                        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6,
+                                MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11)
                         .addCallback(new Callback() {
                             @Override public void onOpen(SupportSQLiteDatabase db) {
                                 removePreviousChatPreviews(app);

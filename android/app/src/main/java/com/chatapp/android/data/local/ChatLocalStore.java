@@ -5,8 +5,10 @@ import android.content.Context;
 import com.chatapp.android.model.Models;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /** Small persistence facade for atomic snapshots and cursor-aware encrypted message pages. */
@@ -31,32 +33,13 @@ public final class ChatLocalStore {
             String accountId, List<Models.Conversation> snapshot, String snapshotAt) {
         String scopedAccount = required(accountId, "accountId");
         List<Models.Conversation> safeSnapshot = snapshot == null ? List.of() : snapshot;
-        ArrayList<ConversationEntity> conversations = new ArrayList<>(safeSnapshot.size());
-        ArrayList<MessageEntity> latestMessages = new ArrayList<>();
         Set<String> conversationIds = new HashSet<>();
         for (Models.Conversation conversation : safeSnapshot) {
-            ConversationEntity entity = ConversationEntity.fromConversation(scopedAccount, conversation, snapshotAt);
-            conversations.add(entity);
-            conversationIds.add(entity.conversationId);
-            if (conversation.latestMessage != null) {
-                latestMessages.add(MessageEntity.fromWireMessage(
-                        scopedAccount, entity.conversationId, conversation.latestMessage));
-            }
+            conversationIds.add(conversation.id.toString());
         }
         List<String> ids = new ArrayList<>(conversationIds);
         database.runInTransaction(() -> {
-            // A snapshot response can complete after a newer delta. Keep that monotonic preview
-            // metadata while still applying the other server-owned conversation fields below.
-            for (ConversationEntity incoming : conversations) {
-                ConversationEntity current = database.conversationDao()
-                        .get(scopedAccount, incoming.conversationId);
-                if (current != null && current.latestSequence > incoming.latestSequence) {
-                    incoming.latestSequence = current.latestSequence;
-                    incoming.latestActivityAt = current.latestActivityAt;
-                }
-            }
-            if (!conversations.isEmpty()) database.conversationDao().upsertAll(conversations);
-            if (!latestMessages.isEmpty()) database.messageDao().upsertAll(latestMessages);
+            saveConversationSnapshots(scopedAccount, safeSnapshot, snapshotAt);
             if (ids.isEmpty()) {
                 database.conversationDao().deleteAllForAccount(scopedAccount);
                 database.messageDao().deleteAllForAccount(scopedAccount);
@@ -71,22 +54,62 @@ public final class ChatLocalStore {
 
     /** Upserts one server conversation without pruning unrelated rows from a possibly stale snapshot. */
     public void upsertConversationSnapshot(String accountId, Models.Conversation conversation, String snapshotAt) {
-        String scopedAccount = required(accountId, "accountId");
-        ConversationEntity incoming = ConversationEntity.fromConversation(scopedAccount, conversation, snapshotAt);
-        MessageEntity latestMessage = conversation.latestMessage == null ? null
-                : MessageEntity.fromWireMessage(scopedAccount, incoming.conversationId, conversation.latestMessage);
-        database.runInTransaction(() -> {
-            MessageEntity latestToStore = latestMessage;
-            ConversationEntity current = database.conversationDao()
-                    .get(scopedAccount, incoming.conversationId);
+        String account = required(accountId, "accountId");
+        database.runInTransaction(() -> saveConversationSnapshots(account, List.of(conversation), snapshotAt));
+    }
+
+    private void saveConversationSnapshots(String account, List<Models.Conversation> snapshot, String snapshotAt) {
+        List<ConversationEntity> conversations = new ArrayList<>(snapshot.size());
+        List<MessageEntity> previews = new ArrayList<>();
+        for (Models.Conversation conversation : snapshot) {
+            ConversationEntity incoming = ConversationEntity.fromConversation(account, conversation, snapshotAt);
+            ConversationEntity current = database.conversationDao().get(account, incoming.conversationId);
             if (current != null && current.latestSequence > incoming.latestSequence) {
                 incoming.latestSequence = current.latestSequence;
                 incoming.latestActivityAt = current.latestActivityAt;
-                latestToStore = null;
             }
-            database.conversationDao().upsertAll(List.of(incoming));
-            if (latestToStore != null) database.messageDao().upsertAll(List.of(latestToStore));
+            if (current != null && current.settingsVersion > incoming.settingsVersion) {
+                incoming.applySettings(current.settings());
+            }
+            if (incoming.clearedThroughSequence != null
+                    && (current == null || !incoming.clearedThroughSequence.equals(current.clearedThroughSequence))) {
+                database.messageDao().deleteThrough(account, incoming.conversationId, incoming.clearedThroughSequence);
+            }
+            if (conversation.latestMessage != null
+                    && !incoming.settings().hidesSequence(conversation.latestMessage.sequenceNumber)) {
+                previews.add(MessageEntity.fromWireMessage(account, incoming.conversationId, conversation.latestMessage));
+            }
+            conversations.add(incoming);
+        }
+        if (!conversations.isEmpty()) database.conversationDao().upsertAll(conversations);
+        storeMessages(account, previews);
+    }
+
+    public Models.ConversationSettings saveConversationSettings(
+            String account, String conversation, Models.ConversationSettings settings) {
+        return database.runInTransaction(() -> {
+            ConversationEntity current = database.conversationDao().get(account, conversation);
+            if (current == null) return settings;
+            if (current.settingsVersion >= settings.version()) return current.settings();
+            if (settings.clearedThroughSequence() != null
+                    && !settings.clearedThroughSequence().equals(current.clearedThroughSequence)) {
+                database.messageDao().deleteThrough(account, conversation, settings.clearedThroughSequence());
+            }
+            current.applySettings(settings);
+            database.conversationDao().upsertAll(List.of(current));
+            return settings;
         });
+    }
+
+    private List<Models.WireMessage> visiblePage(String account, String conversation, List<Models.WireMessage> page) {
+        if (page == null || page.isEmpty()) return List.of();
+        ConversationEntity row = database.conversationDao().get(account, conversation);
+        if (row == null || row.clearedThroughSequence == null) return page;
+        List<Models.WireMessage> visible = new ArrayList<>(page.size());
+        for (Models.WireMessage message : page) {
+            if (message.sequenceNumber > row.clearedThroughSequence) visible.add(message);
+        }
+        return visible;
     }
 
     /** Replaces the account's friend/request snapshot as one transaction. */
@@ -122,13 +145,14 @@ public final class ChatLocalStore {
             long syncedThroughSequence,
             String syncedAt) {
         if (syncedThroughSequence < 0) throw new IllegalArgumentException("Sync cursor cannot be negative.");
-        List<MessageEntity> rows = mapMessages(accountId, conversationId, page);
-        MessageEntity newestPageMessage = newestMessage(rows);
-        long pageMaximum = newestPageMessage == null ? 0 : newestPageMessage.sequenceNumber;
         String scopedAccount = required(accountId, "accountId");
         String scopedConversation = required(conversationId, "conversationId");
         database.runInTransaction(() -> {
-            if (!rows.isEmpty()) database.messageDao().upsertAll(rows);
+            List<MessageEntity> rows = mapMessages(scopedAccount, scopedConversation,
+                    visiblePage(scopedAccount, scopedConversation, page));
+            MessageEntity newestPageMessage = newestMessage(rows);
+            long pageMaximum = newestPageMessage == null ? 0 : newestPageMessage.sequenceNumber;
+            storeMessages(scopedAccount, rows);
             if (newestPageMessage != null) {
                 database.conversationDao().advanceLatestMessage(
                         scopedAccount,
@@ -147,19 +171,20 @@ public final class ChatLocalStore {
     }
 
     /** Stores a backward history page without moving the independent forward delta cursor. */
-    public void persistHistoryPage(
+    public List<Models.WireMessage> persistHistoryPage(
             String accountId,
             String conversationId,
             List<Models.WireMessage> page,
             boolean historyComplete,
             String syncedAt) {
-        List<MessageEntity> rows = mapMessages(accountId, conversationId, page);
-        long pageMinimum = minSequence(rows);
-        MessageEntity newestPageMessage = newestMessage(rows);
         String scopedAccount = required(accountId, "accountId");
         String scopedConversation = required(conversationId, "conversationId");
-        database.runInTransaction(() -> {
-            if (!rows.isEmpty()) database.messageDao().upsertAll(rows);
+        return database.runInTransaction(() -> {
+            List<Models.WireMessage> visible = visiblePage(scopedAccount, scopedConversation, page);
+            List<MessageEntity> rows = mapMessages(scopedAccount, scopedConversation, visible);
+            long pageMinimum = minSequence(rows);
+            MessageEntity newestPageMessage = newestMessage(rows);
+            storeMessages(scopedAccount, rows);
             if (newestPageMessage != null) {
                 database.conversationDao().advanceLatestMessage(
                         scopedAccount,
@@ -180,6 +205,7 @@ public final class ChatLocalStore {
             state.historyComplete = state.historyComplete || historyComplete;
             state.lastSuccessfulSyncAt = syncedAt;
             database.conversationSyncStateDao().upsert(state);
+            return visible;
         });
     }
 
@@ -188,6 +214,8 @@ public final class ChatLocalStore {
         String scopedAccount = required(accountId, "accountId");
         database.runInTransaction(() -> {
             database.messageDao().deleteAllForAccount(scopedAccount);
+            database.messageRecallDao().deleteForAccount(scopedAccount);
+            database.attachmentUploadDao().deleteAllForAccount(scopedAccount);
             database.conversationSyncStateDao().deleteAllForAccount(scopedAccount);
             database.conversationDao().deleteAllForAccount(scopedAccount);
             database.friendshipDao().deleteAllForAccount(scopedAccount);
@@ -206,11 +234,72 @@ public final class ChatLocalStore {
         String account = required(accountId, "accountId");
         MessageEntity serverRow = MessageEntity.fromWireMessage(account, conversationId, wireMessage);
         database.runInTransaction(() -> {
-            database.messageDao().upsertAll(List.of(serverRow));
-            database.conversationDao().advanceLatestMessage(
-                    account, conversationId, wireMessage.sequenceNumber, wireMessage.createdAt);
+            ConversationEntity current = database.conversationDao().get(account, conversationId);
+            if (current == null || !current.settings().hidesSequence(wireMessage.sequenceNumber)) {
+                storeMessages(account, List.of(serverRow));
+                database.conversationDao().advanceLatestMessage(
+                        account, conversationId, wireMessage.sequenceNumber, wireMessage.createdAt);
+            }
             database.messageOutboxDao().delete(account, clientMessageId);
+            database.attachmentUploadDao().delete(account, clientMessageId);
         });
+    }
+
+    public void recordMessageRecall(String account, String conversation, Models.MessageRecall recall) {
+        saveRecalls(account, conversation, List.of(recall), false);
+    }
+
+    public void persistRecallPage(String account, String conversation, List<Models.MessageRecall> page) {
+        saveRecalls(account, conversation, page, true);
+    }
+
+    private void saveRecalls(String account, String conversation, List<Models.MessageRecall> recalls, boolean ordered) {
+        if (recalls.isEmpty()) return;
+        List<MessageRecallEntity> rows = new ArrayList<>(recalls.size());
+        for (Models.MessageRecall recall : recalls) {
+            rows.add(new MessageRecallEntity(account, conversation, recall.messageId().toString(),
+                    recall.recalledAt(), ordered ? recall.sequence() : 0));
+        }
+        database.runInTransaction(() -> {
+            if (ordered) database.messageRecallDao().upsertPage(rows);
+            else database.messageRecallDao().insertKnown(rows);
+            for (MessageRecallEntity row : rows) {
+                database.messageDao().applyRecall(account, conversation, row.messageId, row.recalledAt);
+            }
+        });
+    }
+
+    /** Runs in the same transaction as the upsert, so a delayed history page cannot undo a recall. */
+    private void storeMessages(String account, List<MessageEntity> messages) {
+        final int batchSize = 200;
+        for (int start = 0; start < messages.size(); start += batchSize) {
+            List<MessageEntity> batch = messages.subList(start, Math.min(messages.size(), start + batchSize));
+            List<MessageRecallEntity> known = new ArrayList<>();
+            List<String> ids = new ArrayList<>(batch.size());
+            for (MessageEntity message : batch) {
+                ids.add(message.messageId);
+                if (message.recalledAt != null) {
+                    known.add(new MessageRecallEntity(account, message.conversationId, message.messageId, message.recalledAt, 0));
+                }
+            }
+            if (!known.isEmpty()) database.messageRecallDao().insertKnown(known);
+            Map<String, String> timestamps = new HashMap<>();
+            for (MessageRecallEntity recall : database.messageRecallDao().find(account, ids)) {
+                timestamps.put(recall.messageId, recall.recalledAt);
+            }
+            for (MessageEntity message : batch) {
+                String recalledAt = timestamps.get(message.messageId);
+                if (recalledAt != null) message.applyRecall(recalledAt);
+            }
+            database.messageDao().upsertAll(batch);
+            List<String> sentAttachments = new ArrayList<>();
+            for (MessageEntity message : batch) {
+                if (account.equals(message.senderUserId) && "ATTACHMENT".equals(message.packetKind)) {
+                    sentAttachments.add(message.clientMessageId);
+                }
+            }
+            if (!sentAttachments.isEmpty()) database.attachmentUploadDao().deleteAcknowledged(account, sentAttachments);
+        }
     }
 
     private static List<MessageEntity> mapMessages(

@@ -55,6 +55,7 @@ dependencies {
 
     // WebSocket is used only for lightweight event IDs; ciphertext is fetched through the authenticated API.
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("io.github.webrtc-sdk:android:150.7871.10")
     implementation("com.google.zxing:core:3.5.4")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation("androidx.core:core:1.13.0")

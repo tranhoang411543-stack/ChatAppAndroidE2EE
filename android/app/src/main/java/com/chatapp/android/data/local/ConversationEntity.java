@@ -1,6 +1,7 @@
 package com.chatapp.android.data.local;
 
 import androidx.annotation.NonNull;
+import androidx.room.ColumnInfo;
 import androidx.room.Entity;
 import androidx.room.Index;
 import androidx.room.PrimaryKey;
@@ -36,6 +37,9 @@ public final class ConversationEntity {
     @NonNull public String memberUserIdsJson = "[]";
     @NonNull public String memberDisplayNamesJson = "{}";
     public long latestSequence;
+    @ColumnInfo(defaultValue = "0") public boolean notificationsMuted;
+    public Long clearedThroughSequence;
+    @ColumnInfo(defaultValue = "0") public long settingsVersion;
     public String latestActivityAt;
     public String snapshotAt;
 
@@ -66,6 +70,7 @@ public final class ConversationEntity {
                 ? snapshotAt
                 : conversation.latestMessage.createdAt;
         entity.snapshotAt = snapshotAt;
+        entity.applySettings(conversation.settings);
         return entity;
     }
 
@@ -84,7 +89,18 @@ public final class ConversationEntity {
                 decodeNames(memberDisplayNamesJson),
                 latestSequence,
                 latestMessage,
-                groupAvatarId);
+                groupAvatarId,
+                settings());
+    }
+
+    public Models.ConversationSettings settings() {
+        return new Models.ConversationSettings(notificationsMuted, clearedThroughSequence, settingsVersion);
+    }
+
+    public void applySettings(Models.ConversationSettings settings) {
+        notificationsMuted = settings.notificationsMuted();
+        clearedThroughSequence = settings.clearedThroughSequence();
+        settingsVersion = settings.version();
     }
 
     private static String encodeIds(List<UUID> ids) {

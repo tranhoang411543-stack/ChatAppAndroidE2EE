@@ -7,10 +7,12 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.os.SystemClock;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.GridView;
 import android.widget.TextView;
 
 import androidx.room.Room;
@@ -233,7 +235,7 @@ public final class OfflineActionsInstrumentation {
         @Override public void close() throws Exception { server.close(); }
     }
 
-    private static void verifyOfflineActions(Instrumentation instrumentation) throws Exception {
+    static void verifyOfflineActions(Instrumentation instrumentation) throws Exception {
         MainActivity activity = (MainActivity) instrumentation.startActivitySync(
                 new Intent(instrumentation.getTargetContext(), MainActivity.class)
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
@@ -256,20 +258,25 @@ public final class OfflineActionsInstrumentation {
                 setField(activity, "pendingDirectConversationId", conversationId);
                 setField(activity, "pendingDirectFriend", friend);
                 invoke(activity, "showConversation", new Class<?>[] {Models.Conversation.class}, direct);
-                View root = activity.findViewById(android.R.id.content);
-                EditText input = (EditText) findDescription(root, "Nhập tin nhắn đã mã hóa");
-                View send = findDescription(root, "Gửi tin nhắn");
-                View attach = findDescription(root, "Đính kèm tệp, ảnh hoặc chụp ảnh");
-                View image = findDescription(root, "Chọn ảnh từ thiết bị");
+                View composer = (View) field(activity, "conversationComposer");
+                EditText input = (EditText) findDescription(composer, "Nhập tin nhắn đã mã hóa");
+                View send = findDescription(composer, "Gửi tin nhắn");
+                View attach = findDescription(composer, "Đính kèm tệp, ảnh hoặc chụp ảnh");
+                View image = findDescription(composer, "Chọn ảnh hoặc video từ thiết bị");
                 require(input != null && send != null && attach != null && image != null, "Chat controls are missing.");
                 require(send.isEnabled() && attach.isEnabled() && image.isEnabled(), "Offline controls cannot be tapped.");
-                input.setText("Bản nháp thử");
-                send.performClick();
+                verifyEmojiPicker(activity, composer, input, send, attach, image);
                 attach.performClick();
                 image.performClick();
+                input.setText("Bản nháp thử");
+                requireComposerActions(send, attach, image, true);
+                send.performClick();
                 require("Bản nháp thử".contentEquals(input.getText()), "Offline actions changed the draft.");
                 require(conversationId.equals(((Models.Conversation) field(activity, "selectedConversation")).id),
                         "An offline action navigated away from the conversation.");
+            });
+            verifyEmojiPanelResizes(instrumentation, activity, direct.id);
+            onMain(instrumentation, () -> {
                 setField(activity, "pendingDirectConversationId", null);
                 setField(activity, "pendingDirectFriend", null);
                 invoke(activity, "showConversation", new Class<?>[] {Models.Conversation.class}, group);
@@ -277,13 +284,15 @@ public final class OfflineActionsInstrumentation {
                 EditText groupInput = (EditText) findDescription(groupComposer, "Nhập tin nhắn đã mã hóa");
                 View groupSend = findDescription(groupComposer, "Gửi tin nhắn");
                 View groupAttach = findDescription(groupComposer, "Đính kèm tệp, ảnh hoặc chụp ảnh");
-                View groupImage = findDescription(groupComposer, "Chọn ảnh từ thiết bị");
+                View groupImage = findDescription(groupComposer, "Chọn ảnh hoặc video từ thiết bị");
                 require(groupInput != null && groupSend.isEnabled() && groupAttach.isEnabled() && groupImage.isEnabled(),
                         "Offline group controls cannot be tapped.");
-                groupInput.setText("Bản nháp nhóm");
-                groupSend.performClick();
+                verifyEmojiPicker(activity, groupComposer, groupInput, groupSend, groupAttach, groupImage);
                 groupAttach.performClick();
                 groupImage.performClick();
+                groupInput.setText("Bản nháp nhóm");
+                requireComposerActions(groupSend, groupAttach, groupImage, true);
+                groupSend.performClick();
                 require("Bản nháp nhóm".contentEquals(groupInput.getText()), "Offline group actions changed the draft.");
                 invoke(activity, "setChatStatus", new Class<?>[] {String.class}, "○ Mất mạng · đang dùng tin đã lưu");
                 require(((TextView) field(activity, "chatStatus")).getVisibility() == View.GONE,
@@ -306,6 +315,81 @@ public final class OfflineActionsInstrumentation {
                 activity.finish();
             });
         }
+    }
+
+    private static void verifyEmojiPicker(MainActivity activity, View composer, EditText input,
+            View send, View attach, View image) throws Exception {
+        View emojiButton = findDescription(composer, "Chèn emoji");
+        GridView picker = (GridView) field(activity, "conversationEmojiPicker");
+        ViewGroup row = (ViewGroup) input.getParent();
+        int inputPosition = row.indexOfChild(input);
+        require(emojiButton != null && row.indexOfChild(emojiButton) == inputPosition - 1
+                        && row.indexOfChild(attach) == inputPosition + 1
+                        && row.indexOfChild(image) == inputPosition + 2
+                        && row.indexOfChild(send) == inputPosition + 3,
+                "The emoji and send controls are on the wrong sides of the draft.");
+        CharSequence hint = input.getHint();
+        require(hint != null && !hint.toString().isBlank(), "The empty draft lost its hint.");
+        requireComposerActions(send, attach, image, false);
+        require(picker.getVisibility() == View.GONE, "The emoji panel opened without a click.");
+        emojiButton.performClick();
+        require(picker.getVisibility() == View.VISIBLE, "The emoji button did not open the panel.");
+
+        View cell = picker.getAdapter().getView(0, null, picker);
+        String emoji = picker.getAdapter().getItem(0).toString();
+        picker.performItemClick(cell, 0, picker.getAdapter().getItemId(0));
+        require(emoji.contentEquals(input.getText()), "Selecting an emoji did not add it to the draft.");
+        requireComposerActions(send, attach, image, true);
+
+        input.setText("abcde");
+        input.setSelection(1, 4);
+        picker.performItemClick(cell, 0, picker.getAdapter().getItemId(0));
+        require(("a" + emoji + "e").contentEquals(input.getText())
+                        && input.getSelectionStart() == 1 + emoji.length()
+                        && input.getSelectionEnd() == input.getSelectionStart(),
+                "The emoji did not replace the selected text or position the caret correctly.");
+        input.setText("");
+        require(hint.equals(input.getHint()), "Clearing the draft changed its hint.");
+        requireComposerActions(send, attach, image, false);
+        emojiButton.performClick();
+        require(picker.getVisibility() == View.GONE, "Tapping the emoji button again did not close the panel.");
+    }
+
+    private static void requireComposerActions(View send, View attach, View image, boolean composing) {
+        require(send.getVisibility() == (composing ? View.VISIBLE : View.GONE)
+                        && attach.getVisibility() == (composing ? View.GONE : View.VISIBLE)
+                        && image.getVisibility() == attach.getVisibility(),
+                "The draft did not switch between attachment and send controls.");
+    }
+
+    private static void verifyEmojiPanelResizes(Instrumentation test, MainActivity activity, UUID conversationId)
+            throws Exception {
+        test.waitForIdleSync();
+        int[] before = new int[2];
+        onMain(test, () -> {
+            View composer = (View) field(activity, "conversationComposer");
+            EditText input = (EditText) field(activity, "conversationMessageInput");
+            require(input != null && input.getHeight() > 0, "The draft composer has not been laid out.");
+            input.getLocationOnScreen(before);
+            findDescription(composer, "Chèn emoji").performClick();
+        });
+        test.waitForIdleSync();
+        onMain(test, () -> {
+            View input = (View) field(activity, "conversationMessageInput");
+            View panel = (View) field(activity, "conversationEmojiPicker");
+            int[] after = new int[2];
+            input.getLocationOnScreen(after);
+            require(panel.isShown() && panel.getHeight() > 0 && after[1] < before[1],
+                    "The emoji panel did not make room below the composer.");
+        });
+        test.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+        test.waitForIdleSync();
+        onMain(test, () -> {
+            Models.Conversation active = (Models.Conversation) field(activity, "selectedConversation");
+            View panel = (View) field(activity, "conversationEmojiPicker");
+            require(active != null && conversationId.equals(active.id) && panel.getVisibility() == View.GONE,
+                    "Back did not close the emoji panel inside the conversation.");
+        });
     }
 
     private static View findDescription(View view, String description) {

@@ -25,4 +25,7 @@ public interface FriendshipDao {
 
     @Query("DELETE FROM friendships WHERE accountId = :accountId")
     void deleteAllForAccount(String accountId);
+
+    @Query("DELETE FROM friendships WHERE accountId = :accountId AND otherUserId = :friendId AND status = 'ACCEPTED'")
+    void deleteAccepted(String accountId, String friendId);
 }

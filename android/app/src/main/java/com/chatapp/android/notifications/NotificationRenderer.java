@@ -2,6 +2,7 @@ package com.chatapp.android.notifications;
 
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.os.Bundle;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
@@ -23,15 +24,16 @@ import com.chatapp.android.R;
 import java.util.UUID;
 
 /** Renders a two-line message preview on the left and a circular conversation avatar on the right. */
-final class NotificationRenderer {
+public final class NotificationRenderer {
     private static final String CHANNEL_ID = "chat_messages";
     private static final String CHANNEL_NAME = "Tin nhắn mới";
     private static final int AVATAR_SIZE_DP = 48;
+    private static final String MESSAGE_SEQUENCE = "chat_message_sequence";
 
     private NotificationRenderer() {}
 
     static void show(Context context, UUID messageId, UUID conversationId,
-            String title, String body, Bitmap avatar, String createdAt) {
+            String title, String body, Bitmap avatar, String createdAt, long sequence) {
         Context app = context.getApplicationContext();
         ensureChannel(app);
         RemoteViews content = new RemoteViews(app.getPackageName(), R.layout.notification_message);
@@ -47,6 +49,8 @@ final class NotificationRenderer {
         int requestCode = messageId.hashCode() & 0x7fffffff;
         PendingIntent pendingIntent = PendingIntent.getActivity(app, requestCode, open,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Bundle extras = new Bundle();
+        extras.putLong(MESSAGE_SEQUENCE, sequence);
         NotificationCompat.Builder notification = new NotificationCompat.Builder(app, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_notification_chat)
                 .setContentTitle(title)
@@ -55,6 +59,7 @@ final class NotificationRenderer {
                 .setCustomContentView(content)
                 .setCustomBigContentView(content)
                 .setContentIntent(pendingIntent)
+                .addExtras(extras)
                 .setCategory(NotificationCompat.CATEGORY_MESSAGE)
                 .setWhen(notificationTimeMillis(createdAt))
                 .setShowWhen(true)
@@ -63,6 +68,18 @@ final class NotificationRenderer {
                 .setOnlyAlertOnce(true);
         NotificationManagerCompat.from(app).notify("message-" + conversationId,
                 requestCode, notification.build());
+    }
+
+    public static synchronized void cancelConversation(Context context, UUID conversationId, long throughSequence) {
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (manager == null) return;
+        String tag = "message-" + conversationId;
+        for (android.service.notification.StatusBarNotification active : manager.getActiveNotifications()) {
+            if (tag.equals(active.getTag())
+                    && active.getNotification().extras.getLong(MESSAGE_SEQUENCE, 0) <= throughSequence) {
+                manager.cancel(tag, active.getId());
+            }
+        }
     }
 
     static synchronized boolean wasDisplayed(Context context, UUID messageId) {

@@ -2,6 +2,8 @@ package com.chatapp.android.storage;
 
 import android.content.Context;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import com.chatapp.android.crypto.AttachmentCrypto;
 import com.chatapp.android.crypto.Base64Url;
 import com.chatapp.android.crypto.ConversationKeyManager;
@@ -9,25 +11,46 @@ import com.chatapp.android.crypto.DeviceIdentityManager;
 import com.chatapp.android.model.Models;
 import com.chatapp.android.model.Session;
 import com.chatapp.android.network.ApiClient;
+import com.chatapp.android.network.NetworkStatus;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.function.BiConsumer;
+import java.util.function.IntConsumer;
 
 /** Verifies an attachment against its authenticated message description before exposing a file. */
 public final class AttachmentDownloader implements AutoCloseable {
+    private static boolean stalePreviewsRemoved;
+    private static final String GALLERY_STORAGE_FULL = "Bộ nhớ thiết bị không đủ để lưu tệp.";
     private final Context appContext;
     private final ApiClient api;
     private final ConversationKeyManager conversationKeys;
     private final ExecutorService cryptoIo = Executors.newSingleThreadExecutor();
+    private final Handler main = new Handler(Looper.getMainLooper());
 
     public AttachmentDownloader(Context context, ApiClient api, ConversationKeyManager conversationKeys) {
         this.appContext = context.getApplicationContext();
         this.api = api;
         this.conversationKeys = conversationKeys;
+        cryptoIo.execute(() -> removeStalePreviews(appContext));
+    }
+
+    private static synchronized void removeStalePreviews(Context context) {
+        if (stalePreviewsRemoved) return;
+        File directory = new File(context.getCacheDir(), "chat-attachment-previews");
+        File[] files = directory.listFiles(file -> file.isFile()
+                && (file.getName().endsWith(".preview") || file.getName().endsWith(".part")));
+        if (files != null) for (File file : files) file.delete();
+        stalePreviewsRemoved = true;
     }
 
     public enum FailureReason {
@@ -36,10 +59,10 @@ public final class AttachmentDownloader implements AutoCloseable {
         OTHER
     }
 
-    public interface Callback {
-        void onProgress(String status);
+    public interface DownloadProgress {
+        default void onProgress(String status) { }
 
-        void onSuccess(File decryptedFile);
+        default void onChunksDownloaded(int completed, int total) { }
 
         void onFailure(String userMessage);
 
@@ -48,38 +71,212 @@ public final class AttachmentDownloader implements AutoCloseable {
         }
     }
 
+    public interface Callback extends DownloadProgress {
+        void onSuccess(File decryptedFile);
+
+        default void onSuccess(File decryptedFile, List<String> verifiedChunkSha256) { onSuccess(decryptedFile); }
+    }
+
+    public interface MediaSaveCallback extends DownloadProgress {
+        void onSaved();
+    }
+
+    private enum OutputKind {
+        PRIVATE_FILE(null), PREVIEW(null), GALLERY_IMAGE(GalleryMedia.Kind.IMAGE), GALLERY_VIDEO(GalleryMedia.Kind.VIDEO);
+
+        final GalleryMedia.Kind galleryKind;
+
+        OutputKind(GalleryMedia.Kind galleryKind) {
+            this.galleryKind = galleryKind;
+        }
+    }
+
+    public interface VideoCallback {
+        void onSuccess(VerifiedVideoSource source);
+
+        void onFailure(String message, FailureReason reason);
+    }
+
+    public void openVideoSource(UUID conversationId, Models.AttachmentReference reference,
+            DeviceIdentityManager.DeviceIdentity identity, VideoAttachmentCache.Entry disk,
+            boolean playback, VideoCallback callback) {
+        Session session = api.currentSessionOrNull();
+        if (session == null || identity == null || !session.deviceId().equals(identity.deviceId())
+                || !disk.belongsTo(session) || !disk.isUsable()) {
+            callback.onFailure("Vui lòng đăng nhập lại.", FailureReason.OTHER);
+            return;
+        }
+        if (!NetworkStatus.hasInternetNetwork(appContext)) {
+            try {
+                cryptoIo.execute(() -> {
+                    if (disk.hasCompleteVideo()) {
+                        loadVideoKey(conversationId, reference, identity, disk, session, false, false, callback);
+                    } else {
+                        main.post(() -> callback.onFailure(
+                                "Hãy kết nối mạng để tải phần video còn thiếu.", FailureReason.NETWORK_UNAVAILABLE));
+                    }
+                });
+            } catch (RejectedExecutionException closed) {
+                callback.onFailure("Không thể mở video. Hãy thử lại.", FailureReason.OTHER);
+            }
+            return;
+        }
+        String accountId = session.userId().toString();
+        api.attachmentManifest(reference.attachmentId(), accountId, new ApiClient.Callback<>() {
+            @Override public void onSuccess(Models.AttachmentManifest manifest) {
+                if (!matchesManifest(conversationId, reference, manifest)) {
+                    callback.onFailure("Thông tin video không khớp với tin nhắn.", FailureReason.OTHER);
+                    return;
+                }
+                loadVideoKey(conversationId, reference, identity, disk, session, true, playback, callback);
+            }
+
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                if (failure.httpStatus() == 403 || failure.httpStatus() == 404) disk.discardLocalCopy();
+                callback.onFailure(failure.getMessage(), failureReason(failure));
+            }
+        });
+    }
+
+    private void loadVideoKey(UUID conversationId, Models.AttachmentReference reference,
+            DeviceIdentityManager.DeviceIdentity identity, VideoAttachmentCache.Entry disk, Session owner,
+            boolean online, boolean readAhead, VideoCallback callback) {
+        conversationKeys.keyForId(conversationId, reference.keyId(), identity, new ApiClient.Callback<>() {
+            @Override public void onSuccess(byte[] key) {
+                Session current = api.currentSessionOrNull();
+                if (current == null || !disk.belongsTo(current) || !disk.isUsable()) {
+                    Arrays.fill(key, (byte) 0);
+                    main.post(() -> callback.onFailure("Vui lòng đăng nhập lại.", FailureReason.OTHER));
+                    return;
+                }
+                try {
+                    VerifiedVideoSource source = new VerifiedVideoSource(conversationId, reference, key, index -> {
+                        if (!online) return CompletableFuture.failedFuture(new IOException("Video chunk is unavailable offline."));
+                        return requestChunk(reference.attachmentId(), index, owner.userId().toString());
+                    }, disk, readAhead);
+                    main.post(() -> callback.onSuccess(source));
+                } catch (IOException | RuntimeException invalid) {
+                    Arrays.fill(key, (byte) 0);
+                    main.post(() -> callback.onFailure("Không thể chuẩn bị video.", FailureReason.OTHER));
+                }
+            }
+
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                main.post(() -> callback.onFailure(failure.getMessage(), failureReason(failure)));
+            }
+        });
+    }
+
     public void downloadAndDecrypt(UUID conversationId, Models.AttachmentReference reference,
             DeviceIdentityManager.DeviceIdentity identity, Callback callback) {
-        download(conversationId, reference, identity, callback, false);
+        download(conversationId, reference, identity, callback, OutputKind.PRIVATE_FILE, null, callback::onSuccess);
     }
 
     public void downloadAndDecryptPreview(UUID conversationId, Models.AttachmentReference reference,
             DeviceIdentityManager.DeviceIdentity identity, Callback callback) {
-        download(conversationId, reference, identity, callback, true);
+        download(conversationId, reference, identity, callback, OutputKind.PREVIEW, null, callback::onSuccess);
+    }
+
+    public void downloadVideoPreview(UUID conversationId, Models.AttachmentReference reference,
+            DeviceIdentityManager.DeviceIdentity identity, VideoAttachmentCache.Entry disk, Callback callback) {
+        download(conversationId, reference, identity, callback, OutputKind.PREVIEW, disk, callback::onSuccess);
+    }
+
+    public void saveVideoToGallery(UUID conversationId, Models.AttachmentReference reference,
+            DeviceIdentityManager.DeviceIdentity identity, VideoAttachmentCache.Entry disk, MediaSaveCallback callback) {
+        download(conversationId, reference, identity, callback, OutputKind.GALLERY_VIDEO, disk,
+                (ignoredFile, ignoredHashes) -> callback.onSaved());
+    }
+
+    public void saveImageToGallery(UUID conversationId, Models.AttachmentReference reference,
+            DeviceIdentityManager.DeviceIdentity identity, MediaSaveCallback callback) {
+        download(conversationId, reference, identity, callback, OutputKind.GALLERY_IMAGE, null,
+                (ignoredFile, ignoredHashes) -> callback.onSaved());
+    }
+
+    public interface ForwardCallback {
+        void onSuccess(ForwardAttachmentSource source);
+        void onFailure(ApiClient.ApiFailure failure);
+        void onFailure(String message);
+    }
+
+    public void openForForwarding(UUID conversationId, Models.AttachmentReference reference,
+            DeviceIdentityManager.DeviceIdentity identity, VideoAttachmentCache.Entry disk,
+            IntConsumer progress, ForwardCallback callback) {
+        Session owner = api.currentSessionOrNull();
+        if (owner == null || identity == null || !owner.deviceId().equals(identity.deviceId())
+                || (disk != null && (!disk.belongsTo(owner) || !disk.isUsable()))) {
+            callback.onFailure("Không thể mở tệp gốc. Hãy thử lại.");
+            return;
+        }
+        String accountId = owner.userId().toString();
+        api.attachmentManifest(reference.attachmentId(), accountId, new ApiClient.Callback<>() {
+            @Override public void onSuccess(Models.AttachmentManifest manifest) {
+                if (!matchesManifest(conversationId, reference, manifest)) {
+                    callback.onFailure("Thông tin tệp gốc không khớp với tin nhắn.");
+                    return;
+                }
+                conversationKeys.keyForId(conversationId, manifest.keyId, identity, new ApiClient.Callback<>() {
+                    @Override public void onSuccess(byte[] key) {
+                        try {
+                            cryptoIo.execute(() -> {
+                                try {
+                                    ForwardAttachmentSource source = new ForwardAttachmentSource(conversationId,
+                                            reference, key, disk, index -> requestChunk(manifest.id, index, accountId), progress);
+                                    main.post(() -> callback.onSuccess(source));
+                                } catch (Exception invalid) {
+                                    Arrays.fill(key, (byte) 0);
+                                    main.post(() -> callback.onFailure("Không thể chuẩn bị tệp gốc."));
+                                }
+                            });
+                        } catch (RejectedExecutionException closed) {
+                            Arrays.fill(key, (byte) 0);
+                            callback.onFailure("Không thể chuẩn bị tệp gốc.");
+                        }
+                    }
+
+                    @Override public void onFailure(ApiClient.ApiFailure failure) { callback.onFailure(failure); }
+                });
+            }
+
+            @Override public void onFailure(ApiClient.ApiFailure failure) { callback.onFailure(failure); }
+        });
+    }
+
+    private CompletableFuture<byte[]> requestChunk(UUID attachmentId, int index, String accountId) {
+        CompletableFuture<byte[]> result = new CompletableFuture<>();
+        api.downloadAttachmentChunk(attachmentId, index, accountId, new ApiClient.Callback<>() {
+            @Override public void onSuccess(byte[] chunk) { result.complete(chunk); }
+            @Override public void onFailure(ApiClient.ApiFailure failure) { result.completeExceptionally(failure); }
+        });
+        return result;
     }
 
     private void download(UUID conversationId, Models.AttachmentReference reference,
-            DeviceIdentityManager.DeviceIdentity identity, Callback callback, boolean preview) {
+            DeviceIdentityManager.DeviceIdentity identity, DownloadProgress callback, OutputKind outputKind,
+            VideoAttachmentCache.Entry disk, BiConsumer<File, List<String>> onSuccess) {
         Session session = api.currentSessionOrNull();
-        if (session == null || identity == null || !session.deviceId().equals(identity.deviceId())) {
+        if (session == null || identity == null || !session.deviceId().equals(identity.deviceId())
+                || (disk != null && (!disk.belongsTo(session) || !disk.isUsable()))) {
             callback.onFailure("Vui lòng đăng nhập lại.");
             return;
         }
         String accountId = session.userId().toString();
         api.attachmentManifest(reference.attachmentId(), accountId, new ApiClient.Callback<>() {
             @Override public void onSuccess(Models.AttachmentManifest manifest) {
-                if (!conversationId.equals(manifest.conversationId) || !reference.attachmentId().equals(manifest.id)
-                        || !reference.keyId().equals(manifest.keyId) || !reference.senderDeviceId().equals(manifest.uploaderDeviceId)
-
-                        || reference.chunkCount() != manifest.expectedChunkCount
-                        || reference.originalSize() + 28L * manifest.expectedChunkCount != manifest.expectedSize
-                        || !reference.ciphertextSha256().equals(manifest.ciphertextSha256)) {
+                if (!matchesManifest(conversationId, reference, manifest)) {
                     callback.onFailure("Thông tin tệp không khớp với tin nhắn.");
                     return;
                 }
                 conversationKeys.keyForId(conversationId, manifest.keyId, identity, new ApiClient.Callback<>() {
                     @Override public void onSuccess(byte[] key) {
-                        cryptoIo.execute(() -> beginDownload(manifest, reference, accountId, key, callback, preview));
+                        try {
+                            cryptoIo.execute(() -> beginDownload(manifest, reference, accountId, key,
+                                    callback, outputKind, disk, onSuccess));
+                        } catch (RejectedExecutionException closed) {
+                            Arrays.fill(key, (byte) 0);
+                            callback.onFailure("Không thể chuẩn bị tải tệp.");
+                        }
                     }
                     @Override public void onFailure(ApiClient.ApiFailure failure) {
                         callback.onFailure(failure.getMessage(), failureReason(failure));
@@ -92,89 +289,167 @@ public final class AttachmentDownloader implements AutoCloseable {
         });
     }
 
+    private static boolean matchesManifest(UUID conversationId, Models.AttachmentReference reference,
+            Models.AttachmentManifest manifest) {
+        return conversationId.equals(manifest.conversationId) && reference.attachmentId().equals(manifest.id)
+                && reference.keyId().equals(manifest.keyId) && reference.senderDeviceId().equals(manifest.uploaderDeviceId)
+                && reference.chunkCount() == manifest.expectedChunkCount
+                && reference.originalSize() == manifest.expectedSize - 28L * manifest.expectedChunkCount
+                && reference.ciphertextSha256().equals(manifest.ciphertextSha256);
+    }
+
     private void beginDownload(Models.AttachmentManifest manifest, Models.AttachmentReference reference,
-            String accountId, byte[] fileKey, Callback callback, boolean preview) {
-        File temporary = null;
+            String accountId, byte[] fileKey, DownloadProgress callback, OutputKind outputKind,
+            VideoAttachmentCache.Entry disk, BiConsumer<File, List<String>> onSuccess) {
+        DownloadDestination destination = null;
+        DownloadJob job = null;
         try {
-            File destinationDirectory;
-            File destination;
-            if (preview) {
-                destinationDirectory = new File(appContext.getCacheDir(), "chat-attachment-previews");
-                destination = new File(destinationDirectory, UUID.randomUUID() + ".preview");
-            } else {
-                destinationDirectory = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-                if (destinationDirectory == null
-                        && !(destinationDirectory = appContext.getFilesDir()).isDirectory()) {
-                    throw new IllegalStateException("Không thể tạo thư mục tệp nội bộ.");
-                }
-                destination = uniqueDestination(destinationDirectory, safeFileName(reference.name()));
-            }
-            if (!destinationDirectory.exists() && !destinationDirectory.mkdirs()) {
-                throw new IllegalStateException("Không thể tạo thư mục tệp đã giải mã.");
-            }
-            temporary = File.createTempFile(".attachment-", ".part", destinationDirectory);
-            DownloadJob job = new DownloadJob(manifest, fileKey, accountId, reference.originalSize(), temporary, destination, callback);
+            destination = prepareDestination(reference, outputKind);
+            job = new DownloadJob(manifest, fileKey, accountId, reference.originalSize(), destination,
+                    callback, disk, onSuccess);
             job.requestNext();
-        } catch (Exception exception) {
-            Arrays.fill(fileKey, (byte) 0);
-            if (temporary != null) temporary.delete();
-            callback.onFailure("Không thể chuẩn bị tệp tải xuống.");
+        } catch (Exception failure) {
+            String message = outputKind.galleryKind != null && GalleryMedia.isStorageFull(failure)
+                    ? GALLERY_STORAGE_FULL : "Không thể chuẩn bị tệp tải xuống.";
+            if (job != null) {
+                job.abort(message);
+            } else {
+                Arrays.fill(fileKey, (byte) 0);
+                if (destination != null) destination.discard();
+                callback.onFailure(message);
+            }
+        }
+    }
+
+    private DownloadDestination prepareDestination(Models.AttachmentReference reference, OutputKind kind) throws IOException {
+        if (kind.galleryKind != null) {
+            GalleryMedia gallery = GalleryMedia.create(appContext, kind.galleryKind, safeFileName(reference.name()),
+                    reference.mimeType(), reference.originalSize());
+            return new DownloadDestination(null, null, gallery);
+        }
+
+        File directory;
+        File file;
+        if (kind == OutputKind.PREVIEW) {
+            directory = new File(appContext.getCacheDir(), "chat-attachment-previews");
+            file = new File(directory, UUID.randomUUID() + ".preview");
+        } else {
+            directory = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+            if (directory == null) directory = appContext.getFilesDir();
+            file = uniqueDestination(directory, safeFileName(reference.name()));
+        }
+        if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException("Could not create the attachment directory.");
+
+        File temporary = File.createTempFile(".attachment-", ".part", directory);
+        return new DownloadDestination(temporary, file, null);
+    }
+
+    private record DownloadDestination(File temporary, File file, GalleryMedia gallery) {
+        FileOutputStream open() throws IOException {
+            return gallery == null ? new FileOutputStream(temporary) : gallery.open();
+        }
+
+        void publish() throws IOException {
+            if (gallery != null) {
+                gallery.publish();
+            } else if (file.exists() || !temporary.renameTo(file)) {
+                throw new IOException("Could not finalize the attachment.");
+            }
+        }
+
+        void discard() {
+            if (gallery != null) gallery.discard();
+            else temporary.delete();
+        }
+
+        String writeFailure(Exception failure, String fallback) {
+            return gallery != null && GalleryMedia.isStorageFull(failure) ? GALLERY_STORAGE_FULL : fallback;
         }
     }
 
     private final class DownloadJob {
         private final Models.AttachmentManifest manifest;
         private final byte[] fileKey;
-        private final File temporary;
         private final String accountId;
         private final long originalSize;
-        private long decodedSize;
-        private final File destination;
-        private final Callback callback;
+        private final DownloadDestination destination;
+        private final DownloadProgress callback;
+        private final VideoAttachmentCache.Entry disk;
+        private final BiConsumer<File, List<String>> onSuccess;
+        private final List<String> localHashes;
+        private final ArrayList<String> chunkHashes;
+        private final MessageDigest chunkDigest;
         private final MessageDigest ciphertextDigest;
         private FileOutputStream output;
+        private long decodedSize;
         private int index;
 
-        private DownloadJob(
-                Models.AttachmentManifest manifest,
-                byte[] fileKey, String accountId, long originalSize,
-                File temporary,
-                File destination,
-                Callback callback) throws Exception {
+        private DownloadJob(Models.AttachmentManifest manifest, byte[] fileKey, String accountId, long originalSize,
+                DownloadDestination destination, DownloadProgress callback, VideoAttachmentCache.Entry disk,
+                BiConsumer<File, List<String>> onSuccess) throws Exception {
             this.manifest = manifest;
             this.fileKey = fileKey;
             this.accountId = accountId;
             this.originalSize = originalSize;
-            this.temporary = temporary;
             this.destination = destination;
             this.callback = callback;
+            this.disk = disk;
+            this.onSuccess = onSuccess;
+            Models.AttachmentReference cached = disk == null ? null : disk.playbackReference();
+            this.localHashes = cached == null ? List.of() : cached.chunkSha256();
+            boolean collectChunkHashes = disk != null && manifest.expectedChunkCount <= AttachmentCrypto.MAX_VIDEO_CHUNK_HASHES;
+            this.chunkHashes = collectChunkHashes ? new ArrayList<>() : null;
+            this.chunkDigest = collectChunkHashes ? MessageDigest.getInstance("SHA-256") : null;
             this.ciphertextDigest = MessageDigest.getInstance("SHA-256");
-            this.output = new FileOutputStream(temporary, false);
-            this.index = 0;
+            this.output = destination.open();
         }
 
         private void requestNext() {
+            if (cryptoIo.isShutdown()) {
+                abort("Không thể hoàn tất tệp tải xuống.");
+                return;
+            }
             if (index >= manifest.expectedChunkCount) {
-                cryptoIo.execute(this::finish);
+                finish();
                 return;
             }
             callback.onProgress("Đang tải và giải mã tệp " + (index + 1) + "/" + manifest.expectedChunkCount + "…");
+            if (!localHashes.isEmpty()) {
+                byte[] cached = disk.readChunk(index);
+                if (cached != null) {
+                    String digest = Base64Url.encode(chunkDigest.digest(cached));
+                    if (localHashes.get(index).equals(digest)) {
+                        dispatch(() -> handleChunk(cached, true));
+                        return;
+                    }
+                    disk.discardChunk(index);
+                }
+            }
             api.downloadAttachmentChunk(manifest.id, index, accountId, new ApiClient.Callback<>() {
                 @Override
                 public void onSuccess(byte[] ciphertextChunk) {
-                    cryptoIo.execute(() -> handleChunk(ciphertextChunk));
+                    dispatch(() -> handleChunk(ciphertextChunk, false));
                 }
 
                 @Override
                 public void onFailure(ApiClient.ApiFailure failure) {
-                    abort(failure.getMessage(), failureReason(failure));
+                    dispatch(() -> abort(failure.getMessage(), failureReason(failure)));
                 }
             });
         }
 
-        private void handleChunk(byte[] wireChunk) {
+        private void dispatch(Runnable operation) {
+            try {
+                cryptoIo.execute(operation);
+            } catch (RejectedExecutionException closing) {
+                abort("Không thể hoàn tất tệp tải xuống.");
+            }
+        }
+
+        private void handleChunk(byte[] wireChunk, boolean fromDisk) {
             try {
                 ciphertextDigest.update(wireChunk);
+                if (chunkDigest != null) chunkHashes.add(Base64Url.encode(chunkDigest.digest(wireChunk)));
                 byte[] plaintext = AttachmentCrypto.decryptChunk(
                         fileKey, manifest.conversationId, manifest.keyId, manifest.uploaderDeviceId,
                         manifest.id, index, wireChunk);
@@ -185,8 +460,14 @@ public final class AttachmentDownloader implements AutoCloseable {
                 } finally {
                     Arrays.fill(plaintext, (byte) 0);
                 }
+                if (chunkHashes != null && !fromDisk) {
+                    disk.storeDownloadChunk(index, wireChunk, originalSize - decodedSize);
+                }
                 index++;
+                callback.onChunksDownloaded(index, manifest.expectedChunkCount);
                 requestNext();
+            } catch (IOException failure) {
+                abort(destination.writeFailure(failure, "Không thể ghi tệp xuống thiết bị."));
             } catch (Exception exception) {
                 abort("Tệp tải xuống không vượt qua kiểm tra toàn vẹn.");
             }
@@ -201,17 +482,18 @@ public final class AttachmentDownloader implements AutoCloseable {
                     throw new IllegalStateException("Hash ciphertext tổng không khớp.");
                 }
                 Session current = api.currentSessionOrNull();
-                if (current == null || !accountId.equals(current.userId().toString())) {
+                if (current == null || !accountId.equals(current.userId().toString())
+                        || (destination.gallery() != null && disk != null && (!disk.belongsTo(current) || !disk.isUsable()))) {
                     throw new IllegalStateException("Chat session changed.");
                 }
-                if (destination.exists() || !temporary.renameTo(destination)) {
-                    throw new IllegalStateException("Không thể hoàn tất tệp đã giải mã.");
-                }
-                Arrays.fill(fileKey, (byte) 0);
-                callback.onSuccess(destination);
-            } catch (Exception exception) {
-                abort("Không thể lưu tệp đã tải.");
+                if (chunkHashes != null) disk.storeVerifiedHashes(chunkHashes);
+                destination.publish();
+            } catch (Exception failure) {
+                abort(destination.writeFailure(failure, "Không thể lưu tệp đã tải."));
+                return;
             }
+            Arrays.fill(fileKey, (byte) 0);
+            onSuccess.accept(destination.file(), chunkHashes == null ? List.of() : List.copyOf(chunkHashes));
         }
 
         private void abort(String message) {
@@ -219,20 +501,15 @@ public final class AttachmentDownloader implements AutoCloseable {
         }
 
         private void abort(String message, FailureReason reason) {
-            cryptoIo.execute(() -> {
-                try {
-                    if (output != null) {
-                        output.close();
-                    }
-                } catch (Exception ignored) {
-                    // Best-effort cleanup of a private partial plaintext file.
-                }
-                Arrays.fill(fileKey, (byte) 0);
-                if (temporary.isFile()) {
-                    temporary.delete();
-                }
-                callback.onFailure(message, reason);
-            });
+            try {
+                if (output != null) output.close();
+            } catch (IOException ignored) {
+                // Continue deleting the partial output.
+            }
+            output = null;
+            Arrays.fill(fileKey, (byte) 0);
+            destination.discard();
+            callback.onFailure(message, reason);
         }
     }
 
@@ -269,6 +546,6 @@ public final class AttachmentDownloader implements AutoCloseable {
 
     @Override
     public void close() {
-        cryptoIo.shutdownNow();
+        cryptoIo.shutdown();
     }
 }

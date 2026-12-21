@@ -3,13 +3,13 @@ import {
   IsNotEmpty,
   IsString,
   IsUUID,
-  Max,
   MaxLength,
   Min,
 } from "class-validator";
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Headers,
   HttpCode,
@@ -44,7 +44,7 @@ import {
 } from "./common";
 import { AuthGuard } from "./auth.service";
 import { RealtimeService } from "./realtime";
-import { lockActiveChatDevice, lockWritableChat, MAX_ATTACHMENT_CHUNKS, requireChatFields,
+import { lockActiveChatDevice, lockWritableChat, requireAttachmentNonceReservation, requireChatFields,
   requireChatNonce, requireGroupKeyCoverage } from "./chat-keys";
 
 export class InitiateAttachmentDto {
@@ -61,7 +61,6 @@ export class InitiateAttachmentDto {
 
   @IsInt()
   @Min(1)
-  @Max(MAX_ATTACHMENT_CHUNKS)
   expectedChunkCount!: number;
 
   @IsString()
@@ -108,7 +107,6 @@ interface AttachmentEvent {
 @Injectable()
 export class AttachmentService {
   private readonly root = resolve(process.env.CHATAPP_STORAGE_ROOT || "storage");
-  private readonly maxAttachmentBytes = 25 * 1024 * 1024;
   private readonly maxChunkBytes = 1024 * 1024;
 
   constructor(
@@ -129,7 +127,7 @@ export class AttachmentService {
       await lockActiveChatDevice(client, actor);
       const chat = await lockWritableChat(client, actor, conversationId, keyId);
       await requireGroupKeyCoverage(client, chat);
-      if (request.expectedSize > this.maxAttachmentBytes || request.expectedSize <= 28 * request.expectedChunkCount ||
+      if (!Number.isSafeInteger(request.expectedSize) || request.expectedSize <= 28 * request.expectedChunkCount ||
           Math.ceil(request.expectedSize / this.maxChunkBytes) !== request.expectedChunkCount) {
         throw badRequest("ATTACHMENT_CHUNK_COUNT_INVALID", "The encrypted size and chunk count do not match.");
       }
@@ -143,12 +141,12 @@ export class AttachmentService {
             (existing.ciphertext_sha256 as Buffer).equals(totalHash)) return this.response(existing);
         throw conflict("ATTACHMENT_ID_ALREADY_USED", "This attachment ID is already in use.");
       }
-      const reserved = await client.query(
-        "SELECT 1 FROM chat_nonces WHERE reservation_id=$1 AND key_id=$2 AND device_id=$3 " +
-        "AND client_message_id=$4 AND attachment_id=$5 AND ordinal=0 AND expires_at>now()",
-        [reservationId, keyId, actor.deviceId, clientMessageId, attachmentId],
+      const { chunkLimit } = await requireAttachmentNonceReservation(
+        client, actor, keyId, clientMessageId, attachmentId, reservationId,
       );
-      if (!reserved.rowCount) throw conflict("CHAT_NONCE_NOT_RESERVED", "Attachment reservation expired.");
+      if (request.expectedChunkCount > chunkLimit) {
+        throw badRequest("ATTACHMENT_CHUNK_COUNT_INVALID", "The attachment exceeds its reserved chunk count.");
+      }
       await client.query(
         "INSERT INTO attachments(id,conversation_id,uploader_device_id,key_id,client_message_id," +
         "reservation_id,expected_size,expected_chunk_count,ciphertext_sha256,attachment_status,received_size,created_at) " +
@@ -299,6 +297,28 @@ export class AttachmentService {
     return result.response!;
   }
 
+  async abortUpload(actor: AuthenticatedActor, attachmentId: string): Promise<void> {
+    const chunks = await this.db.tx(async client => {
+      await lockActiveChatDevice(client, actor);
+      const { rows: [attachment] } = await client.query<Row>(
+        "SELECT conversation_id,uploader_device_id FROM attachments WHERE id=$1", [attachmentId],
+      );
+      if (!attachment) return [];
+      if (attachment.uploader_device_id !== actor.deviceId) throw forbidden("ATTACHMENT_UPLOAD_ACCESS_DENIED");
+      await lockWritableChat(client, actor, String(attachment.conversation_id));
+      const aborted = await client.query(
+        "UPDATE attachments SET attachment_status='ABORTED' WHERE id=$1 " +
+        "AND NOT EXISTS (SELECT 1 FROM message_attachments WHERE attachment_id=$1)", [attachmentId],
+      );
+      if (!aborted.rowCount) return [];
+      const { rows } = await client.query<{ relative_path: string }>(
+        "DELETE FROM attachment_chunks WHERE attachment_id=$1 RETURNING relative_path", [attachmentId],
+      );
+      return rows;
+    });
+    for (const chunk of chunks) await this.deleteChunk(chunk.relative_path);
+  }
+
   async manifest(actor: AuthenticatedActor, attachmentId: string): Promise<Record<string, unknown>> {
     const attachment = await this.loadAuthorizedAttachment(actor, attachmentId);
     return {
@@ -323,7 +343,12 @@ export class AttachmentService {
   }
 
   private async loadAuthorizedAttachment(actor: AuthenticatedActor, attachmentId: string): Promise<Row> {
-    const result = await this.db.query<Row>("SELECT * FROM attachments WHERE id = $1", [attachmentId]);
+    const result = await this.db.query<Row>(
+      "SELECT a.* FROM attachments a WHERE a.id=$1 AND NOT EXISTS (" +
+      "SELECT 1 FROM message_attachments ma JOIN encrypted_messages m ON m.id=ma.message_id " +
+      "WHERE ma.attachment_id=a.id AND m.recalled_at IS NOT NULL)",
+      [attachmentId],
+    );
     const attachment = result.rows[0];
     if (!attachment) throw notFound("ATTACHMENT_NOT_FOUND");
     const member = await this.db.query<Row>(
@@ -451,6 +476,15 @@ export class AttachmentController {
     @Param("attachmentId", new ParseUUIDPipe({ version: "4" })) attachmentId: string,
   ): Promise<Record<string, unknown>> {
     return this.attachments.manifest(requestActor(request), attachmentId.toLowerCase());
+  }
+
+  @Delete("attachments/:attachmentId/upload")
+  @HttpCode(HttpStatus.NO_CONTENT)
+  abort(
+    @Req() request: Request,
+    @Param("attachmentId", new ParseUUIDPipe({ version: "4" })) attachmentId: string,
+  ): Promise<void> {
+    return this.attachments.abortUpload(requestActor(request), attachmentId.toLowerCase());
   }
 
   @Get("attachments/:attachmentId/chunks/:chunkIndex")

@@ -195,6 +195,24 @@ Sau khi thiết bị mới quét QR, thiết bị cũ gửi khóa riêng cấp t
 Không chia sẻ hoặc lưu ảnh mã QR. Chức năng OTP email cần cấu hình gửi email đang
 hoạt động của backend.
 
+## Gọi thoại và gọi video trong chat riêng
+
+Chạy `pnpm run start:dev` từ thư mục `backend` để áp dụng các migration cuộc gọi khi khởi động. V29 và V30 lưu kết quả và thời lượng cuộc gọi trong lịch sử chat riêng. Thời lượng bắt đầu khi ứng dụng báo WebRTC đã kết nối. Lịch sử dùng metadata của cuộc gọi, còn tín hiệu thiết lập được xoá khi cuộc gọi kết thúc.
+
+Hai thiết bị dùng APK có WebRTC và mở ứng dụng để nhận cuộc gọi. Có thể thử kết nối trực tiếp khi hai máy dùng mạng cho phép kết nối ngang hàng.
+
+Khi hai máy ở các mạng khác nhau, có thể cấu hình STUN và TURN trong `.env`. TURN chuyển tiếp luồng WebRTC khi đường kết nối trực tiếp bị NAT hoặc tường lửa chặn. [WebRTC ICE](https://webrtc.org/getting-started/peer-connections)
+
+| Biến môi trường | Giá trị |
+| --- | --- |
+| `CHATAPP_CALL_STUN_URLS` | Các URL STUN, cách nhau bằng dấu phẩy |
+| `CHATAPP_CALL_TURN_URLS` | Các URL TURN, cách nhau bằng dấu phẩy |
+| `CHATAPP_CALL_TURN_SECRET` | Cùng giá trị bí mật `static-auth-secret` của Coturn với `use-auth-secret` |
+
+Giữ TURN secret trên backend và Coturn. Android nhận thông tin xác thực TURN có thời hạn sau khi đăng nhập. Ngoài môi trường debug cục bộ, dùng HTTPS cho REST và WSS cho realtime. [Cấu hình Coturn](https://github.com/coturn/coturn/blob/master/examples/etc/turnserver.conf)
+
+Hai đầu Android xác thực SDP, dấu vân tay chứng chỉ DTLS và các ICE candidate bằng AES-GCM. Mỗi hướng báo hiệu dùng một khóa HKDF-SHA-256 dẫn xuất từ khóa chat riêng đã xác minh và ngữ cảnh cuộc gọi. WebRTC dùng DTLS-SRTP cho media. Backend giữ trạng thái gọi và bản mã báo hiệu trong thời gian ngắn để giao lời mời, xử lý mất kết nối và hết hạn. [WebRTC Security Architecture](https://www.rfc-editor.org/rfc/rfc8827.html)
+
 ## Đổi mật khẩu khi đã đăng nhập
 
 Backend áp dụng migration `V23__password_change_otp.sql` khi khởi động. Người dùng

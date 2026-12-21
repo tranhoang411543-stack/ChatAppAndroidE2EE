@@ -1,5 +1,6 @@
 import {
   Controller,
+  Delete,
   Get,
   HttpCode,
   HttpStatus,
@@ -115,6 +116,19 @@ export class FriendshipService {
       }
     });
     this.realtime.publishFriendshipChanged([actor.userId, targetUserId]);
+  }
+
+  async remove(actor: AuthenticatedActor, targetUserId: string): Promise<void> {
+    const removed = await this.db.tx(async (client) => {
+      await this.lockPair(client, actor.userId, targetUserId);
+      const [low, high] = this.orderedPair(actor.userId, targetUserId);
+      const result = await client.query(
+        "DELETE FROM friendships WHERE user_low_id = $1 AND user_high_id = $2 AND friendship_status = 'ACCEPTED'",
+        [low, high],
+      );
+      return Boolean(result.rowCount);
+    });
+    if (removed) this.realtime.publishFriendshipChanged([actor.userId, targetUserId]);
   }
 
   async listAccepted(actor: AuthenticatedActor): Promise<Array<Record<string, unknown>>> {
@@ -249,6 +263,15 @@ export class FriendshipController {
     @Param("userId", new ParseUUIDPipe({ version: "4" })) userId: string,
   ): Promise<void> {
     return this.friendships.block(requestActor(request), userId.toLowerCase());
+  }
+
+  @Delete(":userId")
+  @HttpCode(HttpStatus.NO_CONTENT)
+  remove(
+    @Req() request: Request,
+    @Param("userId", new ParseUUIDPipe({ version: "4" })) userId: string,
+  ): Promise<void> {
+    return this.friendships.remove(requestActor(request), userId.toLowerCase());
   }
 
   @Get()

@@ -50,8 +50,19 @@ final class UnifiedChatRoomMigration {
             Field field = ChatLocalDatabase.class.getDeclaredField("MIGRATION_5_6");
             field.setAccessible(true);
             Migration migration = (Migration) field.get(null);
+            Field contextField = ChatLocalDatabase.class.getDeclaredField("MIGRATION_6_7");
+            contextField.setAccessible(true);
+            Migration contextMigration = (Migration) contextField.get(null);
+            Field recallField = ChatLocalDatabase.class.getDeclaredField("MIGRATION_7_8");
+            recallField.setAccessible(true);
+            Migration recallMigration = (Migration) recallField.get(null);
+            Field callHistoryField = ChatLocalDatabase.class.getDeclaredField("MIGRATION_8_9");
+            callHistoryField.setAccessible(true);
+            Field settingsField = ChatLocalDatabase.class.getDeclaredField("MIGRATION_9_10");
+            settingsField.setAccessible(true);
             ChatLocalDatabase after = Room.databaseBuilder(app, ChatLocalDatabase.class, name)
-                    .addMigrations(migration).build();
+                    .addMigrations(migration, contextMigration, recallMigration,
+                            (Migration) callHistoryField.get(null), (Migration) settingsField.get(null)).build();
             try {
                 SupportSQLiteDatabase raw = after.getOpenHelper().getWritableDatabase();
                 try (android.database.Cursor rows = raw.query("SELECT COUNT(*) FROM message_outbox")) {
@@ -63,6 +74,8 @@ final class UnifiedChatRoomMigration {
                 require(saved != null && "Saved conversation".equals(saved.title)
                         && saved.latestSequence == 0 && saved.keyId == null && !saved.keyReady && saved.keySetupRequired,
                         "Conversation metadata was lost or its key state was stale.");
+                require(!saved.notificationsMuted && saved.clearedThroughSequence == null && saved.settingsVersion == 0,
+                        "Migrated conversations must have an unmuted, visible history by default.");
 
                 MessageEntity message = new MessageEntity();
                 message.accountId = accountId;

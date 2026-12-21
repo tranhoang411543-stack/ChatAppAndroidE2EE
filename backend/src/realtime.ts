@@ -23,6 +23,7 @@ export class RealtimeService implements OnModuleDestroy {
   };
   private readonly sessionsByUser = new Map<string, Set<WebSocket>>();
   private readonly userBySocket = new WeakMap<WebSocket, string>();
+  private readonly deviceBySocket = new WeakMap<WebSocket, string>();
 
   constructor(private readonly auth: AuthService) {}
 
@@ -52,12 +53,28 @@ export class RealtimeService implements OnModuleDestroy {
     });
   }
 
+  publishMessageReaction(conversationId: string, messageId: string, userIds: string[]): void {
+    this.publish(userIds, { type: "message.reaction.changed", conversationId, messageId });
+  }
+
+  publishMessageRecall(conversationId: string, messageId: string, userIds: string[]): void {
+    this.publish(userIds, { type: "message.recalled", conversationId, messageId });
+  }
+
+  publishDirectCall(conversationId: string, callId: string, userIds: string[], deviceIds: string[]): void {
+    this.publish(userIds, { type: "call.changed", conversationId, callId }, new Set(deviceIds));
+  }
+
   publishFriendshipChanged(affectedUserIds: string[]): void {
     this.publish(affectedUserIds, { type: "friendship.changed" });
   }
 
   publishGroupMembersChanged(conversationId: string, userIds: string[]): void {
     this.publish(userIds, { type: "conversation.members.changed", conversationId });
+  }
+
+  publishConversationSettingsChanged(conversationId: string, userId: string): void {
+    this.publish([userId], { type: "conversation.settings.changed", conversationId });
   }
 
   publishProfileAvatarChanged(userId: string, affectedUserIds: string[], hasAvatar: boolean): void {
@@ -96,6 +113,7 @@ export class RealtimeService implements OnModuleDestroy {
       userSessions.add(client);
       this.sessionsByUser.set(actor.userId, userSessions);
       this.userBySocket.set(client, actor.userId);
+      this.deviceBySocket.set(client, actor.deviceId);
       client.on("close", () => this.remove(client));
       client.on("error", () => this.remove(client));
     } catch {
@@ -104,13 +122,14 @@ export class RealtimeService implements OnModuleDestroy {
     }
   }
 
-  private publish(userIds: string[], event: Record<string, string>): void {
+  private publish(userIds: string[], event: Record<string, string>, deviceIds?: ReadonlySet<string>): void {
     const payload = JSON.stringify(event);
     for (const userId of new Set(userIds)) {
       const sessions = this.sessionsByUser.get(userId);
       if (!sessions) continue;
       for (const client of sessions) {
         if (client.readyState !== WebSocket.OPEN) continue;
+        if (deviceIds && !deviceIds.has(this.deviceBySocket.get(client) ?? "")) continue;
         try {
           client.send(payload, (error) => {
             if (error) client.close(1011, "event delivery failed");

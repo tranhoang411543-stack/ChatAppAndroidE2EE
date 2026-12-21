@@ -15,8 +15,12 @@ import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.graphics.ImageDecoder;
 import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
+import android.media.MediaMetadataRetriever;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -40,6 +44,7 @@ import android.text.method.PasswordTransformationMethod;
 import android.util.Log;
 import android.util.LruCache;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
@@ -67,8 +72,11 @@ import android.widget.TextView;
 import android.widget.Toast;
 import androidx.lifecycle.LiveData;
 import androidx.lifecycle.Observer;
+import com.chatapp.android.call.DirectCallController;
 import com.chatapp.android.crypto.DeviceIdentityManager;
 import com.chatapp.android.crypto.AccountIdentityManager;
+import com.chatapp.android.crypto.AttachmentCrypto;
+import com.chatapp.android.data.local.AttachmentUploadEntity;
 import com.chatapp.android.crypto.DeviceSwitchKeyTransfer;
 import com.chatapp.android.crypto.DeviceTrustStore;
 import com.chatapp.android.crypto.ConversationKeyManager;
@@ -76,7 +84,9 @@ import com.chatapp.android.crypto.GroupMemberAdditionManager;
 import com.chatapp.android.crypto.MessageCrypto;
 import com.chatapp.android.data.ChatRepository;
 import com.chatapp.android.data.ConversationHistorySearch;
+import com.chatapp.android.data.MessageReactionClient;
 import com.chatapp.android.data.local.MessageOutboxEntity;
+import com.chatapp.android.model.MessageContext;
 import com.chatapp.android.model.Models;
 import com.chatapp.android.model.Session;
 import com.chatapp.android.notifications.PushTokenRegistrar;
@@ -84,6 +94,10 @@ import com.chatapp.android.network.ApiClient;
 import com.chatapp.android.realtime.RealtimeSocket;
 import com.chatapp.android.storage.AttachmentDownloader;
 import com.chatapp.android.storage.AttachmentTransfer;
+import com.chatapp.android.storage.ForwardAttachmentSource;
+import com.chatapp.android.storage.VerifiedVideoSource;
+import com.chatapp.android.storage.VideoAttachmentCache;
+import com.chatapp.android.storage.VideoPosters;
 import com.chatapp.android.storage.AvatarImageProcessor;
 import com.chatapp.android.storage.PeerAvatarCache;
 import com.chatapp.android.storage.ProfileAvatarCache;
@@ -100,22 +114,33 @@ import com.google.zxing.integration.android.IntentIntegrator;
 import com.google.zxing.integration.android.IntentResult;
 import java.io.File;
 import java.security.GeneralSecurityException;
+import java.text.Normalizer;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.EnumMap;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.function.Consumer;
+import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
+import java.util.function.IntConsumer;
+import java.util.function.Predicate;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -126,13 +151,14 @@ import org.json.JSONObject;
 @SuppressLint("SetTextI18n") // This coursework build intentionally ships Vietnamese-only UI copy.
 public final class MainActivity extends Activity {
     private static final String AUTH_DIAGNOSTIC_TAG = "ChatAppAuth";
+    private static final String MESSAGE_RECALLED_TEXT = "Tin nhắn đã được thu hồi";
     private static final String GLOBAL_SEARCH_REMOTE_TAG = "global_search_remote";
     private static final long GLOBAL_SEARCH_DEBOUNCE_MS = 500L;
     private static final int MAX_GROUP_MEMBERS = 100;
     private static final int MAX_GROUP_INVITEES = MAX_GROUP_MEMBERS - 1;
     private static final String GROUP_LIMIT_MESSAGE = "Nhóm chỉ cho phép tối đa " + MAX_GROUP_MEMBERS + " thành viên";
     private static final int PICK_FILE = 201;
-    private static final int PICK_IMAGE = 202;
+    private static final int PICK_CHAT_MEDIA = 202;
     private static final int TAKE_PHOTO = 203;
     private static final int CAMERA_PERMISSION = 204;
     private static final int PICK_AVATAR = 205;
@@ -191,8 +217,11 @@ public final class MainActivity extends Activity {
     private ApiClient api;
     private AttachmentTransfer attachmentTransfer;
     private AttachmentDownloader attachmentDownloader;
+    private VideoAttachmentCache videoAttachmentCache;
     private ConversationKeyStore conversationKeyStore;
     private ConversationKeyManager conversationKeys;
+    private DirectCallController directCalls;
+    private MessageReactionClient messageReactionClient;
     private GroupMemberAdditionManager groupMemberAdditionManager;
     private ChatRepository chatRepository;
     private ProfileAvatarCache profileAvatarCache;
@@ -200,11 +229,47 @@ public final class MainActivity extends Activity {
     private RealtimeSocket realtime;
     private final ExecutorService cryptoIo = Executors.newSingleThreadExecutor();
     private final ExecutorService imagePreviewIo = Executors.newSingleThreadExecutor();
-    private final LruCache<UUID, Bitmap> attachmentPreviewBitmaps = new LruCache<UUID, Bitmap>(
+    private final ExecutorService videoCacheIo = Executors.newSingleThreadExecutor();
+
+    private record AttachmentPreview(Bitmap bitmap, long durationMs, Models.AttachmentReference verifiedVideo) {
+        AttachmentPreview(Bitmap bitmap, long durationMs) {
+            this(bitmap, durationMs, null);
+        }
+    }
+
+    private record LegacyVideoKey(UUID conversationId, UUID userId, UUID deviceId,
+            Models.AttachmentReference reference) { }
+
+    private record VideoPreviewPlayback(VideoAttachmentDialog dialog, BooleanSupplier stillShowing,
+            Consumer<String> reportFailure) { }
+
+    private static final class LegacyVideoDownload {
+        VideoPreviewPlayback playback;
+        int percent;
+    }
+
+    private static final class MediaSave {
+        final Session owner;
+        final UUID conversationId;
+        final UUID messageId;
+        int percent;
+
+        MediaSave(Session owner, UUID conversationId, UUID messageId) {
+            this.owner = owner;
+            this.conversationId = conversationId;
+            this.messageId = messageId;
+        }
+    }
+
+    private final Map<LegacyVideoKey, LegacyVideoDownload> legacyVideoDownloads = new HashMap<>();
+    private final Set<UUID> attachmentDownloadsInFlight = new HashSet<>();
+    private final Map<UUID, MediaSave> mediaSaves = new HashMap<>();
+    private final LruCache<UUID, AttachmentPreview> attachmentPreviews = new LruCache<>(
             Math.max(2048, (int) (Runtime.getRuntime().maxMemory() / 1024 / 16))) {
         @Override
-        protected int sizeOf(UUID key, Bitmap bitmap) {
-            return Math.max(1, bitmap.getByteCount() / 1024);
+        protected int sizeOf(UUID key, AttachmentPreview preview) {
+            int proofBytes = preview.verifiedVideo() == null ? 0 : preview.verifiedVideo().chunkSha256().size() * 96;
+            return Math.max(1, (preview.bitmap().getByteCount() + proofBytes) / 1024);
         }
     };
     private final LruCache<String, Bitmap> peerAvatarBitmaps = new LruCache<String, Bitmap>(
@@ -217,15 +282,17 @@ public final class MainActivity extends Activity {
     private final Map<String, String> peerAvatarEtags = new LinkedHashMap<>();
     private final Map<String, Long> peerAvatarLastRefresh = new LinkedHashMap<>();
     private final Set<String> peerAvatarRequests = new HashSet<>();
-    private final Set<UUID> imagePreviewDownloads = new HashSet<>();
-    private final Set<UUID> imagePreviewFailures = new HashSet<>();
-    private final Set<UUID> imagePreviewOfflineFailures = new HashSet<>();
-    private final Set<UUID> imagePreviewServerFailures = new HashSet<>();
+    private final Set<UUID> attachmentPreviewDownloads = new HashSet<>();
+    private final Set<UUID> attachmentPreviewFailures = new HashSet<>();
+    private final Set<UUID> attachmentPreviewOfflineFailures = new HashSet<>();
+    private final Set<UUID> attachmentPreviewServerFailures = new HashSet<>();
+    private UUID videoThumbnailInFlight;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private ConnectivityManager connectivityManager;
     private boolean networkCallbackRegistered;
     private boolean networkAvailable;
     private boolean activityResumed;
+    private boolean activityStopped;
     private final ConnectivityManager.NetworkCallback networkCallback = new ConnectivityManager.NetworkCallback() {
         @Override
         public void onAvailable(Network network) {
@@ -315,6 +382,34 @@ public final class MainActivity extends Activity {
     private ConversationTimelineAdapter conversationTimelineAdapter;
     private final List<TimelineRow> conversationTimelineRows = new ArrayList<>();
     private View conversationComposer;
+    private EmojiPickerView conversationEmojiPicker;
+    private View conversationCallActions;
+    private EditText conversationMessageInput;
+    private LinearLayout replyPreview;
+    private MessageContext replyContext;
+    private UUID replyTargetMessageId;
+    private ReplyJump replyJump;
+    private Dialog messageActionsDialog;
+    private Dialog forwardPickerDialog;
+    private ForwardBatch visibleForwardBatch;
+    private UUID messageActionsTarget;
+    private ImageAttachmentDialog imageAttachmentDialog;
+    private VideoAttachmentDialog videoAttachmentDialog;
+    private ChatGalleryTarget chatGalleryTarget;
+    private final Map<UUID, String> recalledMessages = new LinkedHashMap<>();
+    private final Set<UUID> pendingMessageRecalls = new HashSet<>();
+    private LiveData<List<Models.MessageRecall>> conversationRecallsSource;
+    private Observer<List<Models.MessageRecall>> conversationRecallsObserver;
+    private static final int REACTION_TEXT_SIZE_SP = 12;
+    private static final int QUICK_REACTION_SIZE_DP = 48;
+    private static final int QUICK_REACTION_CIRCLE_SIZE_DP = 22;
+
+    private record ReactionSlot(UUID userId, UUID operationId) { }
+
+    private final Map<UUID, Map<ReactionSlot, MessageReactionClient.Reaction>> messageReactions = new LinkedHashMap<>();
+    private final Map<UUID, Boolean> messageReactionReads = new LinkedHashMap<>();
+    private final Set<UUID> pendingReactionRefreshes = new HashSet<>();
+    private final Map<UUID, ArrayDeque<Integer>> pendingMessageReactions = new LinkedHashMap<>();
     private final List<DecryptedMessage> conversationMessages = new ArrayList<>();
     private final List<DecryptedMessage> pendingConversationMessages = new ArrayList<>();
     private final List<ConversationHistorySearch.Match> conversationSearchMessages = new ArrayList<>();
@@ -354,6 +449,11 @@ public final class MainActivity extends Activity {
     private Observer<List<Models.WireMessage>> conversationMessagesObserver;
     private LiveData<List<MessageOutboxEntity>> conversationOutboxSource;
     private Observer<List<MessageOutboxEntity>> conversationOutboxObserver;
+    private LiveData<List<AttachmentUploadEntity>> conversationAttachmentUploadsSource;
+    private Observer<List<AttachmentUploadEntity>> conversationAttachmentUploadsObserver;
+    private List<AttachmentUploadEntity> conversationAttachmentUploads = List.of();
+    private final Map<String, AttachmentUploadUi> activeAttachmentUploads = new HashMap<>();
+    private final Set<String> checkedInterruptedUploads = new HashSet<>();
     private LinearLayout homeConversationList;
     private TextView homeConversationResult;
     private LinearLayout homeIncomingFriendList;
@@ -458,10 +558,12 @@ public final class MainActivity extends Activity {
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             int safeInsetTypes = WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout();
             int safeTop = insets.getInsets(safeInsetTypes).top;
-            int bottomInset = insets.isVisible(WindowInsets.Type.ime())
+            boolean keyboardVisible = insets.isVisible(WindowInsets.Type.ime());
+            int bottomInset = keyboardVisible
                     ? insets.getInsets(WindowInsets.Type.ime()).bottom + Ui.dp(this, IME_CONTENT_GAP_DP)
                     : insets.getInsets(safeInsetTypes).bottom;
             view.setPadding(view.getPaddingLeft(), safeTop, view.getPaddingRight(), bottomInset);
+            if (conversationEmojiPicker != null) conversationEmojiPicker.updateImeVisibility(keyboardVisible);
             return insets;
         });
         root.requestApplyInsets();
@@ -478,10 +580,25 @@ public final class MainActivity extends Activity {
         profileAvatarCache = new ProfileAvatarCache(this);
         peerAvatarCache = new PeerAvatarCache(this);
         conversationKeys = new ConversationKeyManager(this, api, identities, accountIdentities, trustStore, conversationKeyStore);
+        directCalls = new DirectCallController(this, api, conversationKeys, this::showToast, (failure, fallback) -> {
+            showFailureToast(failure, fallback);
+            handleAuthFailure(failure);
+        }, (account, conversationId) -> {
+            if (!account.equals(currentAccountId())) return;
+            refreshConversationCache();
+            chatRepository.syncConversation(account, conversationId, null);
+        }, (peer, name) -> {
+            HomeListAvatar avatar = homeListAvatar(name);
+            avatar.fallback.setTextSize(42);
+            bindPeerAvatar(avatar, peer, name);
+            return avatar;
+        });
+        messageReactionClient = new MessageReactionClient(api, conversationKeys, cryptoIo);
         groupMemberAdditionManager = new GroupMemberAdditionManager(
                 api, conversationKeys, identities, trustStore, cryptoIo);
         attachmentTransfer = new AttachmentTransfer(this, api, conversationKeys);
         attachmentDownloader = new AttachmentDownloader(this, api, conversationKeys);
+        videoAttachmentCache = VideoAttachmentCache.get(this);
         realtime = new RealtimeSocket();
         if (savedInstanceState != null && savedInstanceState.getString(CAMERA_URI_STATE) != null) {
             pendingCameraUri = Uri.parse(savedInstanceState.getString(CAMERA_URI_STATE));
@@ -521,6 +638,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        activityStopped = false;
         registerNetworkCallback();
         ensureNotificationPermissionAndRegisterToken();
     }
@@ -605,6 +723,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         activityResumed = true;
+        directCalls.foreground(session, identity, realtimeConnected);
         if (session != null) {
             openPendingNotificationConversation();
             Session resumedSession = session;
@@ -617,6 +736,7 @@ public final class MainActivity extends Activity {
             });
             connectRealtime();
             syncCurrentAccount();
+            refreshConversationReactions();
             if (sourceQrOffer != null && (sourceQrWaitingInBackground
                     || profileDestination == ProfileDestination.DEVICE_SYNC_QR
                     || profileDestination == ProfileDestination.DEVICE_SYNC_PROGRESS)) {
@@ -642,6 +762,7 @@ public final class MainActivity extends Activity {
         IBinder windowTokenAtTouchDown = outsideTapWindowToken;
 
         if (action == MotionEvent.ACTION_DOWN) {
+            clearReplyJump();
             outsideTapCandidate = false;
             outsideTapFocusedView = null;
             outsideTapWindowToken = null;
@@ -695,6 +816,18 @@ public final class MainActivity extends Activity {
         return handled;
     }
 
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN) clearReplyJump();
+        return super.dispatchKeyEvent(event);
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent event) {
+        if (event.getActionMasked() == MotionEvent.ACTION_SCROLL) clearReplyJump();
+        return super.dispatchGenericMotionEvent(event);
+    }
+
     private boolean containsTouchTarget(View view, float x, float y) {
         if (view == null || view.getVisibility() != View.VISIBLE || !view.isShown()) {
             return false;
@@ -721,6 +854,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        clearReplyJump();
         activityResumed = false;
         realtimeConnected = false;
         realtimeConnectionGeneration++;
@@ -733,6 +867,13 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onStop() {
+        activityStopped = true;
+        attachmentTransfer.cancelAll();
+        activeAttachmentUploads.clear();
+        renderConversationTimeline();
+        directCalls.background();
+        dismissImageAttachment();
+        dismissVideoAttachment();
         unregisterNetworkCallback();
         super.onStop();
     }
@@ -741,6 +882,7 @@ public final class MainActivity extends Activity {
     @Override
     @SuppressWarnings("deprecation") // Activity's Back callback remains the compatible API for minSdk 31.
     public void onBackPressed() {
+        clearReplyJump();
         if (session == null && authScreen == AuthScreen.VERIFY_EMAIL && registrationOtpInFlight) {
             showToast("Đang xác thực email. Hãy đợi.");
             return;
@@ -784,6 +926,7 @@ public final class MainActivity extends Activity {
                 closeConversationSearch();
                 return;
             }
+            if (closeConversationEmojiPicker()) return;
             showHome(Tab.CHATS, ScreenDirection.BACK);
             return;
         }
@@ -813,6 +956,8 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        directCalls.stop();
+        pendingMessageReactions.clear();
         unregisterNetworkCallback();
         realtimeConnectionGeneration++;
         cancelRealtimeReconnect();
@@ -826,11 +971,7 @@ public final class MainActivity extends Activity {
         conversationMessages.clear();
         conversationSearchMessages.clear();
         homeConversationRows.clear();
-        attachmentPreviewBitmaps.evictAll();
-        imagePreviewDownloads.clear();
-        imagePreviewFailures.clear();
-        imagePreviewOfflineFailures.clear();
-        imagePreviewServerFailures.clear();
+        clearAttachmentPreviews();
         removeHomeDataObservers();
         removeConversationMessagesObserver();
         selectedConversation = null;
@@ -840,7 +981,9 @@ public final class MainActivity extends Activity {
             screenTransitionAnimator = null;
         }
         cryptoIo.shutdownNow();
-        imagePreviewIo.shutdownNow();
+        // Let already queued decodes remove their private temporary files.
+        imagePreviewIo.shutdown();
+        videoCacheIo.shutdownNow();
         attachmentTransfer.close();
         attachmentDownloader.close();
         realtime.close();
@@ -3428,7 +3571,7 @@ public final class MainActivity extends Activity {
     private void observeGlobalSearchCache() {
         String accountId = currentAccountId();
         if (accountId == null || chatRepository == null || globalSearchConversationsSource != null) return;
-        globalSearchConversationsSource = chatRepository.observeConversations(accountId);
+        globalSearchConversationsSource = chatRepository.observeVisibleConversations(accountId);
         globalSearchConversationsObserver = rows -> {
             if (!accountId.equals(currentAccountId())) return;
             cachedGlobalSearchConversations = rows == null ? List.of() : List.copyOf(rows);
@@ -3586,7 +3729,7 @@ public final class MainActivity extends Activity {
         });
         String accountId = currentAccountId();
         if (accountId == null) return;
-        homeConversationsSource = chatRepository.observeConversations(accountId);
+        homeConversationsSource = chatRepository.observeVisibleConversations(accountId);
         homeConversationsObserver = conversations -> {
             cachedHomeConversations = conversations == null ? List.of() : List.copyOf(conversations);
             loadedConversations[0] = cachedHomeConversations;
@@ -3888,7 +4031,65 @@ public final class MainActivity extends Activity {
             homeConversationRows.put(conversationId, binding);
         }
         bindConversationRow(binding, conversation);
+        binding.row.setOnLongClickListener(view -> {
+            showConversationActions(conversation);
+            return true;
+        });
         return binding;
+    }
+
+    private void showConversationActions(Models.Conversation conversation) {
+        String accountId = currentAccountId();
+        if (accountId == null) return;
+        boolean muted = conversation.settings.notificationsMuted();
+        new AlertDialog.Builder(this)
+                .setTitle(conversationRowTitle(conversation))
+                .setItems(new String[] {muted ? "Bật thông báo" : "Tắt thông báo", "Xóa cuộc trò chuyện"},
+                        (dialog, action) -> {
+                            if (!accountId.equals(currentAccountId())) return;
+                            if (action == 0) {
+                                updateConversationSettings(accountId, conversation.id, !muted, null);
+                            } else {
+                                confirmClearConversation(accountId, conversation);
+                            }
+                        })
+                .show();
+    }
+
+    private void confirmClearConversation(String accountId, Models.Conversation conversation) {
+        new AlertDialog.Builder(this)
+                .setTitle("Xóa cuộc trò chuyện?")
+                .setMessage("Lịch sử hiện tại sẽ bị xóa khỏi tài khoản của bạn. Cuộc trò chuyện sẽ xuất hiện lại khi có tin nhắn mới.")
+                .setNegativeButton("Hủy", null)
+                .setPositiveButton("Xóa", (dialog, which) ->
+                        updateConversationSettings(accountId, conversation.id, null, conversation.latestSequence))
+                .show();
+    }
+
+    private void updateConversationSettings(String accountId, UUID conversationId, Boolean muted, Long clearThrough) {
+        if (!accountId.equals(currentAccountId()) || !requireNetworkForAction()) return;
+        chatRepository.updateConversationSettings(accountId, conversationId, muted, clearThrough,
+                new ChatRepository.Callback<>() {
+                    @Override public void onSuccess(Models.ConversationSettings settings) {
+                        if (!accountId.equals(currentAccountId())) return;
+                        if (clearThrough != null) {
+                            if (selectedConversation != null && conversationId.equals(selectedConversation.id)) {
+                                showHome(Tab.CHATS);
+                            }
+                            showToast("Đã xóa cuộc trò chuyện ở phía bạn.");
+                        } else {
+                            showToast(settings.notificationsMuted() ? "Đã tắt thông báo." : "Đã bật thông báo.");
+                        }
+                    }
+
+                    @Override public void onFailure(Exception failure) {
+                        if (accountId.equals(currentAccountId())) {
+                            showHomeActionFailure(failure, clearThrough != null
+                                    ? "Không thể xóa cuộc trò chuyện. Hãy thử lại."
+                                    : "Không thể đổi thông báo. Hãy thử lại.");
+                        }
+                    }
+                });
     }
 
     private HomeConversationRowBinding createConversationRow() {
@@ -3949,7 +4150,7 @@ public final class MainActivity extends Activity {
             return;
         }
 
-        String messageKey = latest.id + ":" + latest.clientMessageId + ":" + latest.sequenceNumber;
+        String messageKey = latest.id + ":" + latest.clientMessageId + ":" + latest.sequenceNumber + ":" + latest.recalledAt;
         if (messageKey.equals(binding.previewMessageKey)) {
             if (messageKey.equals(binding.resolvedPreviewMessageKey) || binding.previewRequestPending) return;
         } else {
@@ -3961,6 +4162,16 @@ public final class MainActivity extends Activity {
             setConversationPreview(binding, conversationName, "");
         }
 
+        if (latest.isRecalled()) {
+            binding.resolvedPreviewMessageKey = messageKey;
+            setConversationPreview(binding, conversationName, MESSAGE_RECALLED_TEXT);
+            return;
+        }
+        if (latest.callHistory != null) {
+            binding.resolvedPreviewMessageKey = messageKey;
+            setConversationPreview(binding, conversationName, callHistoryTitle(latest.callHistory, isOwnMessage(latest)));
+            return;
+        }
         binding.previewRequestPending = true;
         bindLatestMessagePreview(conversation, binding, latest,
                 messageKey, binding.previewGeneration);
@@ -4666,6 +4877,31 @@ public final class MainActivity extends Activity {
     private void removeConversationMessagesObserver() {
         conversationViewGeneration++;
         cancelConversationHistorySearch();
+        clearReplyJump();
+        if (messageActionsDialog != null) messageActionsDialog.dismiss();
+        messageActionsDialog = null;
+        messageActionsTarget = null;
+        if (forwardPickerDialog != null) forwardPickerDialog.dismiss();
+        forwardPickerDialog = null;
+        dismissImageAttachment();
+        dismissVideoAttachment();
+        chatGalleryTarget = null;
+        replyContext = null;
+        replyTargetMessageId = null;
+        replyPreview = null;
+        closeConversationEmojiPicker();
+        conversationEmojiPicker = null;
+        conversationMessageInput = null;
+        if (conversationRecallsSource != null && conversationRecallsObserver != null) {
+            conversationRecallsSource.removeObserver(conversationRecallsObserver);
+        }
+        conversationRecallsSource = null;
+        conversationRecallsObserver = null;
+        recalledMessages.clear();
+        pendingMessageRecalls.clear();
+        messageReactions.clear();
+        messageReactionReads.clear();
+        pendingReactionRefreshes.clear();
         if (conversationMessagesSource != null && conversationMessagesObserver != null) {
             conversationMessagesSource.removeObserver(conversationMessagesObserver);
         }
@@ -4676,6 +4912,12 @@ public final class MainActivity extends Activity {
         }
         conversationOutboxSource = null;
         conversationOutboxObserver = null;
+        if (conversationAttachmentUploadsSource != null && conversationAttachmentUploadsObserver != null) {
+            conversationAttachmentUploadsSource.removeObserver(conversationAttachmentUploadsObserver);
+        }
+        conversationAttachmentUploadsSource = null;
+        conversationAttachmentUploadsObserver = null;
+        conversationAttachmentUploads = List.of();
         pendingConversationMessages.clear();
         lastRenderedPendingCount = 0;
         conversationInitialScrollPending = false;
@@ -4700,6 +4942,12 @@ public final class MainActivity extends Activity {
         row.setMinimumHeight(Ui.dp(this, 84));
         row.setContentDescription("Xem thông tin " + friend.displayName + ", @" + friend.handle);
         row.setOnClickListener(view -> showPersonProfileDialog(friend.userId, friend.displayName, null));
+        if (!incoming) {
+            row.setOnLongClickListener(view -> {
+                showFriendActions(friend);
+                return true;
+            });
+        }
 
         HomeListAvatar avatar = homeListAvatar(friend.displayName);
         bindPeerAvatar(avatar, friend.userId, friend.displayName);
@@ -4750,6 +4998,47 @@ public final class MainActivity extends Activity {
         button.setPadding(Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4), Ui.dp(this, 4));
         button.setBackgroundResource(backgroundResource);
         return button;
+    }
+
+    private void showFriendActions(Models.Friend friend) {
+        String accountId = currentAccountId();
+        if (accountId == null) return;
+        new AlertDialog.Builder(this)
+                .setTitle(friend.displayName)
+                .setItems(new String[] {"Xóa bạn bè"}, (dialog, action) -> {
+                    if (!accountId.equals(currentAccountId())) return;
+                    new AlertDialog.Builder(this)
+                            .setTitle("Xóa " + friend.displayName + " khỏi bạn bè?")
+                            .setMessage("Hai người cần kết bạn lại để tiếp tục nhắn tin riêng.")
+                            .setNegativeButton("Hủy", null)
+                            .setPositiveButton("Xóa", (confirm, which) -> removeFriend(accountId, friend.userId))
+                            .show();
+                })
+                .show();
+    }
+
+    private void removeFriend(String accountId, UUID userId) {
+        if (!accountId.equals(currentAccountId()) || !requireNetworkForAction()) return;
+        chatRepository.removeFriend(accountId, userId, new ChatRepository.Callback<>() {
+            @Override public void onSuccess(Void ignored) {
+                if (accountId.equals(currentAccountId())) showToast("Đã xóa bạn bè.");
+            }
+
+            @Override public void onFailure(Exception failure) {
+                if (accountId.equals(currentAccountId())) {
+                    showHomeActionFailure(failure, "Không thể xóa bạn bè. Hãy thử lại.");
+                }
+            }
+        });
+    }
+
+    private void showHomeActionFailure(Exception failure, String message) {
+        if (failure instanceof ApiClient.ApiFailure apiFailure) {
+            showFailureToast(apiFailure, message);
+            handleAuthFailure(apiFailure);
+        } else {
+            showToast(message);
+        }
     }
 
     private static final class CompactFriendRequestButton extends Button {
@@ -5015,6 +5304,8 @@ public final class MainActivity extends Activity {
         if (searchProfileDialogAvatar != null) {
             refreshBoundPeerAvatarViews(searchProfileDialogAvatar, viewerAccountId, peerUserId, forceRefresh);
         }
+        View busyAvatar = directCalls.recipientBusyAvatar();
+        if (busyAvatar != null) refreshBoundPeerAvatarViews(busyAvatar, viewerAccountId, peerUserId, forceRefresh);
     }
 
     private void refreshBoundPeerAvatarViews(View view, String viewerAccountId,
@@ -8540,6 +8831,16 @@ public final class MainActivity extends Activity {
         conversationSearchButton.setContentDescription("Tìm tin nhắn trong cuộc trò chuyện");
         if (draftConversation) conversationSearchButton.setVisibility(View.GONE);
         header.addView(conversationSearchButton, new LinearLayout.LayoutParams(Ui.dp(this, 44), Ui.dp(this, 48)));
+        conversationCallActions = null;
+        if ("DIRECT".equals(conversation.type)) {
+            LinearLayout callActions = Ui.row(this, 0);
+            callActions.addView(directCallButton(R.drawable.ic_call_voice, "Gọi thoại", Models.CallMedia.AUDIO),
+                    new LinearLayout.LayoutParams(Ui.dp(this, 44), Ui.dp(this, 48)));
+            callActions.addView(directCallButton(R.drawable.ic_call_video, "Gọi video", Models.CallMedia.VIDEO),
+                    new LinearLayout.LayoutParams(Ui.dp(this, 44), Ui.dp(this, 48)));
+            conversationCallActions = callActions;
+            header.addView(callActions, Ui.wrap());
+        }
         if ("GROUP".equals(conversation.type) && !draftConversation) {
             ImageButton groupMenuButton = new ImageButton(this);
             groupMenuButton.setImageResource(R.drawable.ic_more_vertical);
@@ -8570,12 +8871,15 @@ public final class MainActivity extends Activity {
         conversationTimelineView.setAdapter(conversationTimelineAdapter);
         conversationTimelineView.setOnScrollListener(new android.widget.AbsListView.OnScrollListener() {
             private int previousFirstVisible;
+            private int scrollState;
 
-            @Override public void onScrollStateChanged(android.widget.AbsListView view, int scrollState) { }
+            @Override public void onScrollStateChanged(android.widget.AbsListView view, int state) {
+                scrollState = state;
+            }
 
             @Override public void onScroll(android.widget.AbsListView view, int firstVisibleItem,
                     int visibleItemCount, int totalItemCount) {
-                if (firstVisibleItem < previousFirstVisible && firstVisibleItem <= 2
+                if (scrollState != SCROLL_STATE_IDLE && firstVisibleItem < previousFirstVisible && firstVisibleItem <= 2
                         && !conversationOlderPageLoading && conversationHistoryHasMore
                         && selectedConversation != null && !conversationSearchActive) {
                     loadOlderConversationMessages(selectedConversation);
@@ -8628,8 +8932,9 @@ public final class MainActivity extends Activity {
         LinearLayout composer = Ui.row(this, 4);
         composer.setBackgroundColor(getColor(R.color.surface));
         composer.setPadding(Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 8));
+        ImageButton emoji = composerIconButton(R.drawable.ic_composer_emoji, "Chèn emoji");
         ImageButton attach = composerIconButton(R.drawable.ic_attach, "Đính kèm tệp, ảnh hoặc chụp ảnh");
-        ImageButton image = composerIconButton(R.drawable.ic_composer_image, "Chọn ảnh từ thiết bị");
+        ImageButton image = composerIconButton(R.drawable.ic_composer_image, "Chọn ảnh hoặc video từ thiết bị");
         conversationAttachButton = attach;
         conversationImageButton = image;
         EditText text = Ui.input(this, "Nhập tin nhắn...",
@@ -8640,26 +8945,43 @@ public final class MainActivity extends Activity {
         text.setMinHeight(Ui.dp(this, 44));
         text.setImeOptions(EditorInfo.IME_ACTION_SEND | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
         text.setContentDescription("Nhập tin nhắn đã mã hóa");
+        conversationMessageInput = text;
         ImageButton send = composerIconButton(R.drawable.ic_send, "Gửi tin nhắn");
         conversationSendButton = send;
-        send.setEnabled(!networkAvailable);
-        attach.setEnabled(!networkAvailable);
-        image.setEnabled(!networkAvailable);
+        boolean composerEnabled = draftConversation || !networkAvailable;
+        send.setEnabled(composerEnabled);
+        attach.setEnabled(composerEnabled);
+        image.setEnabled(composerEnabled);
+        composer.addView(emoji, new LinearLayout.LayoutParams(Ui.dp(this, 44), Ui.dp(this, 44)));
+        composer.addView(text, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         composer.addView(attach, new LinearLayout.LayoutParams(Ui.dp(this, 44), Ui.dp(this, 44)));
         composer.addView(image, new LinearLayout.LayoutParams(Ui.dp(this, 44), Ui.dp(this, 44)));
-        composer.addView(text, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         composer.addView(send, new LinearLayout.LayoutParams(Ui.dp(this, 44), Ui.dp(this, 44)));
-        conversationComposer = composer;
-        if (isClosedGroup(conversation)) composer.setVisibility(View.GONE);
-        shell.addView(composer, Ui.matchWidthWrap());
+        bindComposerActions(text, attach, image, send);
+        EmojiPickerView emojiPicker = new EmojiPickerView(this, text, emoji);
+        conversationEmojiPicker = emojiPicker;
+        text.setOnClickListener(view -> {
+            if (emojiPicker.close()) Ui.requestSoftKeyboard(this, text);
+        });
+        LinearLayout composeArea = Ui.column(this, 0);
+        composeArea.setBackgroundColor(getColor(R.color.surface));
+        replyPreview = Ui.row(this, 8);
+        replyPreview.setGravity(Gravity.CENTER_VERTICAL);
+        replyPreview.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 8), 0);
+        replyPreview.setVisibility(View.GONE);
+        composeArea.addView(replyPreview, Ui.matchWidthWrap());
+        composeArea.addView(composer, Ui.matchWidthWrap());
+        int emojiHeight = Math.min(Ui.dp(this, 248), getResources().getDisplayMetrics().heightPixels / 3);
+        composeArea.addView(emojiPicker, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, emojiHeight));
+        conversationComposer = composeArea;
+        if (isClosedGroup(conversation)) composeArea.setVisibility(View.GONE);
+        shell.addView(composeArea, Ui.matchWidthWrap());
         root.addView(shell, Ui.match());
         finishScreenSwap(swap);
         if (!draftConversation) {
             observeConversationMessages(conversation);
             observeConversationOutbox(conversation);
             loadMessages(conversation, false);
-        } else {
-            send.setEnabled(true);
         }
 
         back.setOnClickListener(view -> {
@@ -8700,9 +9022,7 @@ public final class MainActivity extends Activity {
             return false;
         });
         attach.setOnClickListener(view -> showChatAttachmentChoices());
-        image.setOnClickListener(view -> {
-            if (requireNetworkForAction()) openDocument("image/*", PICK_IMAGE);
-        });
+        image.setOnClickListener(view -> openChatGallery());
         if (!draftConversation) setChatStatus("Hiển thị tin nhắn đã lưu trên thiết bị…");
         if (!draftConversation && "GROUP".equals(conversation.type)) {
             api.recipientDevices(conversation.id, new ApiClient.Callback<>() {
@@ -8728,6 +9048,49 @@ public final class MainActivity extends Activity {
         if (!draftConversation && !isClosedGroup(conversation)) {
             prepareConversationActions(conversation, send, attach, image);
         }
+    }
+
+    private ImageButton directCallButton(int icon, String label, Models.CallMedia media) {
+        ImageButton button = new ImageButton(this);
+        button.setImageResource(icon);
+        button.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        button.setBackgroundColor(Color.TRANSPARENT);
+        button.setContentDescription(label);
+        button.setOnClickListener(view -> beginDirectCall(media));
+        return button;
+    }
+
+    private void beginDirectCall(Models.CallMedia media) {
+        Models.Conversation conversation = selectedConversation;
+        Session callingSession = session;
+        DeviceIdentityManager.DeviceIdentity callingIdentity = identity;
+        if (conversation == null || !"DIRECT".equals(conversation.type) || callingSession == null
+                || callingIdentity == null || !requireNetworkForAction()) return;
+        UUID peer = directConversationPeer(conversation);
+        String name = conversationRowTitle(conversation);
+        if (!isPendingDirectConversation(conversation.id)) {
+            directCalls.start(conversation, peer, name, media, callingSession, callingIdentity);
+            return;
+        }
+        Models.Friend friend = pendingDirectFriend;
+        api.createConversation("DIRECT", null, List.of(friend.userId), null, callingSession.userId().toString(),
+                new ApiClient.Callback<>() {
+                    @Override public void onSuccess(Models.Conversation created) {
+                        if (selectedConversation == null || !conversation.id.equals(selectedConversation.id)
+                                || !isChatSessionCurrent(callingSession) || !activityResumed) return;
+                        refreshConversationCache();
+                        directCalls.start(created, friend.userId, name, media, callingSession, callingIdentity);
+                    }
+                    @Override public void onFailure(ApiClient.ApiFailure failure) {
+                        if (!isChatSessionCurrent(callingSession)) return;
+                        showFailureToast(failure, "Không thể bắt đầu cuộc gọi.");
+                        handleAuthFailure(failure);
+                    }
+                });
+    }
+
+    private void setCallActionsVisible(boolean visible) {
+        if (conversationCallActions != null) conversationCallActions.setVisibility(visible ? View.VISIBLE : View.GONE);
     }
 
     private void prepareConversationActions(Models.Conversation conversation, View send, View attach, View image) {
@@ -8774,13 +9137,32 @@ public final class MainActivity extends Activity {
         return button;
     }
 
+    private void bindComposerActions(EditText input, View attach, View image, View send) {
+        Runnable update = () -> {
+            boolean hasMessage = !input.getText().toString().trim().isEmpty();
+            attach.setVisibility(hasMessage ? View.GONE : View.VISIBLE);
+            image.setVisibility(hasMessage ? View.GONE : View.VISIBLE);
+            send.setVisibility(hasMessage ? View.VISIBLE : View.GONE);
+        };
+        input.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence text, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence text, int start, int before, int count) { }
+            @Override public void afterTextChanged(Editable text) { update.run(); }
+        });
+        update.run();
+    }
+
+    private boolean closeConversationEmojiPicker() {
+        return conversationEmojiPicker != null && conversationEmojiPicker.close();
+    }
+
     private void showChatAttachmentChoices() {
         if (!requireNetworkForAction()) return;
         new AlertDialog.Builder(this)
-                .setItems(new CharSequence[] {"Chọn tệp", "Chọn ảnh", "Chụp ảnh"}, (dialog, which) -> {
+                .setItems(new CharSequence[] {"Chọn tệp", "Chọn ảnh hoặc video", "Chụp ảnh"}, (dialog, which) -> {
                     if (!requireNetworkForAction()) return;
                     if (which == 0) openDocument("*/*", PICK_FILE);
-                    else if (which == 1) openDocument("image/*", PICK_IMAGE);
+                    else if (which == 1) openChatGallery();
                     else requestCamera();
                 })
                 .show();
@@ -8873,9 +9255,12 @@ public final class MainActivity extends Activity {
             return;
         }
         if (isPendingDirectConversation(conversation.id)) {
-            createDirectConversationForFirstMessage(
-                    conversation, text, send, conversationAttachButton, conversationImageButton,
-                    plaintext, sendingAccountId);
+            createDirectConversationForFirstSend(conversation, sendingSession, send, created -> {
+                if (conversationAttachButton != null) conversationAttachButton.setEnabled(!networkAvailable);
+                if (conversationImageButton != null) conversationImageButton.setEnabled(!networkAvailable);
+                text.setText(plaintext);
+                prepareTextSend(created, text, send, plaintext, sendingSession, sendingIdentity);
+            });
             return;
         }
         prepareTextSend(conversation, text, send, plaintext, sendingSession, sendingIdentity);
@@ -8885,13 +9270,15 @@ public final class MainActivity extends Activity {
             Session sendingSession, DeviceIdentityManager.DeviceIdentity sendingIdentity) {
         send.setEnabled(false);
         setChatStatus("Đang chuẩn bị gửi tin nhắn…");
-        conversationKeys.prepareSend(conversation, sendingSession.userId(), sendingIdentity, false, new ApiClient.Callback<>() {
+        MessageContext context = replyContext;
+        conversationKeys.prepareSend(conversation, sendingSession.userId(), sendingIdentity, false, context != null,
+                new ApiClient.Callback<>() {
             @Override public void onSuccess(ConversationKeyManager.PreparedSend prepared) {
                 if (selectedConversation != null && selectedConversation.id.equals(conversation.id)) {
                     if (conversationAttachButton != null) conversationAttachButton.setEnabled(true);
                     if (conversationImageButton != null) conversationImageButton.setEnabled(true);
                 }
-                enqueueEncryptedTextMessage(conversation, text, send, plaintext, prepared,
+                enqueueEncryptedTextMessage(conversation, text, send, plaintext, context, prepared,
                         sendingSession.userId().toString(), sendingSession.userId(), sendingIdentity.deviceId());
             }
             @Override public void onFailure(ApiClient.ApiFailure failure) {
@@ -8908,37 +9295,23 @@ public final class MainActivity extends Activity {
                 && pendingDirectFriend != null;
     }
 
-    private void createDirectConversationForFirstMessage(Models.Conversation draft, EditText text,
-            View send, View attach, View image, String plaintext, String accountId) {
-        if (pendingDirectCreationInProgress) return;
-        if (!networkAvailable) {
-            send.setEnabled(true);
-            showToast("Không có kết nối mạng");
+    private void createDirectConversationForFirstSend(Models.Conversation draft, Session sendingSession,
+            View send, Consumer<Models.Conversation> submit) {
+        if (!isPendingDirectConversation(draft.id)) return;
+        if (pendingDirectCreationInProgress) {
+            showToast("Đang mở cuộc trò chuyện.");
             return;
         }
-        Models.Friend friend = pendingDirectFriend;
-        if (friend == null || !isPendingDirectConversation(draft.id)) return;
-        Session sendingSession = session;
-        DeviceIdentityManager.DeviceIdentity sendingIdentity = identity;
-        if (sendingSession == null || sendingIdentity == null) {
-            send.setEnabled(true);
-            showToast("Vui lòng đăng nhập lại để gửi tin nhắn.");
-            return;
-        }
+        int generation = conversationViewGeneration;
+        UUID recipient = pendingDirectFriend.userId;
         pendingDirectCreationInProgress = true;
         send.setEnabled(false);
-        api.createConversation("DIRECT", null, List.of(friend.userId), new ApiClient.Callback<>() {
+        api.createConversation("DIRECT", null, List.of(recipient), null, sendingSession.userId().toString(),
+                new ApiClient.Callback<>() {
             @Override
             public void onSuccess(Models.Conversation conversation) {
                 runOnUiThread(() -> {
-                    if (!draft.id.equals(pendingDirectConversationId)) return;
-                    if (!accountId.equals(currentAccountId()) || selectedConversation == null
-                            || !draft.id.equals(selectedConversation.id)) {
-                        pendingDirectConversationId = null;
-                        pendingDirectFriend = null;
-                        pendingDirectCreationInProgress = false;
-                        return;
-                    }
+                    if (!isCurrentMessageView(draft, generation, sendingSession)) return;
 
                     // Promote the open draft in place. Calling showConversation here would rebuild
                     // the entire chat shell and animate a second screen transition on first send.
@@ -8953,9 +9326,6 @@ public final class MainActivity extends Activity {
                     if (conversationSearchButton != null) {
                         conversationSearchButton.setVisibility(View.VISIBLE);
                     }
-                    if (attach != null) attach.setEnabled(!networkAvailable);
-                    if (image != null) image.setEnabled(!networkAvailable);
-                    text.setText(plaintext);
                     observeConversationMessages(conversation);
                     observeConversationOutbox(conversation);
                     conversationHistoryHasMore = true;
@@ -8963,18 +9333,17 @@ public final class MainActivity extends Activity {
                     conversationInitialScrollPending = true;
                     loadMessages(conversation, false);
 
-                    prepareTextSend(conversation, text, send, plaintext, sendingSession, sendingIdentity);
+                    submit.accept(conversation);
                 });
             }
 
             @Override
             public void onFailure(ApiClient.ApiFailure failure) {
                 runOnUiThread(() -> {
-                    if (selectedConversation != null && draft.id.equals(selectedConversation.id)) {
-                        pendingDirectCreationInProgress = false;
-                        send.setEnabled(true);
-                    }
-                    showFailureToast(failure);
+                    if (!isCurrentMessageView(draft, generation, sendingSession)) return;
+                    pendingDirectCreationInProgress = false;
+                    send.setEnabled(true);
+                    showFailureToast(failure, "Không thể mở cuộc trò chuyện.");
                     handleAuthFailure(failure);
                 });
             }
@@ -8982,13 +9351,12 @@ public final class MainActivity extends Activity {
     }
 
     private void enqueueEncryptedTextMessage(Models.Conversation conversation, EditText text, View send,
-            String plaintext, ConversationKeyManager.PreparedSend prepared, String accountId,
+            String plaintext, MessageContext context, ConversationKeyManager.PreparedSend prepared, String accountId,
             UUID senderUserId, UUID senderDeviceId) {
         cryptoIo.execute(() -> {
-            try (ConversationKeyManager.WriteKey key = prepared.key()) {
-                MessageCrypto.EncryptedPacket packet = MessageCrypto.encrypt(conversation.id, key.keyId(),
-                        senderDeviceId, prepared.messageId(), null, plaintext,
-                        prepared.nonces().get(0), key.bytes());
+            try {
+                MessageCrypto.EncryptedPacket packet = encryptTextPacket(conversation.id, senderDeviceId,
+                        plaintext, context, prepared);
                 runOnUiThread(() -> {
                     if (!accountId.equals(currentAccountId()) || !requireNetworkForAction()) {
                         send.setEnabled(true);
@@ -8998,6 +9366,9 @@ public final class MainActivity extends Activity {
                         senderUserId, packet, new ChatRepository.Callback<>() {
                             @Override public void onSuccess(Void ignored) {
                                 if (plaintext.contentEquals(text.getText().toString().trim())) text.setText("");
+                                if (context != null && replyContext == context && text == conversationMessageInput) {
+                                    setReplyContext(null);
+                                }
                                 send.setEnabled(true);
                                 if (selectedConversation != null
                                         && selectedConversation.id.equals(conversation.id)) {
@@ -9009,7 +9380,6 @@ public final class MainActivity extends Activity {
                                             if (selectedConversation != null
                                                     && selectedConversation.id.equals(conversation.id)) {
                                                 setChatStatus("");
-                                                showToast("Đã gửi tin nhắn.");
                                             }
                                         }
 
@@ -9043,9 +9413,20 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private static MessageCrypto.EncryptedPacket encryptTextPacket(UUID conversationId, UUID senderDeviceId,
+            String plaintext, MessageContext context, ConversationKeyManager.PreparedSend prepared) throws Exception {
+        try (ConversationKeyManager.WriteKey key = prepared.key()) {
+            return MessageCrypto.encrypt(conversationId, key.keyId(), senderDeviceId, prepared.messageId(), null,
+                    plaintext, prepared.nonces().get(0), key.bytes(),
+                    context == null ? null : prepared.nonces().get(1), context == null ? null : context.encode());
+        }
+    }
+
     private void openConversationSearch() {
         if (selectedConversation == null) return;
+        closeConversationEmojiPicker();
         conversationSearchActive = true;
+        setCallActionsVisible(false);
         conversationSearchButton.setContentDescription("Đóng tìm kiếm tin nhắn");
         conversationComposer.setVisibility(View.GONE);
         conversationTitle.setVisibility(View.GONE);
@@ -9065,6 +9446,7 @@ public final class MainActivity extends Activity {
         hideSoftKeyboard(conversationSearchField);
         conversationSearchField.clearFocus();
         conversationSearchActive = false;
+        setCallActionsVisible(true);
         conversationSearchButton.setContentDescription("Tìm tin nhắn trong cuộc trò chuyện");
         conversationComposer.setVisibility(isClosedGroup(selectedConversation) ? View.GONE : View.VISIBLE);
         conversationSearchQuery = "";
@@ -9144,7 +9526,9 @@ public final class MainActivity extends Activity {
                     if (!isCurrentConversationSearch(conversation, generation)) return;
                     if (!update.complete) return;
                     conversationSearchMessages.clear();
-                    conversationSearchMessages.addAll(update.matches);
+                    for (ConversationHistorySearch.Match match : update.matches) {
+                        if (!isMessageRecalled(match.message)) conversationSearchMessages.add(match);
+                    }
                     renderConversationSearchResults(false);
                     if (update.partial) {
                         showToast("Một phần lịch sử chưa thể tìm kiếm.");
@@ -9163,6 +9547,7 @@ public final class MainActivity extends Activity {
             try {
                 if (!isCurrentConversationSearch(conversation, generation)) return;
                 for (DecryptedMessage message : decryptMessages(conversation, page, keys)) {
+                    if (message.wire.isRecalled()) continue;
                     if (message.decryptionFailed) {
                         unreadable++;
                         continue;
@@ -9189,7 +9574,7 @@ public final class MainActivity extends Activity {
         }
         while (index < messages.size()) {
             Models.WireMessage message = messages.get(index);
-            if (!keys.containsKey(message.keyId)) break;
+            if (!message.isRecalled() && message.callHistory == null && !keys.containsKey(message.keyId)) break;
             index++;
         }
         if (index >= messages.size()) {
@@ -9302,11 +9687,38 @@ public final class MainActivity extends Activity {
     private void openConversationSearchHit(ConversationHistorySearch.Match selected) {
         Models.Conversation conversation = selectedConversation;
         String accountId = currentAccountId();
-        if (conversation == null || accountId == null || selected == null) return;
+        if (conversation == null || accountId == null || selected == null || isMessageRecalled(selected.message)) return;
+        clearReplyJump();
+        int contextGeneration = enterConversationHistoryContext();
+        pendingConversationHighlightSequence = selected.message.sequenceNumber;
+        chatRepository.loadMessageContext(accountId, conversation.id, selected.message.sequenceNumber,
+                new ChatRepository.Callback<>() {
+                    @Override public void onSuccess(List<Models.WireMessage> messages) {
+                        if (contextGeneration != conversationViewGeneration || selectedConversation == null
+                                || !selectedConversation.id.equals(conversation.id) || !conversationHistoryContextMode) return;
+                        if (messages == null || messages.isEmpty()) {
+                            setChatStatus("Không tìm thấy vùng tin đã lưu. Chạm để về tin mới nhất.");
+                            return;
+                        }
+                        ensureHistoryKeys(conversation, false, List.copyOf(messages), 0,
+                                new LinkedHashMap<>(), contextGeneration);
+                    }
+
+                    @Override public void onFailure(Exception failure) {
+                        if (contextGeneration == conversationViewGeneration && selectedConversation != null
+                                && selectedConversation.id.equals(conversation.id)) {
+                            setChatStatus("Chưa mở được đoạn lịch sử đã lưu.");
+                        }
+                    }
+                });
+    }
+
+    private int enterConversationHistoryContext() {
         cancelConversationHistorySearch();
         conversationSearchGeneration++;
         hideSoftKeyboard(conversationSearchField);
         conversationSearchActive = false;
+        setCallActionsVisible(true);
         conversationSearchQuery = "";
         conversationSearchField.setText("");
         conversationSearchField.setVisibility(View.GONE);
@@ -9318,30 +9730,13 @@ public final class MainActivity extends Activity {
         conversationSearchMessages.clear();
         conversationHistoryContextMode = true;
         conversationViewGeneration++;
-        pendingConversationHighlightSequence = selected.message.sequenceNumber;
+        pendingConversationHighlightSequence = 0;
+        conversationInitialScrollPending = false;
         conversationMessages.clear();
         lastRenderedFirstSequence = 0;
         lastRenderedLastSequence = 0;
         setConversationContextStatus();
-        chatRepository.loadMessageContext(accountId, conversation.id, selected.message.sequenceNumber,
-                new ChatRepository.Callback<>() {
-                    @Override public void onSuccess(List<Models.WireMessage> messages) {
-                        if (selectedConversation == null || !selectedConversation.id.equals(conversation.id)
-                                || !conversationHistoryContextMode) return;
-                        if (messages == null || messages.isEmpty()) {
-                            setChatStatus("Không tìm thấy vùng tin đã lưu. Chạm để về tin mới nhất.");
-                            return;
-                        }
-                        ensureHistoryKeys(conversation, false, List.copyOf(messages), 0,
-                                new LinkedHashMap<>(), conversationViewGeneration);
-                    }
-
-                    @Override public void onFailure(Exception failure) {
-                        if (selectedConversation != null && selectedConversation.id.equals(conversation.id)) {
-                            setChatStatus("Chưa mở được đoạn lịch sử đã lưu.");
-                        }
-                    }
-                });
+        return conversationViewGeneration;
     }
 
     private void setConversationContextStatus() {
@@ -9354,6 +9749,7 @@ public final class MainActivity extends Activity {
         Models.Conversation conversation = selectedConversation;
         String accountId = currentAccountId();
         if (conversation == null || accountId == null || !conversationHistoryContextMode) return;
+        clearReplyJump();
         conversationHistoryContextMode = false;
         conversationViewGeneration++;
         pendingConversationHighlightSequence = 0;
@@ -9395,7 +9791,12 @@ public final class MainActivity extends Activity {
     private void mergeMessagesBySequence(List<DecryptedMessage> destination, List<DecryptedMessage> updates) {
         Map<Long, DecryptedMessage> bySequence = new java.util.TreeMap<>();
         for (DecryptedMessage existing : destination) bySequence.put(existing.wire.sequenceNumber, existing);
-        for (DecryptedMessage update : updates) bySequence.put(update.wire.sequenceNumber, update);
+        for (DecryptedMessage update : updates) {
+            DecryptedMessage existing = bySequence.get(update.wire.sequenceNumber);
+            if (existing != null && existing.wire.id.equals(update.wire.id) && existing.wire.isRecalled()) continue;
+            String at = recalledMessages.get(update.wire.id);
+            bySequence.put(update.wire.sequenceNumber, at == null ? update : asRecalled(update, at));
+        }
         destination.clear();
         destination.addAll(bySequence.values());
     }
@@ -9439,6 +9840,13 @@ public final class MainActivity extends Activity {
     private void observeConversationMessages(Models.Conversation conversation) {
         String accountId = currentAccountId();
         if (accountId == null) return;
+        conversationRecallsSource = chatRepository.observeMessageRecalls(accountId, conversation.id);
+        conversationRecallsObserver = recalls -> {
+            if (selectedConversation != null && selectedConversation.id.equals(conversation.id) && recalls != null) {
+                applyConversationRecalls(recalls);
+            }
+        };
+        conversationRecallsSource.observeForever(conversationRecallsObserver);
         conversationMessagesSource = chatRepository.observeLatestMessages(
                 accountId, conversation.id, ChatRepository.HISTORY_PAGE_SIZE);
         conversationMessagesObserver = messages -> {
@@ -9454,9 +9862,78 @@ public final class MainActivity extends Activity {
         conversationMessagesSource.observeForever(conversationMessagesObserver);
     }
 
+    private void applyConversationRecalls(List<Models.MessageRecall> recalls) {
+        boolean changed = false;
+        for (Models.MessageRecall recall : recalls) {
+            UUID id = recall.messageId();
+            if (recalledMessages.putIfAbsent(id, recall.recalledAt()) != null) continue;
+            if (session != null && selectedConversation != null) {
+                removeRecalledVideo(session, selectedConversation.id, id);
+            }
+            changed = true;
+            messageReactions.remove(id);
+            pendingMessageReactions.remove(id);
+            pendingReactionRefreshes.remove(id);
+            if (id.equals(replyTargetMessageId)) setReplyContext(null);
+            if (id.equals(messageActionsTarget) && messageActionsDialog != null) messageActionsDialog.dismiss();
+            if (imageAttachmentDialog != null && id.equals(imageAttachmentDialog.messageId())) {
+                dismissImageAttachment();
+            }
+        }
+        if (!changed) return;
+        conversationMessages.replaceAll(message -> {
+            String at = recalledMessages.get(message.wire.id);
+            return at == null ? message : asRecalled(message, at);
+        });
+        if (conversationSearchActive) {
+            conversationSearchMessages.removeIf(match -> isMessageRecalled(match.message));
+            renderConversationSearchResults(false);
+        } else {
+            renderConversationTimeline();
+        }
+    }
+
+    private void removeRecalledVideo(Session owner, UUID conversation, UUID message) {
+        videoAttachmentCache.forgetMessage(owner.userId(), owner.deviceId(), conversation, message);
+        if (videoAttachmentDialog != null && message.equals(videoAttachmentDialog.messageId())) {
+            dismissVideoAttachment();
+        }
+    }
+
+    private boolean isMessageRecalled(Models.WireMessage wire) {
+        return wire.isRecalled() || recalledMessages.containsKey(wire.id);
+    }
+
+    private DecryptedMessage asRecalled(DecryptedMessage message, String at) {
+        if (message.wire.isRecalled()) return message;
+        for (UUID attachmentId : message.wire.attachmentIds) attachmentPreviews.remove(attachmentId);
+        return new DecryptedMessage(message.wire.recalled(at), "");
+    }
+
     private void observeConversationOutbox(Models.Conversation conversation) {
         String accountId = currentAccountId();
         if (accountId == null) return;
+        conversationAttachmentUploadsSource = chatRepository.observeAttachmentUploads(accountId, conversation.id);
+        conversationAttachmentUploadsObserver = rows -> {
+            if (selectedConversation == null || !selectedConversation.id.equals(conversation.id)
+                    || !accountId.equals(currentAccountId())) return;
+            conversationAttachmentUploads = rows == null ? List.of() : List.copyOf(rows);
+            if (networkAvailable && session != null) {
+                for (AttachmentUploadEntity upload : conversationAttachmentUploads) {
+                    if (!upload.senderDeviceId.equals(session.deviceId().toString())
+                            || activeAttachmentUploads.containsKey(upload.clientMessageId)
+                            || !checkedInterruptedUploads.add(upload.clientMessageId)) continue;
+                    api.abortAttachment(UUID.fromString(upload.attachmentId), upload.accountId, new ApiClient.Callback<>() {
+                        @Override public void onSuccess(Void ignored) { }
+                        @Override public void onFailure(ApiClient.ApiFailure failure) {
+                            checkedInterruptedUploads.remove(upload.clientMessageId);
+                        }
+                    });
+                }
+            }
+            renderConversationTimeline();
+        };
+        conversationAttachmentUploadsSource.observeForever(conversationAttachmentUploadsObserver);
         conversationOutboxSource = chatRepository.observeOutbox(accountId, conversation.id);
         conversationOutboxObserver = rows -> {
             List<MessageOutboxEntity> safeRows = rows == null ? List.of() : List.copyOf(rows);
@@ -9468,7 +9945,8 @@ public final class MainActivity extends Activity {
                         Models.WireMessage wire = row.toPendingWireMessage();
                         key = conversationKeys.loadLocal(conversation.id, wire.keyId, identity, UUID.fromString(accountId));
                         String plaintext = decryptChatPacket(conversation.id, wire, key);
-                        decrypted.add(new DecryptedMessage(wire, plaintext, true, row.state));
+                        decrypted.add(new DecryptedMessage(wire, plaintext, true, row.state, false,
+                                decryptMessageContext(conversation.id, wire, key)));
                     } catch (Exception exception) {
                         decrypted.add(new DecryptedMessage(row.toPendingWireMessage(), "", true, row.state, true));
                     } finally {
@@ -9600,7 +10078,11 @@ public final class MainActivity extends Activity {
             zeroHistoryKeys(keys);
             return;
         }
-        while (index < messages.size() && keys.containsKey(messages.get(index).keyId)) index++;
+        while (index < messages.size()) {
+            Models.WireMessage message = messages.get(index);
+            if (!message.isRecalled() && message.callHistory == null && !keys.containsKey(message.keyId)) break;
+            index++;
+        }
         if (index >= messages.size()) {
             cryptoIo.execute(() -> decryptAndRender(conversation, append, messages, keys, viewGeneration));
             return;
@@ -9658,6 +10140,7 @@ public final class MainActivity extends Activity {
             }
             if (conversationSearchActive) renderConversationSearchResults(false);
             else renderConversationTimeline();
+            requestMessageReactions(messageIds(decrypted), false);
         });
     }
 
@@ -9665,15 +10148,22 @@ public final class MainActivity extends Activity {
             List<Models.WireMessage> messages, Map<UUID, byte[]> conversationKeyByVersion) {
         List<DecryptedMessage> decrypted = new ArrayList<>();
         for (Models.WireMessage message : messages) {
+            if (message.isRecalled() || message.callHistory != null) {
+                decrypted.add(new DecryptedMessage(message, ""));
+                continue;
+            }
             String plaintext;
+            MessageContext context = null;
             boolean decryptionFailed = false;
             try {
-                plaintext = decryptChatPacket(conversation.id, message, conversationKeyByVersion.get(message.keyId));
+                byte[] key = conversationKeyByVersion.get(message.keyId);
+                plaintext = decryptChatPacket(conversation.id, message, key);
+                context = decryptMessageContext(conversation.id, message, key);
             } catch (Exception exception) {
                 plaintext = "";
                 decryptionFailed = true;
             }
-            decrypted.add(new DecryptedMessage(message, plaintext, false, null, decryptionFailed));
+            decrypted.add(new DecryptedMessage(message, plaintext, false, null, decryptionFailed, context));
         }
         return decrypted;
     }
@@ -9683,13 +10173,26 @@ public final class MainActivity extends Activity {
                 message.clientMessageId, message.packetKind, message.attachmentIds, message.nonce, message.ciphertext, key);
     }
 
+    private static MessageContext decryptMessageContext(UUID conversationId, Models.WireMessage message, byte[] key) {
+        if (message.contextNonce == null || message.contextCiphertext == null) return null;
+        try {
+            return MessageContext.decode(MessageCrypto.decryptContext(conversationId, message.keyId,
+                    message.senderDeviceId, message.clientMessageId, message.nonce, message.contextNonce,
+                    message.contextCiphertext, key));
+        } catch (Exception invalidContext) {
+            return null;
+        }
+    }
+
     private void renderConversationTimeline() {
         if (conversationTimelineView == null || conversationTimelineAdapter == null || conversationSearchActive) return;
         List<DecryptedMessage> timeline = visibleConversationMessages();
         List<TimelineRow> previousRows = new ArrayList<>(conversationTimelineRows);
         int previousFirstVisible = conversationTimelineView.getFirstVisiblePosition();
         View previousAnchorView = conversationTimelineView.getChildAt(0);
-        int previousAnchorTop = previousAnchorView == null ? 0 : previousAnchorView.getTop();
+        // setSelectionFromTop measures from the padded edge of the list.
+        int previousAnchorOffset = previousAnchorView == null ? 0
+                : previousAnchorView.getTop() - conversationTimelineView.getListPaddingTop();
         String previousAnchorKey = previousFirstVisible >= 0 && previousFirstVisible < previousRows.size()
                 ? previousRows.get(previousFirstVisible).key : null;
         UUID renderedConversationId = selectedConversation == null ? null : selectedConversation.id;
@@ -9707,7 +10210,9 @@ public final class MainActivity extends Activity {
                 .mapToLong(message -> message.wire.sequenceNumber).filter(sequence -> sequence > 0)
                 .max().orElse(0);
         int pendingCount = 0;
-        for (DecryptedMessage message : timeline) if (message.pending) pendingCount++;
+        for (DecryptedMessage message : timeline) {
+            if (message.pending) pendingCount++;
+        }
         final int renderedPendingCount = pendingCount;
         boolean wasEmpty = previousLastSequence == 0 && previousPendingCount == 0;
         boolean prependedOlderHistory = previousFirstSequence > 0
@@ -9734,12 +10239,20 @@ public final class MainActivity extends Activity {
         if (isClosedGroup(selectedConversation) && !conversationHistoryContextMode) {
             conversationTimelineRows.add(TimelineRow.groupClosed());
         }
+        ReplyJump jumpToScroll = replyJump != null && replyJump.scrollOnRender ? replyJump : null;
         conversationTimelineAdapter.notifyDataSetChanged();
         renderedTimelineView.post(() -> {
             if (renderedViewGeneration != conversationViewGeneration
                     || renderedTimelineView != conversationTimelineView
                     || renderedConversationId == null || selectedConversation == null
                     || !renderedConversationId.equals(selectedConversation.id)) return;
+            if (jumpToScroll != null) {
+                if (jumpToScroll == replyJump && jumpToScroll.scrollOnRender
+                        && scrollTimelineToSequence(jumpToScroll.target.sequenceNumber(), false)) {
+                    jumpToScroll.scrollOnRender = false;
+                }
+                return;
+            }
             if (pendingConversationHighlightSequence > 0) {
                 scrollTimelineToSequence(pendingConversationHighlightSequence, true);
                 pendingConversationHighlightSequence = 0;
@@ -9751,13 +10264,13 @@ public final class MainActivity extends Activity {
             }
             if (prependedOlderHistory) {
                 int anchorPosition = indexOfTimelineKey(previousAnchorKey);
-                if (anchorPosition >= 0) renderedTimelineView.setSelectionFromTop(anchorPosition, previousAnchorTop);
+                if (anchorPosition >= 0) renderedTimelineView.setSelectionFromTop(anchorPosition, previousAnchorOffset);
             } else if (wasEmpty || (wasNearBottom && (lastSequence > previousLastSequence
                     || renderedPendingCount > previousPendingCount))) {
                 scrollTimelineToBottom(renderedTimelineView, renderedViewGeneration, renderedConversationId);
             } else if (previousAnchorKey != null) {
                 int anchorPosition = indexOfTimelineKey(previousAnchorKey);
-                if (anchorPosition >= 0) renderedTimelineView.setSelectionFromTop(anchorPosition, previousAnchorTop);
+                if (anchorPosition >= 0) renderedTimelineView.setSelectionFromTop(anchorPosition, previousAnchorOffset);
             }
         });
     }
@@ -9796,19 +10309,19 @@ public final class MainActivity extends Activity {
         return -1;
     }
 
-    private void scrollTimelineToSequence(long sequence, boolean highlight) {
+    private boolean scrollTimelineToSequence(long sequence, boolean highlight) {
         int targetIndex = -1;
         for (int index = 0; index < conversationTimelineRows.size(); index++) {
             TimelineRow row = conversationTimelineRows.get(index);
-            if (row.message != null && row.message.wire.sequenceNumber == sequence) {
+            if (!row.dateHeader && row.message != null && row.message.wire.sequenceNumber == sequence) {
                 targetIndex = index;
                 break;
             }
         }
-        if (targetIndex < 0) return;
+        if (targetIndex < 0) return false;
         int selectedIndex = targetIndex;
         conversationTimelineView.setSelection(selectedIndex);
-        if (!highlight) return;
+        if (!highlight) return true;
         conversationTimelineView.post(() -> {
             int childIndex = selectedIndex - conversationTimelineView.getFirstVisiblePosition();
             if (childIndex < 0 || childIndex >= conversationTimelineView.getChildCount()) return;
@@ -9816,6 +10329,7 @@ public final class MainActivity extends Activity {
             child.setAlpha(0.55f);
             child.animate().alpha(1f).setDuration(450).start();
         });
+        return true;
     }
 
     private final class ConversationTimelineAdapter extends BaseAdapter {
@@ -9863,13 +10377,20 @@ public final class MainActivity extends Activity {
     }
 
     private List<DecryptedMessage> visibleConversationMessages() {
-        LinkedHashMap<UUID, DecryptedMessage> byClientMessageId = new LinkedHashMap<>();
+        LinkedHashMap<String, DecryptedMessage> byClientMessageId = new LinkedHashMap<>();
         for (DecryptedMessage message : conversationMessages) {
-            byClientMessageId.put(message.wire.clientMessageId, message);
+            String key = message.wire.callHistory == null
+                    ? message.wire.clientMessageId.toString() : "call:" + message.wire.id;
+            byClientMessageId.put(key, message);
         }
         if (!conversationHistoryContextMode && !isClosedGroup(selectedConversation)) {
             for (DecryptedMessage message : pendingConversationMessages) {
-                byClientMessageId.putIfAbsent(message.wire.clientMessageId, message);
+                byClientMessageId.putIfAbsent(message.wire.clientMessageId.toString(), message);
+            }
+            for (AttachmentUploadEntity upload : conversationAttachmentUploads) {
+                // Interrupted upload receipts are retained for cleanup outside the timeline.
+                if (!activeAttachmentUploads.containsKey(upload.clientMessageId)) continue;
+                byClientMessageId.putIfAbsent(upload.clientMessageId, new DecryptedMessage(upload));
             }
         }
         ArrayList<DecryptedMessage> timeline = new ArrayList<>(byClientMessageId.values());
@@ -9886,12 +10407,27 @@ public final class MainActivity extends Activity {
     }
 
     private View messageDateBadge(DecryptedMessage message) {
+        TextView badge = messageBadge(formatMessageDate(message), 12, 4);
+        LinearLayout.LayoutParams params = Ui.wrap();
+        params.gravity = Gravity.CENTER_HORIZONTAL;
+        params.topMargin = Ui.dp(this, 8);
+        params.bottomMargin = Ui.dp(this, 8);
+        return badgeWithParams(badge, params);
+    }
+
+    private TextView compactMessageBadge(String text) {
+        return messageBadge(text, 8, 2);
+    }
+
+    private TextView messageBadge(String text, int horizontalPaddingDp, int verticalPaddingDp) {
         TextView badge = new TextView(this);
-        badge.setText(formatMessageDate(message));
+        badge.setText(text);
         badge.setTextColor(Color.WHITE);
         badge.setTextSize(12);
         badge.setGravity(Gravity.CENTER);
-        badge.setPadding(Ui.dp(this, 12), Ui.dp(this, 4), Ui.dp(this, 12), Ui.dp(this, 4));
+        int horizontalPadding = Ui.dp(this, horizontalPaddingDp);
+        int verticalPadding = Ui.dp(this, verticalPaddingDp);
+        badge.setPadding(horizontalPadding, verticalPadding, horizontalPadding, verticalPadding);
         badge.setClickable(false);
         badge.setLongClickable(false);
         badge.setFocusable(false);
@@ -9899,11 +10435,7 @@ public final class MainActivity extends Activity {
         background.setColor(Color.rgb(164, 173, 169));
         background.setCornerRadius(Ui.dp(this, 16));
         badge.setBackground(background);
-        LinearLayout.LayoutParams params = Ui.wrap();
-        params.gravity = Gravity.CENTER_HORIZONTAL;
-        params.topMargin = Ui.dp(this, 8);
-        params.bottomMargin = Ui.dp(this, 8);
-        return badgeWithParams(badge, params);
+        return badge;
     }
 
     private View badgeWithParams(TextView badge, LinearLayout.LayoutParams params) {
@@ -9917,64 +10449,181 @@ public final class MainActivity extends Activity {
     }
 
     private View messageBubble(DecryptedMessage message) {
-        boolean own = isOwnMessage(message.wire);
-        boolean groupChat = selectedConversation != null && "GROUP".equals(selectedConversation.type);
-        boolean groupIncoming = groupChat && !own;
-        String senderName = messageSenderName(message, selectedConversation);
-        String avatarName = avatarNameForMessage(message, senderName);
+        if (message.attachmentUpload != null) return attachmentUploadBubble(message);
         LinearLayout outer = Ui.row(this, 0);
+        bindMessageBubble(outer, message);
+        return outer;
+    }
+
+    private void bindMessageBubble(LinearLayout outer, DecryptedMessage message) {
+        boolean own = isOwnMessage(message.wire);
+        boolean recalled = isMessageRecalled(message.wire);
+        Models.Conversation conversation = selectedConversation;
+        boolean groupChat = conversation != null && "GROUP".equals(conversation.type);
+        boolean groupIncoming = groupChat && !own;
+        String senderName = messageSenderName(message, conversation);
+        String avatarName = avatarNameForMessage(message, senderName);
         outer.setGravity(own ? Gravity.END : Gravity.START);
         outer.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 4));
         View avatar = own ? null : messageAvatar(message, avatarName);
         LinearLayout.LayoutParams avatarParams = new LinearLayout.LayoutParams(Ui.dp(this, 36), Ui.dp(this, 36));
         avatarParams.gravity = Gravity.TOP;
+        avatarParams.rightMargin = Ui.dp(this, 8);
         LinearLayout content = Ui.column(this, 3);
         content.setGravity(own ? Gravity.END : Gravity.START);
         int maxWidth = Math.max(Ui.dp(this, 172), getResources().getDisplayMetrics().widthPixels - Ui.dp(this, 112));
-        int payloadMaxWidth = groupIncoming
-                ? Math.max(Ui.dp(this, 120), maxWidth - Ui.dp(this, 28)) : maxWidth;
-        TextView senderLabel = null;
+        String sentTime = formatMessageTime(message);
+        if (message.wire.callHistory != null) {
+            content.addView(callHistoryCard(message.wire.callHistory, own, maxWidth), Ui.wrap());
+            addMessageTime(content, sentTime, own, true);
+            if (avatar != null) {
+                outer.addView(avatar, avatarParams);
+            }
+            outer.addView(content, Ui.wrap());
+            outer.setTag(message.wire.sequenceNumber);
+            return;
+        }
+        Models.AttachmentReference attachment = !recalled && !message.decryptionFailed && "ATTACHMENT".equals(message.wire.packetKind)
+                ? attachmentMeta(message.plaintext, message.wire) : null;
+        boolean video = attachment != null && isVideoAttachment(attachment);
+        boolean image = attachment != null && !video && isImageAttachment(attachment);
+        boolean media = image || video;
+        MessageContext context = recalled ? null : message.context;
+        boolean hasContext = context != null && (context.quote() != null || context.forwarded());
+
+        LinearLayout bubble = Ui.column(this, 0);
+        if (!media) {
+            bubble.setBackgroundResource(own ? R.drawable.bg_message_self : R.drawable.bg_message_other);
+            if (attachment != null && !groupIncoming && !hasContext) {
+                int inset = Ui.dp(this, 8);
+                bubble.setPadding(inset, inset, inset, inset);
+            }
+        }
+        int payloadMaxWidth = Math.max(Ui.dp(this, 120),
+                maxWidth - bubble.getPaddingLeft() - bubble.getPaddingRight());
         if (groupIncoming) {
-            senderLabel = Ui.muted(this, senderName);
-            senderLabel.setTextSize(12);
-            senderLabel.setTextColor(getColor(R.color.primary_dark));
+            TextView senderLabel = media ? compactMessageBadge(senderName) : Ui.muted(this, senderName);
+            LinearLayout.LayoutParams senderParams = Ui.wrap();
+            if (media) {
+                senderParams.gravity = Gravity.LEFT;
+            } else {
+                senderLabel.setTextSize(12);
+                senderLabel.setTextColor(getColor(R.color.primary_dark));
+            }
             senderLabel.setMaxWidth(payloadMaxWidth);
             senderLabel.setMaxLines(1);
             senderLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            bubble.addView(senderLabel, senderParams);
         }
-        Models.AttachmentReference attachment = !message.decryptionFailed && "ATTACHMENT".equals(message.wire.packetKind)
-                ? attachmentMeta(message.plaintext, message.wire) : null;
-        View bubble;
+        if (hasContext && context.forwarded()) {
+            TextView forwarded = Ui.muted(this, "Đã chuyển tiếp");
+            forwarded.setTextSize(12);
+            if (own && !media) forwarded.setTextColor(Color.argb(228, 255, 255, 255));
+            bubble.addView(forwarded, Ui.wrap());
+        }
+        View quotedMessageCard = null;
+        if (hasContext && context.quote() != null) {
+            MessageContext.Quote quoted = context.quote();
+            quotedMessageCard = quoteCard(quoted, own && !media, payloadMaxWidth);
+            if (conversation != null) {
+                quotedMessageCard.setContentDescription("Mở tin nhắn gốc của " + quoted.author() + ". " + quoted.excerpt());
+                quotedMessageCard.setOnClickListener(view -> openQuotedMessage(conversation, message, quoted));
+            }
+            quotedMessageCard.measure(View.MeasureSpec.makeMeasureSpec(payloadMaxWidth, View.MeasureSpec.AT_MOST),
+                    View.MeasureSpec.UNSPECIFIED);
+            int quoteWidth = bubble.getPaddingLeft() + quotedMessageCard.getMeasuredWidth() + bubble.getPaddingRight();
+            bubble.setMinimumWidth(Math.min(maxWidth, quoteWidth));
+            LinearLayout.LayoutParams quoteParams = Ui.matchWidthWrap();
+            if (bubble.getChildCount() > 0) quoteParams.topMargin = Ui.dp(this, 4);
+            bubble.addView(quotedMessageCard, quoteParams);
+        }
+
+        View payload;
         if (attachment != null) {
-            bubble = attachmentMessageBubble(message, attachment, own, payloadMaxWidth, groupIncoming);
+            payload = attachmentMessageContent(message.wire, attachment, own, payloadMaxWidth);
         } else {
             TextView textBubble = Ui.body(this, displayMessageText(message));
-            if (message.decryptionFailed) {
+            if (recalled || message.decryptionFailed) {
                 textBubble.setTypeface(textBubble.getTypeface(), android.graphics.Typeface.ITALIC);
             }
             textBubble.setTextSize(16);
             textBubble.setTextColor(own ? Color.WHITE : getColor(R.color.ink));
-            if (!groupIncoming) {
-                textBubble.setBackgroundResource(own ? R.drawable.bg_message_self : R.drawable.bg_message_other);
-            }
             textBubble.setMaxWidth(payloadMaxWidth);
-            bubble = textBubble;
+            payload = textBubble;
         }
-        if (groupIncoming) {
-            LinearLayout senderBubble = Ui.column(this, 0);
-            senderBubble.setBackgroundResource(R.drawable.bg_message_other);
-            senderBubble.addView(senderLabel, Ui.wrap());
-            LinearLayout.LayoutParams payloadParams = Ui.wrap();
-            payloadParams.topMargin = Ui.dp(this, 4);
-            senderBubble.addView(bubble, payloadParams);
-            bubble = senderBubble;
+        LinearLayout footer = Ui.row(this, 0);
+        TextView reactionSummary = recalled ? null : addReactionSummary(footer, message.wire.id);
+        boolean canReact = conversation != null && !isClosedGroup(conversation);
+        boolean showQuickReaction = canReact && !recalled && !conversationHistoryContextMode
+                && !message.pending && !message.decryptionFailed;
+        if (showQuickReaction) {
+            addQuickReaction(footer, message.wire.id, code -> addMessageReaction(conversation, message.wire.id, code));
         }
-        TextView time = Ui.muted(this, formatMessageTime(message));
-        time.setTextSize(12);
+        boolean hasReactions = footer.getChildCount() > 0;
+        int avatarSpace = avatarParams.width + avatarParams.rightMargin;
+        LinearLayout.LayoutParams footerParams = null;
+        LinearLayout.LayoutParams payloadParams = Ui.wrap();
+        LinearLayout.LayoutParams mediaFooterParams = null;
+        if (bubble.getChildCount() > 0) payloadParams.topMargin = Ui.dp(this, 4);
+        if (media && hasReactions) {
+            payload.measure(View.MeasureSpec.makeMeasureSpec(payloadMaxWidth, View.MeasureSpec.AT_MOST),
+                    View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+            LinearLayout mediaAndReactions = Ui.column(this, 0);
+            mediaAndReactions.addView(payload, Ui.wrap());
+            int mediaWidth = Math.max(Ui.dp(this, QUICK_REACTION_SIZE_DP), payload.getMeasuredWidth());
+            mediaFooterParams = overlayReactionParams(footer, mediaWidth, own ? maxWidth : mediaWidth + avatarSpace);
+            if (mediaFooterParams.leftMargin < 0) {
+                mediaAndReactions.setClipChildren(false);
+                bubble.setClipChildren(false);
+            }
+            mediaAndReactions.addView(footer, mediaFooterParams);
+            bubble.addView(mediaAndReactions, payloadParams);
+        } else {
+            bubble.addView(payload, payloadParams);
+        }
+        TextView timestamp = addMessageTime(bubble, sentTime, own, media);
+        if (mediaFooterParams != null) {
+            timestamp.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED);
+            int requiredWidth = timestamp.getMeasuredWidth() + mediaFooterParams.width + Ui.dp(this, 4);
+            if (requiredWidth <= payload.getMeasuredWidth()) {
+                LinearLayout.LayoutParams timestampParams = (LinearLayout.LayoutParams) timestamp.getLayoutParams();
+                timestampParams.topMargin -= footer.getMeasuredHeight() + mediaFooterParams.topMargin;
+                timestamp.setLayoutParams(timestampParams);
+            }
+        }
+        if (hasReactions && !media) {
+            if (showQuickReaction) {
+                timestamp.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED);
+                int timeAndButtonWidth = bubble.getPaddingLeft() + timestamp.getMeasuredWidth()
+                        + Ui.dp(this, 4) + Ui.dp(this, QUICK_REACTION_SIZE_DP);
+                bubble.setMinimumWidth(Math.max(bubble.getMinimumWidth(), Math.min(maxWidth, timeAndButtonWidth)));
+            }
+            bubble.measure(View.MeasureSpec.makeMeasureSpec(maxWidth, View.MeasureSpec.AT_MOST),
+                    View.MeasureSpec.UNSPECIFIED);
+            int bubbleWidth = bubble.getMeasuredWidth();
+            footerParams = overlayReactionParams(footer, bubbleWidth, own ? maxWidth : bubbleWidth + avatarSpace);
+            if (reactionSummary != null) {
+                int footerHeight = footer.getMeasuredHeight();
+                int summaryHeight = reactionSummary.getMeasuredHeight();
+                int summaryTop = (footerHeight - summaryHeight) / 2;
+                int drop = -footerParams.topMargin - summaryTop - bubble.getPaddingBottom();
+                if (drop > 0) {
+                    reactionSummary.setTranslationY(drop);
+                    footerParams.bottomMargin = Math.max(0, summaryTop + summaryHeight + drop - footerHeight);
+                    footer.setClipChildren(false);
+                    content.setClipChildren(false);
+                }
+            }
+        }
+        if ((footerParams != null && footerParams.leftMargin < 0)
+                || (mediaFooterParams != null && mediaFooterParams.leftMargin < 0)) {
+            content.setClipChildren(false);
+            outer.setClipChildren(false);
+        }
         content.addView(bubble, Ui.wrap());
-        LinearLayout.LayoutParams timeParams = Ui.wrap();
-        timeParams.topMargin = Ui.dp(this, 2);
-        content.addView(time, timeParams);
+        if (footerParams != null) {
+            content.addView(footer, footerParams);
+        }
         if (message.pending && (MessageOutboxEntity.WAITING_FOR_KEY_REFRESH.equals(message.outboxState)
                 || MessageOutboxEntity.FAILED.equals(message.outboxState))) {
             String deliveryState = MessageOutboxEntity.WAITING_FOR_KEY_REFRESH.equals(message.outboxState)
@@ -9983,7 +10632,7 @@ public final class MainActivity extends Activity {
             TextView delivery = Ui.muted(this, deliveryState);
             delivery.setTextSize(12);
             if (MessageOutboxEntity.WAITING_FOR_KEY_REFRESH.equals(message.outboxState)) {
-                if (bubble instanceof TextView textBubble) textBubble.setTextIsSelectable(true);
+                if (payload instanceof TextView textBubble) textBubble.setTextIsSelectable(true);
                 delivery.setOnClickListener(view -> confirmRemoveStaleOutboxMessage(message.wire.clientMessageId));
                 delivery.setContentDescription("Khóa đã thay đổi. Chọn nội dung để sao chép thủ công rồi gửi lại.");
             }
@@ -9994,7 +10643,6 @@ public final class MainActivity extends Activity {
         if (own) {
             outer.addView(content, contentParams);
         } else {
-            avatarParams.rightMargin = Ui.dp(this, 8);
             outer.addView(avatar, avatarParams);
             outer.addView(content, contentParams);
         }
@@ -10003,24 +10651,1049 @@ public final class MainActivity extends Activity {
             outer.setOnClickListener(view -> retryPendingMessage(message.wire.clientMessageId));
             outer.setContentDescription("Tin nhắn chưa gửi. Chạm để thử lại.");
         }
-        if (attachment != null && !isImageAttachment(attachment)) {
+        if (video) {
+            bubble.setOnClickListener(view -> viewVideoAttachment(message.wire, attachment));
+            bubble.setContentDescription(payload.getContentDescription());
+        } else if (image) {
+            if (!payload.isClickable()) payload.setOnClickListener(view -> viewImageAttachment(message, attachment));
+        } else if (attachment != null) {
             bubble.setOnClickListener(view -> downloadAttachment(attachment));
             bubble.setContentDescription("Tải tệp " + attachment.name() + ", "
                     + formatAttachmentSize(attachment.originalSize()));
         }
-        return outer;
+        if (conversation != null && !recalled && !message.pending && (!message.decryptionFailed || (canReact && own))) {
+            View anchor = bubble;
+            View.OnLongClickListener openActions = ignored -> {
+                if (selectedConversation == null || !conversation.id.equals(selectedConversation.id)
+                        || isMessageRecalled(message.wire)) return false;
+                showMessageActions(anchor, conversation, message, attachment);
+                return true;
+            };
+            bubble.setOnLongClickListener(openActions);
+            if (payload.isClickable()) payload.setOnLongClickListener(openActions);
+            if (quotedMessageCard != null) quotedMessageCard.setOnLongClickListener(openActions);
+        }
+        outlineReplyTarget(message.wire, media ? payload : bubble);
     }
 
-    private View attachmentMessageBubble(
-            DecryptedMessage message, Models.AttachmentReference attachment, boolean own, int maxWidth,
-            boolean groupIncoming) {
-        if (isImageAttachment(attachment)) return imageAttachmentBubble(attachment, maxWidth);
+    private LinearLayout.LayoutParams overlayReactionParams(LinearLayout footer, int anchorWidth, int availableWidth) {
+        footer.measure(View.MeasureSpec.makeMeasureSpec(Math.max(anchorWidth, availableWidth), View.MeasureSpec.AT_MOST),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(footer.getMeasuredWidth(),
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.gravity = Gravity.RIGHT;
+        // Let the footer extend left without contributing extra width to the message.
+        params.leftMargin = Math.min(0, anchorWidth - params.width);
+        params.topMargin = -footer.getMeasuredHeight() / 2;
+        return params;
+    }
 
-        LinearLayout messageSurface = Ui.column(this, 0);
-        if (!groupIncoming) {
-            messageSurface.setBackgroundResource(own ? R.drawable.bg_message_self : R.drawable.bg_message_other);
-            messageSurface.setPadding(Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 8));
+    private TextView addMessageTime(LinearLayout bubble, String text, boolean outgoing, boolean asBadge) {
+        TextView time = asBadge ? compactMessageBadge(text) : Ui.muted(this, text);
+        if (!asBadge) {
+            time.setTextSize(12);
+            if (outgoing) time.setTextColor(0xFFE1F5EA);
         }
+        LinearLayout.LayoutParams params = Ui.wrap();
+        params.gravity = Gravity.LEFT;
+        params.topMargin = Ui.dp(this, 4);
+        bubble.addView(time, params);
+        return time;
+    }
+
+    private View callHistoryCard(Models.CallHistory history, boolean outgoing, int maxWidth) {
+        LinearLayout card = Ui.column(this, 5);
+        card.setBackgroundResource(outgoing ? R.drawable.bg_message_self : R.drawable.bg_message_other);
+        card.setMinimumWidth(Math.min(maxWidth, Ui.dp(this, 190)));
+        int foreground = outgoing ? Color.WHITE : getColor(R.color.ink);
+        int secondary = outgoing ? 0xFFE1F5EA : getColor(R.color.muted_ink);
+
+        TextView title = Ui.body(this, callHistoryTitle(history, outgoing));
+        title.setTextSize(16);
+        title.setMaxWidth(maxWidth - Ui.dp(this, 32));
+        title.setTextColor(foreground);
+        title.setTypeface(title.getTypeface(), android.graphics.Typeface.BOLD);
+        card.addView(title, Ui.wrap());
+
+        LinearLayout detailRow = Ui.row(this, 6);
+        detailRow.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(history.media() == Models.CallMedia.VIDEO ? R.drawable.ic_call_video : R.drawable.ic_call_voice);
+        icon.setColorFilter(secondary);
+        icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        int iconSize = Ui.dp(this, 16);
+        detailRow.addView(icon, new LinearLayout.LayoutParams(iconSize, iconSize));
+        TextView detail = Ui.body(this, callHistoryDetail(history, outgoing));
+        detail.setTextSize(16);
+        detail.setTextColor(secondary);
+        detail.setMaxWidth(maxWidth - Ui.dp(this, 56));
+        LinearLayout.LayoutParams detailParams = Ui.wrap();
+        detailParams.setMarginStart(Math.round(detail.getPaint().measureText(" ")));
+        detailRow.addView(detail, detailParams);
+        card.addView(detailRow, Ui.marginTop(this, Ui.wrap(), 4));
+
+        if (selectedConversation != null && "DIRECT".equals(selectedConversation.type) && !conversationHistoryContextMode) {
+            View separator = new View(this);
+            separator.setBackgroundColor(outgoing ? 0x55FFFFFF : getColor(R.color.chat_divider));
+            LinearLayout.LayoutParams separatorParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 1));
+            card.addView(separator, Ui.marginTop(this, separatorParams, 4));
+            Button redial = new Button(this, null, android.R.attr.borderlessButtonStyle);
+            redial.setText("Gọi lại");
+            redial.setTextSize(16);
+            redial.setAllCaps(false);
+            redial.setTextColor(outgoing ? Color.WHITE : getColor(R.color.primary_dark));
+            redial.setGravity(Gravity.CENTER);
+            redial.setPadding(0, 0, 0, 0);
+            int redialMinHeight = Ui.dp(this, 48);
+            redial.setMinHeight(redialMinHeight);
+            redial.setMinimumHeight(redialMinHeight);
+            redial.setOnClickListener(view -> beginDirectCall(history.media()));
+            card.addView(redial, Ui.matchWidthWrap());
+            card.setPadding(card.getPaddingLeft(), card.getPaddingTop(), card.getPaddingRight(), 0);
+        }
+        return card;
+    }
+
+    private static String callHistoryTitle(Models.CallHistory history, boolean outgoing) {
+        return (history.media() == Models.CallMedia.VIDEO ? "Cuộc gọi video" : "Cuộc gọi thoại")
+                + (outgoing ? " đi" : " đến");
+    }
+
+    private static String callHistoryDetail(Models.CallHistory history, boolean outgoing) {
+        return switch (history.outcome()) {
+            case CANCELLED -> outgoing ? "Bạn đã huỷ" : "Người gọi đã huỷ";
+            case DECLINED -> outgoing ? "Người nhận từ chối" : "Bạn đã từ chối";
+            case MISSED -> "Không phản hồi";
+            case FAILED -> "Không kết nối được";
+            case BUSY -> "Người nhận bận";
+            case COMPLETED -> {
+                int seconds = history.durationSeconds();
+                String minutesAndSeconds = (seconds / 60 % 60) + " phút " + seconds % 60 + " giây";
+                if (seconds >= 3600) yield seconds / 3600 + " giờ " + minutesAndSeconds;
+                yield seconds >= 60 ? minutesAndSeconds : seconds + " giây";
+            }
+        };
+    }
+
+    private void showMessageActions(View anchor, Models.Conversation conversation, DecryptedMessage message,
+            Models.AttachmentReference attachment) {
+        if (messageActionsDialog != null && messageActionsDialog.isShowing()) messageActionsDialog.dismiss();
+        if (conversationMessageInput != null) hideSoftKeyboard(conversationMessageInput);
+        boolean writable = !isClosedGroup(conversation);
+        boolean readable = !message.decryptionFailed;
+        MessageActionsDialog.SaveOption saveOption = null;
+        if (readable && attachment != null) {
+            String label = isVideoAttachment(attachment) ? "Lưu video" : isImageAttachment(attachment) ? "Lưu ảnh" : null;
+            if (label != null) {
+                Consumer<Runnable> save = attachmentDownloadAction(conversation, message.wire, attachment);
+                saveOption = new MessageActionsDialog.SaveOption(label, () -> save.accept(() -> { }));
+            }
+        }
+        messageActionsTarget = message.wire.id;
+        messageActionsDialog = MessageActionsDialog.show(this, anchor, displayMessageText(message),
+                ownReaction(message.wire.id),
+                writable && readable ? code -> addMessageReaction(conversation, message.wire.id, code) : null,
+                writable && readable ? () -> beginReply(conversation, message) : null,
+                canForwardMessage(message, attachment) ? () -> chooseForwardDestination(conversation, message) : null,
+                saveOption,
+                writable && isOwnMessage(message.wire) ? () -> confirmMessageRecall(conversation, message) : null);
+    }
+
+    private void confirmMessageRecall(Models.Conversation conversation, DecryptedMessage message) {
+        if (isMessageRecalled(message.wire) || !requireNetworkForAction()) return;
+        new AlertDialog.Builder(this)
+                .setTitle("Thu hồi tin nhắn")
+                .setMessage("Tin nhắn sẽ được thu hồi với mọi người trong cuộc trò chuyện.")
+                .setNegativeButton("Hủy", null)
+                .setPositiveButton("Thu hồi", (dialog, which) -> recallMessage(conversation, message))
+                .show();
+    }
+
+    private void recallMessage(Models.Conversation conversation, DecryptedMessage message) {
+        Session recallingSession = session;
+        UUID id = message.wire.id;
+        if (!isCurrentMessageView(conversation, conversationViewGeneration, recallingSession) || isMessageRecalled(message.wire)
+                || !isOwnMessage(message.wire) || !requireNetworkForAction() || !pendingMessageRecalls.add(id)) return;
+        chatRepository.recallMessage(recallingSession.userId().toString(), conversation.id, id, new ChatRepository.Callback<>() {
+            @Override public void onSuccess(Void ignored) {
+                if (!isChatSessionCurrent(recallingSession)) return;
+                pendingMessageRecalls.remove(id);
+                showToast("Đã thu hồi tin nhắn.");
+            }
+            @Override public void onFailure(Exception failure) {
+                if (!isChatSessionCurrent(recallingSession)) return;
+                pendingMessageRecalls.remove(id);
+                if (failure instanceof ApiClient.ApiFailure apiFailure) {
+                    showFailureToast(apiFailure, "Không thể thu hồi tin nhắn. Hãy thử lại.");
+                    handleAuthFailure(apiFailure);
+                } else {
+                    showToast("Không thể cập nhật tin nhắn. Hãy thử lại.");
+                }
+            }
+        });
+    }
+
+    private void beginReply(Models.Conversation conversation, DecryptedMessage message) {
+        if (isMessageRecalled(message.wire)) return;
+        MessageContext.ReplyTarget target = message.wire.sequenceNumber > 0
+                ? new MessageContext.ReplyTarget(message.wire.id, message.wire.sequenceNumber) : null;
+        setReplyContext(MessageContext.reply(messageAuthorName(conversation, message), displayMessageText(message), target));
+        replyTargetMessageId = message.wire.id;
+        closeConversationEmojiPicker();
+        if (conversationMessageInput != null) Ui.requestSoftKeyboard(this, conversationMessageInput);
+    }
+
+    private String messageAuthorName(Models.Conversation conversation, DecryptedMessage message) {
+        String author = messageSenderName(message, conversation);
+        if (session != null && isOwnMessage(message.wire)) {
+            String knownName = conversation.memberDisplayNames.get(session.userId());
+            author = knownName == null || knownName.isBlank() ? avatarNameForMessage(message, author) : knownName;
+        }
+        return author;
+    }
+
+    private void openQuotedMessage(Models.Conversation conversation, DecryptedMessage reply, MessageContext.Quote quote) {
+        if (selectedConversation == null || !selectedConversation.id.equals(conversation.id)
+                || conversationTimelineView == null || isMessageRecalled(reply.wire)) return;
+        clearReplyJump();
+        MessageContext.ReplyTarget target = quote.target() == null ? findLegacyReplyTarget(conversation, reply, quote) : quote.target();
+        if (target == null || target.messageId().equals(reply.wire.id)
+                || (reply.wire.sequenceNumber > 0 && target.sequenceNumber() >= reply.wire.sequenceNumber)) {
+            showToast("Không xác định được tin nhắn gốc.");
+            return;
+        }
+        hideSoftKeyboard(conversationMessageInput);
+        ReplyJump jump = new ReplyJump(target);
+        replyJump = jump;
+        if (conversationMessages.stream().anyMatch(message -> target.matches(message.wire))) {
+            jump.scrollOnRender = true;
+            renderConversationTimeline();
+            return;
+        }
+        String accountId = currentAccountId();
+        if (accountId == null) {
+            showMissingReplyTarget(jump);
+            return;
+        }
+        int generation = conversationViewGeneration;
+        chatRepository.loadMessageContext(accountId, conversation.id, target.sequenceNumber(), new ChatRepository.Callback<>() {
+            @Override public void onSuccess(List<Models.WireMessage> messages) {
+                if (!isCurrentReplyJump(conversation, generation, jump)) return;
+                if (messages != null && messages.stream().anyMatch(target::matches)) {
+                    showReplyHistoryContext(conversation, jump, messages);
+                } else loadReplyTargetFromServer(conversation, generation, jump);
+            }
+
+            @Override public void onFailure(Exception failure) {
+                if (isCurrentReplyJump(conversation, generation, jump)) loadReplyTargetFromServer(conversation, generation, jump);
+            }
+        });
+    }
+
+    private MessageContext.ReplyTarget findLegacyReplyTarget(Models.Conversation conversation, DecryptedMessage reply,
+            MessageContext.Quote quote) {
+        MessageContext.ReplyTarget target = null;
+        for (DecryptedMessage candidate : conversationMessages) {
+            long sequence = candidate.wire.sequenceNumber;
+            if (candidate.pending || candidate.decryptionFailed || candidate.wire.callHistory != null || sequence < 1
+                    || candidate.wire.id.equals(reply.wire.id) || isMessageRecalled(candidate.wire)
+                    || (reply.wire.sequenceNumber > 0 && sequence >= reply.wire.sequenceNumber)) continue;
+            MessageContext.Quote candidateQuote = MessageContext.reply(
+                    messageAuthorName(conversation, candidate), displayMessageText(candidate)).quote();
+            if (!quote.equals(candidateQuote)) continue;
+            if (target != null) return null;
+            target = new MessageContext.ReplyTarget(candidate.wire.id, sequence);
+        }
+        return target;
+    }
+
+    private void loadReplyTargetFromServer(Models.Conversation conversation, int generation, ReplyJump jump) {
+        if (!networkAvailable || jump.target.sequenceNumber() == Long.MAX_VALUE) {
+            showMissingReplyTarget(jump);
+            return;
+        }
+        // A jump reads one window without marking the intervening history as synced.
+        api.messagesBefore(conversation.id, jump.target.sequenceNumber() + 1, ChatRepository.HISTORY_PAGE_SIZE,
+                new ApiClient.Callback<>() {
+                    @Override public void onSuccess(List<Models.WireMessage> messages) {
+                        if (!isCurrentReplyJump(conversation, generation, jump)) return;
+                        if (messages != null && messages.stream().anyMatch(jump.target::matches)) {
+                            showReplyHistoryContext(conversation, jump, messages);
+                        } else showMissingReplyTarget(jump);
+                    }
+
+                    @Override public void onFailure(ApiClient.ApiFailure failure) {
+                        if (!isCurrentReplyJump(conversation, generation, jump)) return;
+                        if (failure.requiresSignIn() || failure.httpStatus() == 403 || failure.httpStatus() == 404) {
+                            clearReplyJump();
+                            handleConversationAccessFailure(failure);
+                        } else showMissingReplyTarget(jump);
+                    }
+                });
+    }
+
+    private boolean isCurrentReplyJump(Models.Conversation conversation, int generation, ReplyJump jump) {
+        return jump == replyJump && generation == conversationViewGeneration && conversationTimelineView != null
+                && selectedConversation != null && selectedConversation.id.equals(conversation.id);
+    }
+
+    private void showReplyHistoryContext(Models.Conversation conversation, ReplyJump jump, List<Models.WireMessage> messages) {
+        int generation = enterConversationHistoryContext();
+        jump.scrollOnRender = true;
+        ensureHistoryKeys(conversation, false, List.copyOf(messages), 0, new LinkedHashMap<>(), generation);
+    }
+
+    private void showMissingReplyTarget(ReplyJump jump) {
+        if (jump != replyJump) return;
+        clearReplyJump();
+        showToast("Không tìm thấy tin nhắn gốc.");
+    }
+
+    private void outlineReplyTarget(Models.WireMessage message, View surface) {
+        if (replyJump == null || !replyJump.target.matches(message)) return;
+        GradientDrawable outline = new GradientDrawable();
+        outline.setColor(Color.TRANSPARENT);
+        outline.setCornerRadius(Ui.dp(this, 12));
+        outline.setStroke(Ui.dp(this, 2), getColor(R.color.chat_reply_highlight));
+        replyJump.originalForegrounds.put(surface, surface.getForeground());
+        surface.setForeground(outline);
+    }
+
+    private void clearReplyJump() {
+        if (replyJump == null) return;
+        replyJump.originalForegrounds.forEach(View::setForeground);
+        replyJump = null;
+    }
+
+    private void setReplyContext(MessageContext context) {
+        replyContext = context;
+        if (context == null) replyTargetMessageId = null;
+        if (replyPreview == null) return;
+        replyPreview.removeAllViews();
+        replyPreview.setVisibility(context == null ? View.GONE : View.VISIBLE);
+        if (context == null) return;
+        View preview = quoteCard(context.quote(), false, getResources().getDisplayMetrics().widthPixels - Ui.dp(this, 86));
+        preview.setContentDescription("Đang phản hồi " + context.quote().author() + ". " + context.quote().excerpt());
+        replyPreview.addView(preview, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView cancel = Ui.body(this, "×");
+        cancel.setTextSize(26);
+        cancel.setGravity(Gravity.CENTER);
+        cancel.setContentDescription("Hủy phản hồi");
+        cancel.setOnClickListener(view -> setReplyContext(null));
+        replyPreview.addView(cancel, new LinearLayout.LayoutParams(Ui.dp(this, 44), Ui.dp(this, 44)));
+    }
+
+    private View quoteCard(MessageContext.Quote quote, boolean own, int maxWidth) {
+        LinearLayout card = Ui.column(this, 3);
+        int horizontal = Ui.dp(this, 10);
+        card.setPadding(horizontal, Ui.dp(this, 7), horizontal, Ui.dp(this, 7));
+        GradientDrawable background = new GradientDrawable();
+        background.setCornerRadius(Ui.dp(this, 8));
+        background.setColor(own ? Color.argb(70, 0, 0, 0) : getColor(R.color.primary_soft));
+        card.setBackground(background);
+
+        TextView author = Ui.body(this, quote.author());
+        author.setTextColor(own ? Color.WHITE : getColor(R.color.primary_dark));
+        author.setTypeface(author.getTypeface(), android.graphics.Typeface.BOLD);
+        author.setTextSize(13);
+        author.setSingleLine(true);
+        author.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        author.setMaxWidth(Math.max(1, maxWidth - 2 * horizontal));
+        TextView excerpt = Ui.muted(this, quote.excerpt());
+        excerpt.setTextColor(own ? Color.argb(225, 255, 255, 255) : getColor(R.color.muted_ink));
+        excerpt.setTextSize(13);
+        excerpt.setMaxLines(3);
+        excerpt.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        excerpt.setMaxWidth(Math.max(1, maxWidth - 2 * horizontal));
+        card.addView(author, Ui.wrap());
+        card.addView(excerpt, Ui.wrap());
+        return card;
+    }
+
+    private void addQuickReaction(LinearLayout footer, UUID messageId, IntConsumer onReaction) {
+        int ownCode = ownReaction(messageId);
+        MessageActionsDialog.Reaction reaction = ownCode > 0
+                ? MessageActionsDialog.Reaction.values()[ownCode - 1] : MessageActionsDialog.Reaction.HEART;
+        TextView button = Ui.body(this, ownCode == 0 ? "♡" : reaction.emoji);
+        button.setGravity(Gravity.CENTER);
+        button.setTextSize(REACTION_TEXT_SIZE_SP);
+        button.setTextColor(getColor(R.color.primary_dark));
+        button.setContentDescription(reaction == MessageActionsDialog.Reaction.HEART ? "Thả tim cho tin nhắn"
+                : "Thả cảm xúc " + reaction.label + " cho tin nhắn");
+        int size = Ui.dp(this, QUICK_REACTION_SIZE_DP);
+        int diameter = Math.min(size, Math.max(Ui.dp(this, QUICK_REACTION_CIRCLE_SIZE_DP),
+                button.getLineHeight() + Ui.dp(this, 4)));
+        int inset = (size - diameter) / 2;
+        int oppositeInset = size - diameter - inset;
+        GradientDrawable circle = new GradientDrawable();
+        circle.setShape(GradientDrawable.OVAL);
+        circle.setColor(getColor(R.color.surface));
+        circle.setStroke(Ui.dp(this, 1), getColor(R.color.chat_divider));
+        button.setBackground(new InsetDrawable(circle, inset, inset, oppositeInset, oppositeInset));
+        button.setOnClickListener(view -> onReaction.accept(reaction.code));
+        LinearLayout.LayoutParams buttonParams = new LinearLayout.LayoutParams(size, size);
+        if (footer.getChildCount() > 0) buttonParams.leftMargin = Ui.dp(this, 4) - inset;
+        footer.addView(button, buttonParams);
+    }
+
+    private TextView addReactionSummary(LinearLayout footer, UUID messageId) {
+        Map<ReactionSlot, MessageReactionClient.Reaction> reactions = messageReactions.get(messageId);
+        if (reactions == null || reactions.isEmpty()) return null;
+        MessageActionsDialog.Reaction[] options = MessageActionsDialog.Reaction.values();
+        int[] counts = new int[options.length + 1];
+        int total = 0;
+        for (MessageReactionClient.Reaction reaction : reactions.values()) {
+            if (reaction.code() == 0) continue;
+            counts[reaction.code()]++;
+            total++;
+        }
+        if (total == 0) return null;
+        List<MessageActionsDialog.Reaction> ranked = new ArrayList<>(List.of(options));
+        ranked.removeIf(reaction -> counts[reaction.code] == 0);
+        ranked.sort((first, second) -> Integer.compare(counts[second.code], counts[first.code]));
+        List<String> emojis = new ArrayList<>(2);
+        List<String> labels = new ArrayList<>(2);
+        for (MessageActionsDialog.Reaction reaction : ranked.subList(0, Math.min(2, ranked.size()))) {
+            emojis.add(reaction.emoji);
+            labels.add(reaction.label + " " + counts[reaction.code]);
+        }
+        TextView badge = Ui.body(this, String.join(" ", emojis) + "  " + total);
+        badge.setTextSize(REACTION_TEXT_SIZE_SP);
+        badge.setSingleLine(true);
+        badge.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        badge.setPadding(Ui.dp(this, 7), Ui.dp(this, 2), Ui.dp(this, 7), Ui.dp(this, 2));
+        badge.setContentDescription(total + " lượt cảm xúc. " + String.join(", ", labels));
+        GradientDrawable background = new GradientDrawable();
+        background.setCornerRadius(Ui.dp(this, 14));
+        background.setColor(getColor(R.color.surface));
+        background.setStroke(Ui.dp(this, 1), getColor(R.color.chat_divider));
+        badge.setBackground(background);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        footer.addView(badge, params);
+        return badge;
+    }
+
+    private int ownReaction(UUID messageId) {
+        Map<ReactionSlot, MessageReactionClient.Reaction> reactions = messageReactions.get(messageId);
+        if (reactions == null || session == null) return 0;
+        MessageReactionClient.Reaction latest = null;
+        for (MessageReactionClient.Reaction reaction : reactions.values()) {
+            if (reaction.code() != 0 && session.userId().equals(reaction.userId())
+                    && (latest == null || reaction.revision() > latest.revision())) latest = reaction;
+        }
+        return latest == null ? 0 : latest.code();
+    }
+
+    private void refreshConversationReactions() {
+        if (selectedConversation == null || conversationTimelineView == null) return;
+        requestMessageReactions(messageIds(conversationMessages), true);
+    }
+
+    private static List<UUID> messageIds(List<DecryptedMessage> messages) {
+        List<UUID> ids = new ArrayList<>(messages.size());
+        for (DecryptedMessage message : messages) {
+            if (!message.wire.isRecalled() && message.wire.callHistory == null) ids.add(message.wire.id);
+        }
+        return ids;
+    }
+
+    private void requestMessageReactions(List<UUID> messageIds, boolean refresh) {
+        Models.Conversation conversation = selectedConversation;
+        Session readingSession = session;
+        var readingIdentity = identity;
+        if (!networkAvailable || conversation == null || readingSession == null || readingIdentity == null
+                || messageIds.isEmpty()) return;
+        int generation = conversationViewGeneration;
+        List<UUID> requested = new ArrayList<>();
+        for (UUID id : messageIds) {
+            if (recalledMessages.containsKey(id)) continue;
+            Boolean read = messageReactionReads.get(id);
+            if (Boolean.FALSE.equals(read)) {
+                if (refresh) pendingReactionRefreshes.add(id);
+                continue;
+            }
+            if (!refresh && Boolean.TRUE.equals(read)) continue;
+            messageReactionReads.put(id, false);
+            requested.add(id);
+        }
+        final int pageSize = 40;
+        for (int i = 0; i < requested.size(); i += pageSize) {
+            List<UUID> page = requested.subList(i, Math.min(i + pageSize, requested.size()));
+            messageReactionClient.load(conversation.id, page, readingSession, readingIdentity, new ApiClient.Callback<>() {
+                @Override public void onSuccess(List<MessageReactionClient.Reaction> reactions) {
+                    if (!isCurrentMessageView(conversation, generation, readingSession)) return;
+                    List<UUID> refreshAgain = new ArrayList<>();
+                    for (UUID id : page) {
+                        messageReactionReads.put(id, true);
+                        if (pendingReactionRefreshes.remove(id)) refreshAgain.add(id);
+                    }
+                    mergeMessageReactions(reactions);
+                    if (!refreshAgain.isEmpty()) requestMessageReactions(refreshAgain, true);
+                }
+                @Override public void onFailure(ApiClient.ApiFailure failure) {
+                    if (!isCurrentMessageView(conversation, generation, readingSession)) return;
+                    for (UUID id : page) {
+                        messageReactionReads.remove(id, false);
+                        pendingReactionRefreshes.remove(id);
+                    }
+                }
+            });
+        }
+    }
+
+    private void mergeMessageReactions(List<MessageReactionClient.Reaction> reactions) {
+        boolean changed = false;
+        for (MessageReactionClient.Reaction reaction : reactions) {
+            if (recalledMessages.containsKey(reaction.messageId())) continue;
+            Map<ReactionSlot, MessageReactionClient.Reaction> authors =
+                    messageReactions.computeIfAbsent(reaction.messageId(), ignored -> new LinkedHashMap<>());
+            ReactionSlot slot = new ReactionSlot(reaction.userId(), reaction.additive() ? reaction.operationId() : null);
+            MessageReactionClient.Reaction previous = authors.get(slot);
+            if (previous != null && previous.revision() >= reaction.revision()) continue;
+            authors.put(slot, reaction);
+            changed = true;
+        }
+        if (changed && !conversationSearchActive) renderConversationTimeline();
+    }
+
+    private boolean isCurrentMessageView(Models.Conversation conversation, int generation, Session operationSession) {
+        return generation == conversationViewGeneration && selectedConversation != null
+                && conversation.id.equals(selectedConversation.id) && isChatSessionCurrent(operationSession);
+    }
+
+    private boolean isChatSessionCurrent(Session operationSession) {
+        return session != null && operationSession != null && operationSession.userId().equals(session.userId())
+                && operationSession.deviceId().equals(session.deviceId()) && !isFinishing() && !isDestroyed();
+    }
+
+    private void addMessageReaction(Models.Conversation conversation, UUID messageId, int code) {
+        Session sendingSession = session;
+        var sendingIdentity = identity;
+        if (!isCurrentMessageView(conversation, conversationViewGeneration, sendingSession)
+                || recalledMessages.containsKey(messageId) || sendingIdentity == null
+                || isClosedGroup(selectedConversation) || !requireNetworkForAction()) return;
+        ArrayDeque<Integer> queue = pendingMessageReactions.computeIfAbsent(messageId, ignored -> new ArrayDeque<>());
+        queue.addLast(code);
+        if (queue.size() == 1) sendMessageReaction(conversation, messageId, queue, sendingSession, sendingIdentity);
+    }
+
+    private void sendMessageReaction(Models.Conversation conversation, UUID messageId, ArrayDeque<Integer> queue,
+            Session sendingSession, DeviceIdentityManager.DeviceIdentity sendingIdentity) {
+        if (!isChatSessionCurrent(sendingSession)) {
+            pendingMessageReactions.remove(messageId, queue);
+            return;
+        }
+        messageReactionClient.append(conversation, messageId, queue.getFirst(), sendingSession, sendingIdentity,
+                new ApiClient.Callback<>() {
+                    @Override public void onSuccess(MessageReactionClient.Reaction reaction) {
+                        if (pendingMessageReactions.get(messageId) != queue) return;
+                        queue.removeFirst();
+                        if (isCurrentMessageView(conversation, conversationViewGeneration, sendingSession)) {
+                            mergeMessageReactions(List.of(reaction));
+                        }
+                        if (queue.isEmpty()) {
+                            pendingMessageReactions.remove(messageId, queue);
+                        } else {
+                            sendMessageReaction(conversation, messageId, queue, sendingSession, sendingIdentity);
+                        }
+                    }
+
+                    @Override public void onFailure(ApiClient.ApiFailure failure) {
+                        if (!pendingMessageReactions.remove(messageId, queue) || !isChatSessionCurrent(sendingSession)) return;
+                        showFailureToast(failure, "Không thể lưu cảm xúc. Hãy thử lại.");
+                        handleAuthFailure(failure);
+                        if (isCurrentMessageView(conversation, conversationViewGeneration, sendingSession)) {
+                            requestMessageReactions(List.of(messageId), true);
+                        }
+                    }
+                });
+    }
+
+    private record ForwardDestination(String label, Models.Conversation conversation, Models.Friend friend) {}
+
+    private boolean canForwardMessage(DecryptedMessage message, Models.AttachmentReference attachment) {
+        if (message.decryptionFailed) return false;
+        if (!"ATTACHMENT".equals(message.wire.packetKind)) return true;
+        return attachment != null && !isImageAttachment(attachment) && !isVideoAttachment(attachment);
+    }
+
+    private void chooseForwardDestination(Models.Conversation source, DecryptedMessage message) {
+        Models.AttachmentReference attachment = "ATTACHMENT".equals(message.wire.packetKind)
+                ? attachmentMeta(message.plaintext, message.wire) : null;
+        if (isMessageRecalled(message.wire) || !canForwardMessage(message, attachment)) return;
+        Session sendingSession = session;
+        var sendingIdentity = identity;
+        if (!isChatSessionCurrent(sendingSession) || sendingIdentity == null || !requireNetworkForAction()) return;
+        int generation = conversationViewGeneration;
+        String accountId = sendingSession.userId().toString();
+        setChatStatus("Đang tải người nhận…");
+        api.conversations(accountId, new ApiClient.Callback<>() {
+            @Override public void onSuccess(List<Models.Conversation> conversations) {
+                if (!isCurrentMessageView(source, generation, sendingSession)) return;
+                api.friends(accountId, new ApiClient.Callback<>() {
+                    @Override public void onSuccess(List<Models.Friend> friends) {
+                        if (!isCurrentMessageView(source, generation, sendingSession)) return;
+                        setChatStatus("");
+                        List<ForwardDestination> destinations = forwardDestinations(source, conversations, friends);
+                        showForwardDestinations(source, message, destinations, generation, sendingSession, sendingIdentity);
+                    }
+                    @Override public void onFailure(ApiClient.ApiFailure failure) {
+                        if (isCurrentMessageView(source, generation, sendingSession)) {
+                            showForwardFailure(source, sendingSession, failure);
+                        }
+                    }
+                });
+            }
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                if (isCurrentMessageView(source, generation, sendingSession)) {
+                    showForwardFailure(source, sendingSession, failure);
+                }
+            }
+        });
+    }
+
+    private List<ForwardDestination> forwardDestinations(Models.Conversation source,
+            List<Models.Conversation> conversations, List<Models.Friend> friends) {
+        Map<UUID, Models.Conversation> directChats = new LinkedHashMap<>();
+        List<ForwardDestination> destinations = new ArrayList<>();
+        UUID sourcePeer = "DIRECT".equals(source.type) ? directConversationPeer(source) : null;
+        for (Models.Conversation conversation : conversations) {
+            if (conversation.id.equals(source.id) || !"ACTIVE".equals(conversation.status)) continue;
+            if (isActiveGroupMember(conversation)) {
+                destinations.add(new ForwardDestination(conversationRowTitle(conversation) + " · Nhóm", conversation, null));
+            } else if ("DIRECT".equals(conversation.type)) {
+                UUID peer = directConversationPeer(conversation);
+                if (peer != null) directChats.put(peer, conversation);
+            }
+        }
+        for (Models.Friend friend : acceptedFriends(friends)) {
+            if (!friend.userId.equals(sourcePeer)) {
+                destinations.add(new ForwardDestination(groupMemberDisplayName(friend), directChats.get(friend.userId), friend));
+            }
+        }
+        destinations.sort(java.util.Comparator.comparing(ForwardDestination::label, String.CASE_INSENSITIVE_ORDER));
+        return destinations;
+    }
+
+    private void showForwardDestinations(Models.Conversation source, DecryptedMessage message,
+            List<ForwardDestination> destinations, int generation, Session sendingSession,
+            DeviceIdentityManager.DeviceIdentity sendingIdentity) {
+        String preview = displayMessageText(message);
+        if ("ATTACHMENT".equals(message.wire.packetKind)) {
+            Models.AttachmentReference attachment = attachmentMeta(message.plaintext, message.wire);
+            if (attachment == null) preview = "Tệp đính kèm";
+            else {
+                String type = isVideoAttachment(attachment) ? "Video" : isImageAttachment(attachment) ? "Ảnh" : "Tệp";
+                preview = type + " · " + attachment.name();
+            }
+        }
+        showForwardPicker(destinations, preview, selected -> {
+            if (!isCurrentMessageView(source, generation, sendingSession)) return true;
+            if (isMessageRecalled(message.wire)) {
+                showToast(MESSAGE_RECALLED_TEXT);
+                return true;
+            }
+            if (!requireNetworkForAction()) return false;
+            new ForwardBatch(source, message, selected, sendingSession, sendingIdentity).sendNext();
+            return true;
+        });
+    }
+
+    private Dialog showForwardPicker(List<ForwardDestination> destinations, String messagePreview,
+            Predicate<List<ForwardDestination>> submit) {
+        if (forwardPickerDialog != null) forwardPickerDialog.dismiss();
+        Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dialog.setTitle("Chuyển tiếp");
+        dialog.setCanceledOnTouchOutside(false);
+
+        LinearLayout page = Ui.column(this, 0);
+        page.setBackgroundColor(getColor(R.color.surface));
+        page.setFocusableInTouchMode(true);
+        LinearLayout header = Ui.row(this, 0);
+        header.setBackgroundResource(R.drawable.bg_chat_toolbar);
+        header.setPadding(Ui.dp(this, 8), Ui.dp(this, 8), Ui.dp(this, 16), Ui.dp(this, 8));
+        ImageButton back = new ImageButton(this);
+        back.setImageResource(R.drawable.ic_arrow_back);
+        back.setColorFilter(Color.WHITE);
+        back.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        back.setBackgroundColor(Color.TRANSPARENT);
+        back.setContentDescription("Quay lại");
+        back.setOnClickListener(view -> dialog.dismiss());
+        header.addView(back, new LinearLayout.LayoutParams(Ui.dp(this, 48), Ui.dp(this, 48)));
+        LinearLayout heading = Ui.column(this, 0);
+        TextView title = Ui.titleSmall(this, "Chuyển tiếp");
+        title.setTextSize(20);
+        title.setTextColor(Color.WHITE);
+        heading.addView(title, Ui.matchWidthWrap());
+        TextView selectionCount = Ui.muted(this, "Đã chọn 0");
+        selectionCount.setTextColor(0xFFE1F5EA);
+        selectionCount.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        heading.addView(selectionCount, Ui.matchWidthWrap());
+        header.addView(heading, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        page.addView(header, Ui.matchWidthWrap());
+
+        EditText search = Ui.input(this, "Tìm bạn bè hoặc nhóm", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_FILTER);
+        search.setSingleLine(true);
+        search.setMinHeight(Ui.dp(this, 48));
+        search.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        search.setBackgroundResource(R.drawable.bg_group_member_panel);
+        search.setBackgroundTintList(null);
+        android.graphics.drawable.Drawable searchIcon = getDrawable(R.drawable.ic_search).mutate();
+        searchIcon.setTint(getColor(R.color.muted_ink));
+        int iconSize = Ui.dp(this, 24);
+        searchIcon.setBounds(0, 0, iconSize, iconSize);
+        search.setCompoundDrawablesRelative(searchIcon, null, null, null);
+        search.setCompoundDrawablePadding(Ui.dp(this, 8));
+        search.setOnEditorActionListener((view, actionId, event) -> {
+            if (actionId != EditorInfo.IME_ACTION_SEARCH) return false;
+            hideSoftKeyboard(search);
+            return true;
+        });
+        LinearLayout.LayoutParams searchParams = Ui.matchWidthWrap();
+        searchParams.setMargins(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 8));
+        page.addView(search, searchParams);
+
+        FrameLayout listArea = new FrameLayout(this);
+        ListView list = new ListView(this);
+        list.setDivider(new ColorDrawable(getColor(R.color.chat_divider)));
+        list.setDividerHeight(Ui.dp(this, 1));
+        list.setItemsCanFocus(true);
+        listArea.addView(list, Ui.match());
+        TextView empty = Ui.muted(this, "Chưa có bạn bè hoặc nhóm để chuyển tiếp.");
+        empty.setGravity(Gravity.CENTER);
+        empty.setPadding(Ui.dp(this, 16), Ui.dp(this, 16), Ui.dp(this, 16), Ui.dp(this, 16));
+        listArea.addView(empty, Ui.match());
+        page.addView(listArea, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+
+        View divider = new View(this);
+        divider.setBackgroundColor(getColor(R.color.outline));
+        page.addView(divider, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 1)));
+        LinearLayout footer = Ui.column(this, 0);
+        footer.setPadding(Ui.dp(this, 16), Ui.dp(this, 12), Ui.dp(this, 16), Ui.dp(this, 12));
+        TextView preview = Ui.body(this, messagePreview);
+        preview.setBackgroundResource(R.drawable.bg_group_member_panel);
+        preview.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
+        preview.setMaxLines(3);
+        preview.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        preview.setContentDescription("Tin nhắn chuyển tiếp. " + messagePreview);
+        footer.addView(preview, Ui.matchWidthWrap());
+        Button send = Ui.primaryButton(this, "Gửi");
+        send.setMinHeight(Ui.dp(this, 48));
+        footer.addView(send, Ui.marginTop(this, Ui.matchWidthWrap(), 8));
+        page.addView(footer, Ui.matchWidthWrap());
+
+        Set<ForwardDestination> selected = new LinkedHashSet<>();
+        List<ForwardDestination> visible = new ArrayList<>(destinations);
+        Map<ForwardDestination, String> searchKeys = new LinkedHashMap<>();
+        for (ForwardDestination destination : destinations) {
+            Models.Friend friend = destination.friend();
+            String handle = friend == null || friend.handle == null ? "" : friend.handle;
+            searchKeys.put(destination, forwardSearchKey(destination.label() + " " + handle));
+        }
+        Runnable updateSelection = () -> {
+            selectionCount.setText("Đã chọn " + selected.size());
+            send.setEnabled(!selected.isEmpty());
+            send.setAlpha(selected.isEmpty() ? 0.45f : 1f);
+        };
+        BaseAdapter adapter = new BaseAdapter() {
+            @Override public int getCount() { return visible.size(); }
+            @Override public ForwardDestination getItem(int position) { return visible.get(position); }
+            @Override public long getItemId(int position) { return position; }
+            @Override public View getView(int position, View convertView, ViewGroup parent) {
+                ForwardDestination destination = getItem(position);
+                boolean checked = selected.contains(destination);
+                HomeListAvatar avatar = homeListAvatar(destination.label());
+                if (destination.friend() != null) {
+                    bindPeerAvatar(avatar, destination.friend().userId, destination.label());
+                } else {
+                    avatar.showResource(GroupAvatarCatalog.drawableFor(destination.conversation().groupAvatarId));
+                }
+                avatar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                LinearLayout row = recipientChoiceRow(destination.label(), avatar, checked);
+                row.setActivated(checked);
+                row.setContentDescription(destination.label());
+                row.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+                    @Override public void onInitializeAccessibilityNodeInfo(View host,
+                            android.view.accessibility.AccessibilityNodeInfo info) {
+                        super.onInitializeAccessibilityNodeInfo(host, info);
+                        info.setClassName(android.widget.CheckBox.class.getName());
+                        info.setCheckable(true);
+                        info.setChecked(host.isActivated());
+                    }
+                });
+                row.setOnClickListener(view -> {
+                    if (!selected.add(destination)) selected.remove(destination);
+                    updateSelection.run();
+                    notifyDataSetChanged();
+                });
+                return row;
+            }
+        };
+        list.setAdapter(adapter);
+        list.setEmptyView(empty);
+        search.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence value, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence value, int start, int before, int count) {
+                String query = forwardSearchKey(value.toString());
+                visible.clear();
+                for (Map.Entry<ForwardDestination, String> entry : searchKeys.entrySet()) {
+                    if (entry.getValue().contains(query)) visible.add(entry.getKey());
+                }
+                empty.setText(query.isEmpty() ? "Chưa có bạn bè hoặc nhóm để chuyển tiếp."
+                        : "Không tìm thấy bạn bè hoặc nhóm phù hợp.");
+                adapter.notifyDataSetChanged();
+                list.setSelection(0);
+            }
+            @Override public void afterTextChanged(Editable value) { }
+        });
+        send.setOnClickListener(view -> {
+            if (!send.isEnabled() || selected.isEmpty()) return;
+            send.setEnabled(false);
+            if (submit.test(List.copyOf(selected))) {
+                hideSoftKeyboard(search);
+                dialog.dismiss();
+            } else updateSelection.run();
+        });
+        updateSelection.run();
+        dialog.setContentView(page);
+        dialog.setOnDismissListener(ignored -> {
+            if (forwardPickerDialog == dialog) forwardPickerDialog = null;
+        });
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new ColorDrawable(getColor(R.color.surface)));
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                    | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+        }
+        forwardPickerDialog = dialog;
+        dialog.show();
+        if (window != null) window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        page.requestFocus();
+        return dialog;
+    }
+
+    private String forwardSearchKey(String text) {
+        String lower = text.trim().toLowerCase(Locale.ROOT);
+        return Normalizer.normalize(lower, Normalizer.Form.NFD).replaceAll("\\p{M}+", "").replace('đ', 'd');
+    }
+
+    private final class ForwardBatch {
+        private final Models.Conversation source;
+        private final DecryptedMessage message;
+        private final List<ForwardDestination> destinations;
+        private final Session sendingSession;
+        private final DeviceIdentityManager.DeviceIdentity sendingIdentity;
+        private int nextDestination;
+        private int sentCount;
+        private String failedDestination;
+        private ApiClient.ApiFailure fingerprintWarning;
+        private String progressLabel;
+
+        ForwardBatch(Models.Conversation source, DecryptedMessage message, List<ForwardDestination> destinations,
+                Session sendingSession, DeviceIdentityManager.DeviceIdentity sendingIdentity) {
+            this.source = source;
+            this.message = message;
+            this.destinations = destinations;
+            this.sendingSession = sendingSession;
+            this.sendingIdentity = sendingIdentity;
+        }
+
+        private void sendNext() {
+            if (!isChatSessionCurrent(sendingSession)) return;
+            if (nextDestination == destinations.size()) {
+                finish();
+                return;
+            }
+            if (isMessageRecalled(message.wire)) {
+                clearProgress();
+                showToast(MESSAGE_RECALLED_TEXT);
+                return;
+            }
+            ForwardDestination target = destinations.get(nextDestination++);
+            progress("Đang chuẩn bị…");
+            if (target.conversation() != null) {
+                sendForwardedMessage(this, target.conversation());
+                return;
+            }
+            api.createConversation("DIRECT", null, List.of(target.friend().userId), null, sendingSession.userId().toString(),
+                    new ApiClient.Callback<>() {
+                        @Override public void onSuccess(Models.Conversation destination) {
+                            sendForwardedMessage(ForwardBatch.this, destination);
+                        }
+                        @Override public void onFailure(ApiClient.ApiFailure failure) { failed(failure); }
+                    });
+        }
+
+        private void sent() {
+            sentCount++;
+            mainHandler.post(this::sendNext);
+        }
+
+        private void failed(ApiClient.ApiFailure failure) {
+            failed(failure, null);
+        }
+
+        private void failed(ApiClient.ApiFailure failure, String reason) {
+            if (!isChatSessionCurrent(sendingSession)) return;
+            if (destinations.size() == 1 || (failure != null && failure.requiresSignIn())) {
+                clearProgress();
+                if (reason != null) showFailureToast(reason, "Không thể chuyển tiếp. Hãy thử lại.");
+                else showForwardFailure(source, sendingSession, failure);
+                return;
+            }
+            failedDestination = destinations.get(nextDestination - 1).label();
+            if (failure != null) {
+                if ("CHAT_FINGERPRINT_CHANGED".equals(failure.code())) fingerprintWarning = failure;
+                handleAuthFailure(failure);
+            }
+            mainHandler.post(this::sendNext);
+        }
+
+        private void progress(String status) {
+            if (activityStopped || !isChatSessionCurrent(sendingSession)) return;
+            String label = destinations.size() == 1 ? status : nextDestination + "/" + destinations.size() + " · " + status;
+            progressLabel = "Chuyển tiếp · " + label;
+            visibleForwardBatch = this;
+            if (selectedConversation != null && source.id.equals(selectedConversation.id)) setChatStatus("");
+        }
+
+        private void clearProgress() {
+            if (visibleForwardBatch == this) {
+                visibleForwardBatch = null;
+                if (selectedConversation != null && source.id.equals(selectedConversation.id)) setChatStatus("");
+            }
+            if (sentCount > 0 && isChatSessionCurrent(sendingSession)) refreshConversationCache();
+        }
+
+        private void finish() {
+            clearProgress();
+            int failedCount = destinations.size() - sentCount;
+            if (failedCount > 0) {
+                String recipient = failedCount == 1 ? failedDestination : failedCount + " cuộc trò chuyện";
+                showToast("Chưa chuyển tiếp đến " + recipient + ".");
+            }
+            if (fingerprintWarning != null) showFailureToast(fingerprintWarning);
+        }
+    }
+
+    private void sendForwardedMessage(ForwardBatch batch, Models.Conversation destination) {
+        Session sendingSession = batch.sendingSession;
+        DeviceIdentityManager.DeviceIdentity sendingIdentity = batch.sendingIdentity;
+        DecryptedMessage message = batch.message;
+        if (!isChatSessionCurrent(sendingSession)) return;
+        if ("ATTACHMENT".equals(message.wire.packetKind)) {
+            Models.AttachmentReference attachment = attachmentMeta(message.plaintext, message.wire);
+            if (!canForwardMessage(message, attachment)) {
+                batch.failed(null);
+                return;
+            }
+            forwardAttachment(batch, destination, attachment);
+            return;
+        }
+        MessageContext context = new MessageContext(null, true);
+        conversationKeys.prepareSend(destination, sendingSession.userId(), sendingIdentity, false, true, new ApiClient.Callback<>() {
+            @Override public void onSuccess(ConversationKeyManager.PreparedSend prepared) {
+                if (!isChatSessionCurrent(sendingSession)) {
+                    prepared.key().close();
+                    return;
+                }
+                cryptoIo.execute(() -> {
+                    try {
+                        MessageCrypto.EncryptedPacket packet = encryptTextPacket(destination.id, sendingIdentity.deviceId(),
+                                message.plaintext, context, prepared);
+                        runOnUiThread(() -> enqueueForwardedMessage(batch, destination, packet));
+                    } catch (Exception failure) {
+                        runOnUiThread(() -> batch.failed(null));
+                    }
+                });
+            }
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                batch.failed(failure);
+            }
+        });
+    }
+
+    private void enqueueForwardedMessage(ForwardBatch batch, Models.Conversation destination, MessageCrypto.EncryptedPacket packet) {
+        Session sendingSession = batch.sendingSession;
+        if (!isChatSessionCurrent(sendingSession)) return;
+        String accountId = sendingSession.userId().toString();
+        ChatRepository.Callback<Void> sent = new ChatRepository.Callback<>() {
+            @Override public void onSuccess(Void ignored) { batch.sent(); }
+            @Override public void onFailure(Exception failure) {
+                batch.failed(failure instanceof ApiClient.ApiFailure apiFailure ? apiFailure : null);
+            }
+        };
+        chatRepository.enqueueTextMessage(accountId, destination.id, batch.sendingIdentity.deviceId(), sendingSession.userId(), packet,
+                new ChatRepository.Callback<>() {
+                    @Override public void onSuccess(Void ignored) {
+                        if (isChatSessionCurrent(sendingSession)) {
+                            chatRepository.sendOutboxMessage(accountId, packet.clientMessageId(), sent);
+                        }
+                    }
+                    @Override public void onFailure(Exception failure) { sent.onFailure(failure); }
+                });
+    }
+
+    private void forwardAttachment(ForwardBatch batch, Models.Conversation destination, Models.AttachmentReference attachment) {
+        Session sendingSession = batch.sendingSession;
+        DeviceIdentityManager.DeviceIdentity sendingIdentity = batch.sendingIdentity;
+        batch.progress("Đang mở tệp gốc…");
+        attachmentDownloader.openForForwarding(batch.source.id, attachment, sendingIdentity, null,
+                percent -> runOnUiThread(() -> batch.progress("Đang đọc và mã hóa tệp · " + percent + "%")),
+                new AttachmentDownloader.ForwardCallback() {
+                @Override public void onSuccess(ForwardAttachmentSource input) {
+                    if (activityStopped || !isChatSessionCurrent(sendingSession)) {
+                        input.close();
+                        batch.clearProgress();
+                        return;
+                    }
+                    if (isMessageRecalled(batch.message.wire)) {
+                        input.close();
+                        batch.clearProgress();
+                        showToast(MESSAGE_RECALLED_TEXT);
+                        return;
+                    }
+                    trackAttachmentUpload(destination, sendingSession, null, attachment.mimeType(),
+                            input::close, (ids, callback) -> attachmentTransfer.forward(input, attachment,
+                                    destination, sendingSession.userId(), sendingIdentity, ids, callback),
+                            new AttachmentTransfer.Callback() {
+                                @Override public void onProgress(String status) {
+                                    runOnUiThread(() -> batch.progress(status));
+                                }
+                                @Override public void onBytesSent(long sent, long total) {
+                                    if (total > 0) batch.progress("Đang gửi vào cuộc trò chuyện · " + (100L * sent / total) + "%");
+                                }
+                                @Override public void onSuccess(Models.WireMessage message) { runOnUiThread(batch::sent); }
+                                @Override public void onFailure(String message) { runOnUiThread(() -> batch.failed(null, message)); }
+                                @Override public void onFailure(ApiClient.ApiFailure failure) {
+                                    runOnUiThread(() -> batch.failed(failure));
+                                }
+                                @Override public void onCancelled() { batch.clearProgress(); }
+                            });
+                }
+                @Override public void onFailure(ApiClient.ApiFailure failure) { batch.failed(failure); }
+                @Override public void onFailure(String error) { batch.failed(null, error); }
+                });
+    }
+
+    private void showForwardFailure(Models.Conversation source, Session sendingSession, ApiClient.ApiFailure failure) {
+        if (!isChatSessionCurrent(sendingSession)) return;
+        if (selectedConversation != null && source.id.equals(selectedConversation.id)) setChatStatus("");
+        if (failure == null) {
+            showToast("Không thể chuyển tiếp. Hãy thử lại.");
+        } else {
+            showFailureToast(failure, "Không thể chuyển tiếp. Hãy thử lại.");
+            handleAuthFailure(failure);
+        }
+    }
+
+    private View attachmentMessageContent(Models.WireMessage message,
+            Models.AttachmentReference attachment, boolean own, int maxWidth) {
+        if (isVideoAttachment(attachment)) return videoAttachmentBubble(message, attachment, maxWidth);
+        if (isImageAttachment(attachment)) return imageAttachmentBubble(message, attachment, maxWidth);
 
         LinearLayout fileCard = Ui.row(this, 10);
         fileCard.setGravity(Gravity.CENTER_VERTICAL);
@@ -10040,21 +11713,144 @@ public final class MainActivity extends Activity {
         fileName.setMaxLines(1);
         fileName.setEllipsize(android.text.TextUtils.TruncateAt.END);
         fileName.setMaxWidth(Math.max(Ui.dp(this, 76), maxWidth - Ui.dp(this, 88)));
-        TextView fileSize = Ui.muted(this, formatAttachmentSize(attachment.originalSize()));
+        String size = formatAttachmentSize(attachment.originalSize());
+        TextView fileSize = Ui.muted(this, size);
         fileSize.setTextSize(12);
         fileSize.setMaxLines(1);
         fileSize.setEllipsize(android.text.TextUtils.TruncateAt.END);
         fileDetails.addView(fileName, Ui.matchWidthWrap());
         fileDetails.addView(fileSize, Ui.matchWidthWrap());
         fileCard.addView(fileDetails, Ui.wrap());
-        messageSurface.addView(fileCard, Ui.wrap());
-        messageSurface.setContentDescription("Tệp " + attachment.name() + ", "
-                + formatAttachmentSize(attachment.originalSize()));
-        return messageSurface;
+        return fileCard;
     }
 
-    private View imageAttachmentBubble(Models.AttachmentReference attachment, int maxWidth) {
-        Bitmap preview = attachmentPreviewBitmaps.get(attachment.attachmentId());
+    private FrameLayout videoThumbnailTile(AttachmentPreview preview, int maxWidth) {
+        Bitmap frame = preview == null ? null : preview.bitmap();
+        int width = Math.min(maxWidth, Ui.dp(this, 246));
+        int height = frame == null ? width * 9 / 16 : Math.round((float) width * frame.getHeight() / frame.getWidth());
+        height = Math.max(width * 9 / 16, Math.min(height, Ui.dp(this, 410)));
+
+        FrameLayout tile = new FrameLayout(this);
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(getColor(R.color.primary_dark));
+        background.setCornerRadius(Ui.dp(this, 12));
+        tile.setBackground(background);
+        tile.setClipToOutline(true);
+
+        ImageView thumbnail = new ImageView(this);
+        thumbnail.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        thumbnail.setImageBitmap(frame);
+        thumbnail.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        tile.addView(thumbnail, new FrameLayout.LayoutParams(width, height));
+
+        if (preview != null && preview.durationMs() > 0) {
+            TextView badge = Ui.muted(this, VideoAttachmentDialog.formatTime(preview.durationMs()));
+            badge.setTextColor(Color.WHITE);
+            badge.setTextSize(12);
+            badge.setPadding(Ui.dp(this, 7), Ui.dp(this, 3), Ui.dp(this, 7), Ui.dp(this, 3));
+            badge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            GradientDrawable badgeBackground = new GradientDrawable();
+            badgeBackground.setCornerRadius(Ui.dp(this, 5));
+            badgeBackground.setColor(0xB3000000);
+            badge.setBackground(badgeBackground);
+            FrameLayout.LayoutParams badgeLayout = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
+            badgeLayout.setMarginStart(Ui.dp(this, 8));
+            badgeLayout.topMargin = Ui.dp(this, 8);
+            tile.addView(badge, badgeLayout);
+        }
+        return tile;
+    }
+
+    private View videoAttachmentBubble(Models.WireMessage message, Models.AttachmentReference attachment, int maxWidth) {
+        AttachmentPreview preview = attachmentPreviews.get(attachment.attachmentId());
+        FrameLayout tile = videoThumbnailTile(preview, maxWidth);
+        ImageView play = new ImageView(this);
+        play.setImageResource(android.R.drawable.ic_media_play);
+        play.setColorFilter(Color.WHITE);
+        play.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        play.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        play.setTag("video-play:" + message.id);
+        GradientDrawable playBackground = new GradientDrawable();
+        playBackground.setShape(GradientDrawable.OVAL);
+        playBackground.setColor(0xB3000000);
+        play.setBackground(playBackground);
+        int playSize = Ui.dp(this, 46);
+        tile.addView(play, new FrameLayout.LayoutParams(playSize, playSize, Gravity.CENTER));
+
+        AttachmentProgress progress = new AttachmentProgress(this, "Đang lưu video");
+        progress.setTag("video-save-progress:" + message.id);
+        int ringSize = Ui.dp(this, AttachmentProgress.DIAMETER_DP);
+        tile.addView(progress, new FrameLayout.LayoutParams(ringSize, ringSize, Gravity.CENTER));
+        MediaSave save = mediaSaves.get(attachment.attachmentId());
+        boolean saving = save != null && message.id.equals(save.messageId) && isChatSessionCurrent(save.owner);
+        showVideoSaveProgress(tile, message.id, saving ? save.percent : -1);
+
+        String description = "Phát video " + attachment.name();
+        if (preview != null && preview.durationMs() > 0) {
+            description += ", " + VideoAttachmentDialog.formatTime(preview.durationMs());
+        }
+        tile.setContentDescription(description);
+        if (preview == null || preview.bitmap() == null) {
+            ensureAttachmentPreview(message, attachment, true);
+        }
+        return tile;
+    }
+
+    private static void showVideoSaveProgress(View root, UUID messageId, int percent) {
+        AttachmentProgress ring = root.findViewWithTag("video-save-progress:" + messageId);
+        if (ring == null) return;
+        boolean saving = percent >= 0;
+        if (saving) ring.setPercent(percent);
+        ring.setVisibility(saving ? View.VISIBLE : View.GONE);
+        View play = root.findViewWithTag("video-play:" + messageId);
+        if (play != null) play.setVisibility(saving ? View.GONE : View.VISIBLE);
+    }
+
+    private View attachmentUploadBubble(DecryptedMessage message) {
+        AttachmentUploadEntity upload = message.attachmentUpload;
+        AttachmentUploadUi state = activeAttachmentUploads.get(upload.clientMessageId);
+        LinearLayout outer = Ui.row(this, 0);
+        if (state == null) {
+            outer.setVisibility(View.GONE);
+            return outer;
+        }
+        outer.setGravity(Gravity.END);
+        outer.setPadding(0, Ui.dp(this, 4), 0, Ui.dp(this, 4));
+        LinearLayout bubble = Ui.column(this, 3);
+        outer.addView(bubble, Ui.wrap());
+
+        AttachmentProgress progress = new AttachmentProgress(this, "Đang gửi");
+        progress.setTag("upload-progress:" + upload.clientMessageId);
+        progress.setPercent(state.percent);
+        int ringSize = Ui.dp(this, AttachmentProgress.DIAMETER_DP);
+        if (state.video) {
+            int maxWidth = Math.max(Ui.dp(this, 172), getResources().getDisplayMetrics().widthPixels - Ui.dp(this, 112));
+            FrameLayout tile = videoThumbnailTile(state.preview, maxWidth);
+            tile.addView(progress, new FrameLayout.LayoutParams(ringSize, ringSize, Gravity.CENTER));
+            bubble.addView(tile, Ui.wrap());
+        } else {
+            LinearLayout content = Ui.row(this, 8);
+            content.setGravity(Gravity.CENTER_VERTICAL);
+            content.setBackgroundResource(R.drawable.bg_message_self);
+            content.addView(progress, new LinearLayout.LayoutParams(ringSize, ringSize));
+            TextView label = Ui.body(this, "Đang gửi tệp…");
+            label.setTextColor(Color.WHITE);
+            content.addView(label, Ui.wrap());
+            bubble.addView(content, Ui.wrap());
+        }
+        addMessageTime(bubble, formatMessageTime(message), true, true);
+        return outer;
+    }
+
+    private View imageAttachmentBubble(Models.WireMessage message, Models.AttachmentReference attachment, int maxWidth) {
+        FrameLayout frame = new FrameLayout(this);
+        frame.setTag(imagePreviewTag(message.id));
+        frame.setBackgroundResource(R.drawable.bg_attachment_image);
+        frame.setClipToOutline(true);
+
+        AttachmentPreview cached = attachmentPreviews.get(attachment.attachmentId());
+        Bitmap preview = cached == null ? null : cached.bitmap();
         if (preview != null && !preview.isRecycled()) {
             int imageWidth = Math.max(Ui.dp(this, 172), Math.min(maxWidth, Ui.dp(this, 280)));
             float imageAspectRatio = (float) preview.getHeight() / Math.max(1, preview.getWidth());
@@ -10065,129 +11861,351 @@ public final class MainActivity extends Activity {
                 imageWidth = Math.max(1, Math.round(imageHeight / imageAspectRatio));
             }
 
-            FrameLayout imageFrame = new FrameLayout(this);
-            imageFrame.setBackgroundResource(R.drawable.bg_attachment_image);
-            imageFrame.setClipToOutline(true);
-            imageFrame.setContentDescription("Ảnh: " + attachment.name());
+            frame.setContentDescription("Ảnh: " + attachment.name());
 
             ImageView image = new ImageView(this);
             image.setImageBitmap(preview);
             image.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            imageFrame.addView(image, new FrameLayout.LayoutParams(imageWidth, imageHeight));
-            return imageFrame;
+            frame.addView(image, new FrameLayout.LayoutParams(imageWidth, imageHeight));
+            return frame;
         }
 
         int previewWidth = Math.max(Ui.dp(this, 172), Math.min(maxWidth, Ui.dp(this, 280)));
-        FrameLayout previewFrame = new FrameLayout(this);
-        previewFrame.setBackgroundResource(R.drawable.bg_attachment_image);
-        previewFrame.setClipToOutline(true);
-        if (!networkAvailable && !imagePreviewDownloads.contains(attachment.attachmentId())) {
-            imagePreviewFailures.add(attachment.attachmentId());
-            imagePreviewOfflineFailures.add(attachment.attachmentId());
-        }
-        boolean failed = imagePreviewFailures.contains(attachment.attachmentId());
-        String failureMessage = imagePreviewOfflineFailures.contains(attachment.attachmentId())
+        markAttachmentPreviewOffline(attachment.attachmentId());
+        boolean failed = attachmentPreviewFailures.contains(attachment.attachmentId());
+        String failureMessage = attachmentPreviewOfflineFailures.contains(attachment.attachmentId())
                 ? "Cần kết nối mạng để tải ảnh"
-                : imagePreviewServerFailures.contains(attachment.attachmentId())
+                : attachmentPreviewServerFailures.contains(attachment.attachmentId())
                         ? "Không kết nối được máy chủ · chạm để thử lại"
                         : "Không tải được ảnh · chạm để thử lại";
         TextView state = Ui.muted(this, failed ? failureMessage : "");
         state.setGravity(Gravity.CENTER);
         state.setMaxWidth(previewWidth);
         state.setPadding(Ui.dp(this, 12), Ui.dp(this, 8), Ui.dp(this, 12), Ui.dp(this, 8));
-        previewFrame.addView(state, new FrameLayout.LayoutParams(
+        frame.addView(state, new FrameLayout.LayoutParams(
                 previewWidth, Ui.dp(this, 180), Gravity.CENTER));
-        previewFrame.setContentDescription("Ảnh trong tin nhắn: " + attachment.name());
-        if (failed && !imagePreviewOfflineFailures.contains(attachment.attachmentId())) {
-            previewFrame.setOnClickListener(view -> {
-                imagePreviewFailures.remove(attachment.attachmentId());
-                imagePreviewOfflineFailures.remove(attachment.attachmentId());
-                imagePreviewServerFailures.remove(attachment.attachmentId());
-                ensureAttachmentImagePreview(attachment);
-                if (conversationTimelineAdapter != null) conversationTimelineAdapter.notifyDataSetChanged();
+        frame.setContentDescription("Ảnh trong tin nhắn: " + attachment.name());
+        if (failed && !attachmentPreviewOfflineFailures.contains(attachment.attachmentId())) {
+            frame.setOnClickListener(view -> {
+                attachmentPreviewFailures.remove(attachment.attachmentId());
+                attachmentPreviewOfflineFailures.remove(attachment.attachmentId());
+                attachmentPreviewServerFailures.remove(attachment.attachmentId());
+                ensureAttachmentPreview(message, attachment, false);
+                refreshVisibleImageMessage(message.id);
             });
         } else if (!failed) {
-            ensureAttachmentImagePreview(attachment);
+            ensureAttachmentPreview(message, attachment, false);
         }
-        return previewFrame;
+        return frame;
     }
 
-    private void ensureAttachmentImagePreview(Models.AttachmentReference attachment) {
+    private static String imagePreviewTag(UUID messageId) {
+        return "image-preview:" + messageId;
+    }
+
+    private void refreshVisibleImageMessage(UUID messageId) {
+        ListView timeline = conversationTimelineView;
+        if (timeline == null || conversationSearchActive) return;
+        View preview = timeline.findViewWithTag(imagePreviewTag(messageId));
+        if (preview == null) return;
+        int position = timeline.getPositionForView(preview);
+        if (position < 0 || position >= conversationTimelineRows.size()) return;
+        TimelineRow row = conversationTimelineRows.get(position);
+        if (row.dateHeader || row.message == null || !messageId.equals(row.message.wire.id)) return;
+        View child = timeline.getChildAt(position - timeline.getFirstVisiblePosition());
+        if (child instanceof LinearLayout outer) {
+            // Keep the ListView child in place even when the new image changes the row's dimensions.
+            outer.removeAllViews();
+            outer.setClipChildren(true);
+            bindMessageBubble(outer, row.message);
+        }
+    }
+
+    private boolean markAttachmentPreviewOffline(UUID attachmentId) {
+        if (networkAvailable || attachmentPreviewDownloads.contains(attachmentId)) return false;
+        attachmentPreviewFailures.add(attachmentId);
+        attachmentPreviewOfflineFailures.add(attachmentId);
+        return true;
+    }
+
+    private void ensureAttachmentPreview(
+            Models.WireMessage message, Models.AttachmentReference attachment, boolean video) {
         UUID attachmentId = attachment.attachmentId();
+        Session requestedSession = session;
+        Models.Conversation requestedConversation = selectedConversation;
         if (identity == null || attachmentDownloader == null
-                || attachmentPreviewBitmaps.get(attachmentId) != null
-                || imagePreviewDownloads.contains(attachmentId)
-                || imagePreviewFailures.contains(attachmentId)) return;
+                || requestedConversation == null || !isChatSessionCurrent(requestedSession)
+                || attachmentPreviews.get(attachmentId) != null || isMessageRecalled(message)
+                || attachmentPreviewDownloads.contains(attachmentId)
+                || attachmentPreviewFailures.contains(attachmentId)) return;
 
-        String requestedAccountId = currentAccountId();
-        UUID requestedConversationId = selectedConversation == null ? null : selectedConversation.id;
-        if (requestedConversationId == null) return;
-        imagePreviewDownloads.add(attachmentId);
-        attachmentDownloader.downloadAndDecryptPreview(requestedConversationId, attachment, identity,
+        attachmentPreviewDownloads.add(attachmentId);
+        if (video) {
+            VideoAttachmentCache.Entry disk = videoAttachmentCache.entry(
+                    requestedSession, requestedConversation.id, message.id, attachment);
+            loadVideoPoster(requestedConversation, requestedSession, message, attachment, disk);
+            return;
+        }
+        BiConsumer<AttachmentPreview, AttachmentDownloader.FailureReason> finish = (preview, reason) ->
+                mainHandler.post(() -> finishAttachmentPreview(requestedConversation.id, requestedSession,
+                        message, attachment, preview, reason));
+        attachmentDownloader.downloadAndDecryptPreview(requestedConversation.id, attachment, identity,
                 new AttachmentDownloader.Callback() {
-                    @Override
-                    public void onProgress(String ignored) {
-                    }
+                    @Override public void onProgress(String ignored) { }
 
-                    @Override
-                    public void onSuccess(File decryptedFile) {
-                        int targetWidth = Math.max(1, Ui.dp(MainActivity.this, 280));
-                        int targetHeight = Math.max(1, Ui.dp(MainActivity.this, 480));
-                        imagePreviewIo.execute(() -> {
-                            Bitmap decoded = decodeAttachmentPreview(decryptedFile, targetWidth, targetHeight);
-                            if (decryptedFile.isFile()) decryptedFile.delete();
-                            runOnUiThread(() -> {
-                                imagePreviewDownloads.remove(attachmentId);
-                                boolean sameAccount = requestedAccountId != null
-                                        && requestedAccountId.equals(currentAccountId());
-                                if (!sameAccount || isFinishing() || isDestroyed()) {
-                                    if (decoded != null && !decoded.isRecycled()) decoded.recycle();
-                                    return;
-                                }
-                                imagePreviewOfflineFailures.remove(attachmentId);
-                                imagePreviewServerFailures.remove(attachmentId);
-                                if (decoded == null) {
-                                    imagePreviewFailures.add(attachmentId);
-                                } else {
-                                    imagePreviewFailures.remove(attachmentId);
-                                    attachmentPreviewBitmaps.put(attachmentId, decoded);
-                                }
-                                if (requestedConversationId != null && selectedConversation != null
-                                        && requestedConversationId.equals(selectedConversation.id)
-                                        && conversationTimelineAdapter != null) {
-                                    conversationTimelineAdapter.notifyDataSetChanged();
+                    @Override public void onSuccess(File decryptedFile) {
+                        try {
+                            imagePreviewIo.execute(() -> {
+                                AttachmentPreview decoded = null;
+                                try {
+                                    decoded = decodeImagePreview(decryptedFile);
+                                } catch (RuntimeException unavailable) {
+                                    // A damaged thumbnail must leave the conversation usable.
+                                } finally {
+                                    decryptedFile.delete();
+                                    finish.accept(decoded, AttachmentDownloader.FailureReason.OTHER);
                                 }
                             });
-                        });
+                        } catch (RejectedExecutionException closed) {
+                            decryptedFile.delete();
+                            finish.accept(null, AttachmentDownloader.FailureReason.OTHER);
+                        }
                     }
 
-                    @Override
-                    public void onFailure(String ignored) {
+                    @Override public void onFailure(String ignored) {
                         onFailure(ignored, AttachmentDownloader.FailureReason.OTHER);
                     }
 
-                    @Override
-                    public void onFailure(String ignored, AttachmentDownloader.FailureReason reason) {
+                    @Override public void onFailure(String ignored, AttachmentDownloader.FailureReason reason) {
+                        finish.accept(null, reason);
+                    }
+                });
+    }
+
+    private void loadVideoPoster(Models.Conversation conversation, Session owner, Models.WireMessage message,
+            Models.AttachmentReference attachment, VideoAttachmentCache.Entry disk) {
+        UUID attachmentId = attachment.attachmentId();
+        try {
+            videoCacheIo.execute(() -> {
+                Models.VideoPoster poster = disk.readPoster();
+                Bitmap bitmap = VideoPosters.decode(poster);
+                if (bitmap == null) {
+                    poster = attachment.videoPoster();
+                    bitmap = VideoPosters.decode(poster);
+                    if (bitmap != null) disk.storePoster(poster);
+                }
+                Models.AttachmentReference streaming = disk.playbackReference();
+                boolean cachedVideo = bitmap == null && streaming != null && disk.hasCompleteVideo();
+                AttachmentPreview preview = bitmap == null ? null
+                        : new AttachmentPreview(bitmap, poster.durationMs(), streaming);
+                runOnUiThread(() -> {
+                    if (!isChatSessionCurrent(owner) || isMessageRecalled(message) || !disk.isUsable()) {
+                        if (preview != null) preview.bitmap().recycle();
+                        if (isChatSessionCurrent(owner)) attachmentPreviewDownloads.remove(attachmentId);
+                        return;
+                    }
+                    if (preview != null) {
+                        finishAttachmentPreview(conversation.id, owner, message, attachment, preview,
+                                AttachmentDownloader.FailureReason.OTHER);
+                    } else if (!networkAvailable && !cachedVideo) {
+                        finishAttachmentPreview(conversation.id, owner, message, attachment, null,
+                                AttachmentDownloader.FailureReason.NETWORK_UNAVAILABLE);
+                    } else if (videoThumbnailInFlight != null || selectedConversation == null
+                            || !conversation.id.equals(selectedConversation.id)) {
+                        attachmentPreviewDownloads.remove(attachmentId);
+                    } else if (streaming == null) {
+                        downloadLegacyVideoPreview(conversation, owner, message, attachment, disk, null);
+                    } else {
+                        videoThumbnailInFlight = attachmentId;
+                        fetchVideoPoster(conversation, owner, message, streaming, disk);
+                    }
+                });
+            });
+        } catch (RejectedExecutionException closed) {
+            attachmentPreviewDownloads.remove(attachmentId);
+        }
+    }
+
+    private void fetchVideoPoster(Models.Conversation conversation, Session owner, Models.WireMessage message,
+            Models.AttachmentReference streaming, VideoAttachmentCache.Entry disk) {
+        BiConsumer<AttachmentPreview, AttachmentDownloader.FailureReason> finish = (preview, reason) ->
+                runOnUiThread(() -> finishAttachmentPreview(conversation.id, owner, message, streaming,
+                        preview, reason));
+        attachmentDownloader.openVideoSource(conversation.id, streaming, identity, disk, false,
+                new AttachmentDownloader.VideoCallback() {
+                    @Override public void onSuccess(VerifiedVideoSource source) {
+                        if (!isChatSessionCurrent(owner) || isMessageRecalled(message)) {
+                            source.close();
+                            finish.accept(null, AttachmentDownloader.FailureReason.OTHER);
+                            return;
+                        }
+                        try {
+                            imagePreviewIo.execute(() -> {
+                                AttachmentPreview preview = null;
+                                try (source; MediaMetadataRetriever reader = new MediaMetadataRetriever()) {
+                                    reader.setDataSource(source);
+                                    preview = readVideoPreview(reader);
+                                    cacheVideoPoster(disk, preview);
+                                } catch (Exception unavailable) {
+                                    // Viewing can still succeed when a preview cannot be decoded.
+                                }
+                                finish.accept(preview, AttachmentDownloader.FailureReason.OTHER);
+                            });
+                        } catch (RejectedExecutionException closed) {
+                            source.close();
+                            finish.accept(null, AttachmentDownloader.FailureReason.OTHER);
+                        }
+                    }
+
+                    @Override public void onFailure(String ignored, AttachmentDownloader.FailureReason reason) {
+                        finish.accept(null, reason);
+                    }
+                });
+    }
+
+    private static void cacheVideoPoster(VideoAttachmentCache.Entry disk, AttachmentPreview preview) {
+        if (preview == null) return;
+        try {
+            disk.storePoster(VideoPosters.encode(preview.bitmap(), preview.durationMs()));
+        } catch (RuntimeException unavailable) {
+            // Keep the in-memory preview when the disk copy cannot be encoded.
+        }
+    }
+
+    private void downloadLegacyVideoPreview(Models.Conversation conversation, Session owner, Models.WireMessage message,
+            Models.AttachmentReference attachment, VideoAttachmentCache.Entry disk, VideoPreviewPlayback playback) {
+        LegacyVideoKey key = new LegacyVideoKey(conversation.id, owner.userId(), owner.deviceId(), attachment);
+        LegacyVideoDownload pending = legacyVideoDownloads.get(key);
+        if (pending != null) {
+            if (playback != null) {
+                pending.playback = playback;
+                playback.dialog().setDownloadProgress(pending.percent);
+            }
+            return;
+        }
+
+        UUID attachmentId = attachment.attachmentId();
+        LegacyVideoDownload download = new LegacyVideoDownload();
+        download.playback = playback;
+        legacyVideoDownloads.put(key, download);
+        attachmentPreviewDownloads.add(attachmentId);
+        if (videoThumbnailInFlight == null) videoThumbnailInFlight = attachmentId;
+        if (playback != null) playback.dialog().setDownloadProgress(0);
+        attachmentDownloader.downloadVideoPreview(conversation.id, attachment, identity, disk,
+                new AttachmentDownloader.Callback() {
+                    @Override public void onProgress(String ignored) { }
+
+                    @Override public void onChunksDownloaded(int completed, int total) {
                         runOnUiThread(() -> {
-                            imagePreviewDownloads.remove(attachmentId);
-                            if (requestedAccountId == null || !requestedAccountId.equals(currentAccountId())
-                                    || isFinishing() || isDestroyed()) return;
-                            imagePreviewFailures.add(attachmentId);
-                            imagePreviewOfflineFailures.remove(attachmentId);
-                            imagePreviewServerFailures.remove(attachmentId);
-                            if (reason == AttachmentDownloader.FailureReason.NETWORK_UNAVAILABLE) {
-                                imagePreviewOfflineFailures.add(attachmentId);
-                            } else if (reason == AttachmentDownloader.FailureReason.SERVER_UNAVAILABLE) {
-                                imagePreviewServerFailures.add(attachmentId);
-                            }
-                            if (requestedConversationId != null && selectedConversation != null
-                                    && requestedConversationId.equals(selectedConversation.id)
-                                    && conversationTimelineAdapter != null) {
-                                conversationTimelineAdapter.notifyDataSetChanged();
+                            if (legacyVideoDownloads.get(key) != download) return;
+                            download.percent = (int) (100L * completed / total);
+                            VideoPreviewPlayback viewer = download.playback;
+                            if (viewer != null && viewer.stillShowing().getAsBoolean()) {
+                                viewer.dialog().setDownloadProgress(download.percent);
                             }
                         });
                     }
+
+                    @Override public void onSuccess(File file) {
+                        onSuccess(file, List.of());
+                    }
+
+                    @Override public void onSuccess(File file, List<String> verifiedChunkSha256) {
+                        try {
+                            imagePreviewIo.execute(() -> {
+                                AttachmentPreview frame = decodeVideoThumbnail(file);
+                                cacheVideoPoster(disk, frame);
+                                Models.AttachmentReference verified = attachment.withChunkSha256(verifiedChunkSha256);
+                                AttachmentPreview decoded = frame == null || !VerifiedVideoSource.canRead(verified)
+                                        ? frame : new AttachmentPreview(frame.bitmap(), frame.durationMs(), verified);
+                                runOnUiThread(() -> {
+                                    if (!legacyVideoDownloads.remove(key, download)) {
+                                        file.delete();
+                                        if (decoded != null) decoded.bitmap().recycle();
+                                        return;
+                                    }
+                                    finishAttachmentPreview(conversation.id, owner, message, attachment, decoded,
+                                            AttachmentDownloader.FailureReason.OTHER);
+                                    VideoPreviewPlayback viewer = download.playback;
+                                    if (viewer != null && viewer.stillShowing().getAsBoolean()) {
+                                        viewer.dialog().play(file);
+                                    } else {
+                                        file.delete();
+                                    }
+                                });
+                            });
+                        } catch (RejectedExecutionException closed) {
+                            file.delete();
+                            onFailure("Không thể mở video. Hãy thử lại.");
+                        }
+                    }
+
+                    @Override public void onFailure(String userMessage) {
+                        onFailure(userMessage, AttachmentDownloader.FailureReason.OTHER);
+                    }
+
+                    @Override public void onFailure(String userMessage, AttachmentDownloader.FailureReason reason) {
+                        runOnUiThread(() -> {
+                            if (!legacyVideoDownloads.remove(key, download)) return;
+                            finishAttachmentPreview(conversation.id, owner, message, attachment, null, reason);
+                            if (download.playback != null) download.playback.reportFailure().accept(userMessage);
+                        });
+                    }
                 });
+    }
+
+    private void finishAttachmentPreview(UUID conversationId, Session requestedSession, Models.WireMessage message,
+            Models.AttachmentReference attachment, AttachmentPreview preview, AttachmentDownloader.FailureReason reason) {
+        UUID attachmentId = attachment.attachmentId();
+        attachmentPreviewDownloads.remove(attachmentId);
+        boolean videoFinished = attachmentId.equals(videoThumbnailInFlight);
+        if (videoFinished) videoThumbnailInFlight = null;
+        boolean currentMessage = isChatSessionCurrent(requestedSession) && !isMessageRecalled(message);
+        if (!currentMessage) {
+            if (preview != null) preview.bitmap().recycle();
+        } else {
+            attachmentPreviewOfflineFailures.remove(attachmentId);
+            attachmentPreviewServerFailures.remove(attachmentId);
+            if (preview != null) {
+                attachmentPreviewFailures.remove(attachmentId);
+                attachmentPreviews.put(attachmentId, preview);
+            } else {
+                attachmentPreviewFailures.add(attachmentId);
+                if (reason == AttachmentDownloader.FailureReason.NETWORK_UNAVAILABLE) {
+                    attachmentPreviewOfflineFailures.add(attachmentId);
+                } else if (reason == AttachmentDownloader.FailureReason.SERVER_UNAVAILABLE) {
+                    attachmentPreviewServerFailures.add(attachmentId);
+                }
+            }
+        }
+        if (selectedConversation == null || conversationTimelineAdapter == null || isFinishing() || isDestroyed()) return;
+        boolean currentConversation = conversationId.equals(selectedConversation.id);
+        if (!isVideoAttachment(attachment)) {
+            if (currentMessage && currentConversation) refreshVisibleImageMessage(message.id);
+        } else if (currentConversation || videoFinished) {
+            conversationTimelineAdapter.notifyDataSetChanged();
+        }
+    }
+
+    private AttachmentPreview decodeImagePreview(File file) {
+        Bitmap bitmap = decodeAttachmentPreview(file, Ui.dp(this, 280), Ui.dp(this, 480));
+        return bitmap == null ? null : new AttachmentPreview(bitmap, 0);
+    }
+
+    private static AttachmentPreview decodeVideoThumbnail(File file) {
+        try (MediaMetadataRetriever video = new MediaMetadataRetriever()) {
+            video.setDataSource(file.getAbsolutePath());
+            return readVideoPreview(video);
+        } catch (Exception unavailable) {
+            return null;
+        }
+    }
+
+    private static AttachmentPreview readVideoPreview(MediaMetadataRetriever video) {
+        String duration = video.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+        long durationMs = duration == null ? 0 : Long.parseLong(duration);
+        Bitmap bitmap = video.getScaledFrameAtTime(-1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 640, 640);
+        return bitmap == null ? null : new AttachmentPreview(bitmap, durationMs);
     }
 
     private Bitmap decodeAttachmentPreview(File file, int targetWidth, int targetHeight) {
@@ -10216,6 +12234,17 @@ public final class MainActivity extends Activity {
                 || name.endsWith(".heic") || name.endsWith(".heif") || name.endsWith(".avif");
     }
 
+    private boolean isVideoAttachment(Models.AttachmentReference attachment) {
+        String mime = attachment.mimeType() == null ? "" : attachment.mimeType().toLowerCase(Locale.ROOT);
+        if (mime.startsWith("video/")) return true;
+        if (mime.startsWith("image/") || attachment.name() == null) return false;
+        String name = attachment.name().toLowerCase(Locale.ROOT);
+        int dot = name.lastIndexOf('.');
+        if (dot < 0) return false;
+        String extensionType = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substring(dot + 1));
+        return extensionType != null && extensionType.startsWith("video/");
+    }
+
     private String formatAttachmentSize(long bytes) {
         if (bytes < 0) return "Không rõ dung lượng";
         if (bytes < 1024) return bytes + " B";
@@ -10236,7 +12265,7 @@ public final class MainActivity extends Activity {
         chatRepository.retryOutboxMessage(accountId, clientMessageId, new ChatRepository.Callback<>() {
             @Override public void onSuccess(Void ignored) {
                 chatRepository.sendOutboxMessage(accountId, clientMessageId, new ChatRepository.Callback<>() {
-                    @Override public void onSuccess(Void sent) { showToast("Đã gửi tin nhắn."); }
+                    @Override public void onSuccess(Void sent) { }
                     @Override public void onFailure(Exception failure) {
                         if (failure instanceof ApiClient.ApiFailure apiFailure) {
                             handleAuthFailure(apiFailure);
@@ -10367,6 +12396,7 @@ public final class MainActivity extends Activity {
     }
 
     private String displayMessageText(DecryptedMessage message) {
+        if (isMessageRecalled(message.wire)) return MESSAGE_RECALLED_TEXT;
         if (message.decryptionFailed) return "Không thể giải mã tin nhắn.";
         if (!"ATTACHMENT".equals(message.wire.packetKind)) {
             return message.plaintext;
@@ -10385,19 +12415,112 @@ public final class MainActivity extends Activity {
             long size = file.getLong("originalSize");
             int count = file.getInt("chunkCount");
             String digest = file.getString("ciphertextSha256");
-            if (!id.equals(message.attachmentIds.get(0)) || size < 1 || size > 25 * 1024 * 1024
-                    || count < 1 || count > 25 || com.chatapp.android.crypto.Base64Url.decode(digest).length != 32) return null;
+            if (!id.equals(message.attachmentIds.get(0)) || size < 1 || count < 1
+                    || com.chatapp.android.crypto.Base64Url.decode(digest).length != 32) return null;
             return new Models.AttachmentReference(id, message.keyId, message.senderDeviceId,
-                    file.getString("name"), file.getString("mimeType"), size, count, digest);
+                    file.getString("name"), file.getString("mimeType"), size, count, digest,
+                    videoChunkHashes(file.optJSONArray("chunkSha256"), count),
+                    VideoPosters.fromJson(file.optJSONObject("videoPoster")));
         } catch (Exception ignored) {
             return null;
         }
     }
 
+    private static List<String> videoChunkHashes(JSONArray hashes, int count) {
+        if (hashes == null || hashes.length() != count || count > AttachmentCrypto.MAX_VIDEO_CHUNK_HASHES) {
+            return List.of();
+        }
+        List<String> ordered = new ArrayList<>(count);
+        for (int index = 0; index < count; index++) {
+            Object value = hashes.opt(index);
+            if (!(value instanceof String hash) || hash.length() != 43) return List.of();
+            ordered.add(hash);
+        }
+        return ordered;
+    }
+
+    private Consumer<Runnable> attachmentDownloadAction(Models.Conversation conversation,
+            Models.WireMessage message, Models.AttachmentReference attachment) {
+        Session downloadingSession = session;
+        int generation = conversationViewGeneration;
+        return finished -> {
+            if (isCurrentMessageView(conversation, generation, downloadingSession) && !isMessageRecalled(message)) {
+                saveMedia(conversation, message, attachment, downloadingSession, finished);
+            } else {
+                finished.run();
+            }
+        };
+    }
+
+    private void saveMedia(Models.Conversation conversation, Models.WireMessage message,
+            Models.AttachmentReference attachment, Session owner, Runnable finished) {
+        UUID attachmentId = attachment.attachmentId();
+        MediaSave previous = mediaSaves.get(attachmentId);
+        if ((previous != null && isChatSessionCurrent(previous.owner)) || !requireNetworkForAction()) {
+            finished.run();
+            return;
+        }
+        boolean video = isVideoAttachment(attachment);
+        String mediaName = video ? "video" : "ảnh";
+        MediaSave save = new MediaSave(owner, conversation.id, message.id);
+        mediaSaves.put(attachmentId, save);
+        AttachmentDownloader.MediaSaveCallback callback = new AttachmentDownloader.MediaSaveCallback() {
+            @Override public void onChunksDownloaded(int completed, int total) {
+                if (!video) return;
+                runOnUiThread(() -> {
+                    if (mediaSaves.get(attachmentId) != save || !isChatSessionCurrent(owner)) return;
+                    int percent = (int) (100L * completed / total);
+                    if (percent != save.percent) {
+                        save.percent = percent;
+                        renderVideoSave(save, percent);
+                    }
+                });
+            }
+
+            @Override public void onSaved() {
+                runOnUiThread(() -> finishMediaSave(attachmentId, save, video, finished,
+                        () -> showToast("Đã lưu " + mediaName + " vào Thư viện.")));
+            }
+
+            @Override public void onFailure(String userMessage) {
+                runOnUiThread(() -> finishMediaSave(attachmentId, save, video, finished,
+                        () -> showFailureToast(userMessage, "Không thể lưu " + mediaName + ". Hãy thử lại.")));
+            }
+        };
+        if (video) {
+            renderVideoSave(save, save.percent);
+            VideoAttachmentCache.Entry disk = videoAttachmentCache.entry(owner, conversation.id, message.id, attachment);
+            attachmentDownloader.saveVideoToGallery(conversation.id, attachment, identity, disk, callback);
+        } else {
+            attachmentDownloader.saveImageToGallery(conversation.id, attachment, identity, callback);
+        }
+    }
+
+    private void renderVideoSave(MediaSave save, int percent) {
+        if (!isChatSessionCurrent(save.owner)) return;
+        if (videoAttachmentDialog != null && videoAttachmentDialog.messageId().equals(save.messageId)) {
+            videoAttachmentDialog.setSaveProgress(percent);
+        }
+        if (conversationTimelineView != null && selectedConversation != null
+                && save.conversationId.equals(selectedConversation.id)) {
+            showVideoSaveProgress(conversationTimelineView, save.messageId, percent);
+        }
+    }
+
+    private void finishMediaSave(UUID attachmentId, MediaSave save, boolean video, Runnable finished, Runnable feedback) {
+        finished.run();
+        if (!mediaSaves.remove(attachmentId, save)) return;
+        if (video) renderVideoSave(save, -1);
+        if (!activityStopped && isChatSessionCurrent(save.owner)) feedback.run();
+    }
+
     private void downloadAttachment(Models.AttachmentReference meta) {
+        UUID attachmentId = meta.attachmentId();
+        if (selectedConversation == null || !requireNetworkForAction() || !attachmentDownloadsInFlight.add(attachmentId)) {
+            return;
+        }
         setChatStatus("Đang tải và giải mã " + meta.name() + "…");
-        if (selectedConversation == null) return;
-        attachmentDownloader.downloadAndDecrypt(selectedConversation.id, meta, identity, new AttachmentDownloader.Callback() {
+        AttachmentDownloader.Callback feedback = new AttachmentDownloader.Callback() {
             @Override
             public void onProgress(String status) {
                 runOnUiThread(() -> setChatStatus(status));
@@ -10406,6 +12529,7 @@ public final class MainActivity extends Activity {
             @Override
             public void onSuccess(File decryptedFile) {
                 runOnUiThread(() -> {
+                    attachmentDownloadsInFlight.remove(attachmentId);
                     setChatStatus("");
                     showToast("Đã tải tệp về thiết bị.");
                 });
@@ -10414,19 +12538,218 @@ public final class MainActivity extends Activity {
             @Override
             public void onFailure(String userMessage) {
                 runOnUiThread(() -> {
+                    attachmentDownloadsInFlight.remove(attachmentId);
                     setChatStatus("");
                     showFailureToast(userMessage, "Không thể tải tệp. Hãy thử lại.");
                 });
             }
-        });
+        };
+        attachmentDownloader.downloadAndDecrypt(selectedConversation.id, meta, identity, feedback);
     }
 
-    private void openDocument(String mimeType, int requestCode) {
+    private void viewImageAttachment(DecryptedMessage imageMessage, Models.AttachmentReference attachment) {
+        Models.WireMessage message = imageMessage.wire;
+        Models.Conversation conversation = selectedConversation;
+        Session viewingSession = session;
+        var viewingIdentity = identity;
+        int generation = conversationViewGeneration;
+        if (conversation == null || !isChatSessionCurrent(viewingSession) || isMessageRecalled(message)) return;
+
+        AttachmentPreview cached = attachmentPreviews.get(attachment.attachmentId());
+        Bitmap thumbnail = cached == null || cached.bitmap().isRecycled() ? null : cached.bitmap();
+        if (thumbnail == null && (viewingIdentity == null || attachmentDownloader == null || !requireNetworkForAction())) return;
+        clearReplyJump();
+        dismissImageAttachment();
+        boolean group = "GROUP".equals(conversation.type);
+        String senderName = group ? conversationRowTitle(conversation) : messageAuthorName(conversation, imageMessage);
+        View avatar;
+        if (group) {
+            HomeListAvatar groupAvatar = homeListAvatar(senderName);
+            groupAvatar.showResource(GroupAvatarCatalog.drawableFor(conversation.groupAvatarId));
+            avatar = groupAvatar;
+        } else {
+            avatar = messageAvatar(imageMessage, senderName);
+        }
+        ImageAttachmentDialog viewer = new ImageAttachmentDialog(this, message.id, attachment.name(), senderName,
+                avatar, attachmentDownloadAction(conversation, message, attachment));
+        imageAttachmentDialog = viewer;
+        if (thumbnail != null) viewer.showImage(thumbnail);
+
+        int screenWidth = getResources().getDisplayMetrics().widthPixels;
+        int screenHeight = getResources().getDisplayMetrics().heightPixels;
+        if (viewingIdentity == null || attachmentDownloader == null || !networkAvailable
+                || (thumbnail != null && (thumbnail.getWidth() >= screenWidth || thumbnail.getHeight() >= screenHeight))) return;
+
+        Consumer<Bitmap> displayImage = bitmap -> {
+            if (viewer != imageAttachmentDialog || !viewer.isShowing()
+                    || !isCurrentMessageView(conversation, generation, viewingSession) || isMessageRecalled(message)) {
+                if (bitmap != null) bitmap.recycle();
+                return;
+            }
+            if (bitmap != null) viewer.showImage(bitmap);
+            else if (thumbnail == null) {
+                dismissImageAttachment();
+                showToast("Không thể mở ảnh. Hãy thử lại.");
+            }
+        };
+        attachmentDownloader.downloadAndDecryptPreview(conversation.id, attachment, viewingIdentity,
+                new AttachmentDownloader.Callback() {
+                    @Override public void onProgress(String ignored) { }
+
+                    @Override public void onSuccess(File decryptedFile) {
+                        try {
+                            imagePreviewIo.execute(() -> {
+                                Bitmap bitmap;
+                                try {
+                                    bitmap = decodeViewingImage(decryptedFile, screenWidth, screenHeight);
+                                } finally {
+                                    decryptedFile.delete();
+                                }
+                                runOnUiThread(() -> displayImage.accept(bitmap));
+                            });
+                        } catch (RejectedExecutionException closed) {
+                            decryptedFile.delete();
+                        }
+                    }
+
+                    @Override public void onFailure(String ignored) {
+                        runOnUiThread(() -> displayImage.accept(null));
+                    }
+                });
+    }
+
+    private Bitmap decodeViewingImage(File file, int maxWidth, int maxHeight) {
+        try {
+            return ImageDecoder.decodeBitmap(ImageDecoder.createSource(file), (decoder, info, source) -> {
+                int width = info.getSize().getWidth();
+                int height = info.getSize().getHeight();
+                float scale = Math.min((float) maxWidth / width, (float) maxHeight / height);
+                if (scale < 1f) decoder.setTargetSize(Math.max(1, Math.round(width * scale)),
+                        Math.max(1, Math.round(height * scale)));
+            });
+        } catch (java.io.IOException | RuntimeException unavailable) {
+            return null;
+        }
+    }
+
+    private void dismissImageAttachment() {
+        if (imageAttachmentDialog == null) return;
+        imageAttachmentDialog.dismiss();
+        imageAttachmentDialog = null;
+    }
+
+    private void viewVideoAttachment(Models.WireMessage message, Models.AttachmentReference attachment) {
+        Models.Conversation conversation = selectedConversation;
+        Session viewingSession = session;
+        int generation = conversationViewGeneration;
+        if (conversation == null || identity == null || !isChatSessionCurrent(viewingSession)
+                || isMessageRecalled(message)) return;
+        refreshActiveNetworkState();
+
+        dismissVideoAttachment();
+        String name = conversationRowTitle(conversation);
+        HomeListAvatar avatar = homeListAvatar(name);
+        if ("GROUP".equals(conversation.type)) {
+            avatar.showResource(GroupAvatarCatalog.drawableFor(conversation.groupAvatarId));
+        } else {
+            bindPeerAvatar(avatar, directConversationPeer(conversation), name);
+        }
+        VideoAttachmentDialog preview = new VideoAttachmentDialog(this, message.id, name, avatar,
+                attachmentDownloadAction(conversation, message, attachment), this::showToast);
+        videoAttachmentDialog = preview;
+        MediaSave currentSave = mediaSaves.get(attachment.attachmentId());
+        if (currentSave != null && message.id.equals(currentSave.messageId) && isChatSessionCurrent(currentSave.owner)) {
+            preview.setSaveProgress(currentSave.percent);
+        }
+        BooleanSupplier stillShowing = () -> preview.isShowing() && videoAttachmentDialog == preview
+                && isCurrentMessageView(conversation, generation, viewingSession) && !isMessageRecalled(message);
+        Consumer<String> reportFailure = userMessage -> runOnUiThread(() -> {
+            if (!stillShowing.getAsBoolean()) return;
+            dismissVideoAttachment();
+            showFailureToast(userMessage, "Không thể tải video. Hãy thử lại.");
+        });
+        VideoAttachmentCache.Entry disk = videoAttachmentCache.entry(viewingSession, conversation.id, message.id, attachment);
+        VideoPreviewPlayback playback = new VideoPreviewPlayback(preview, stillShowing, reportFailure);
+        Models.AttachmentReference streaming = videoPlaybackReference(attachment);
+        if (streaming != null) {
+            openVideoPlayback(conversation.id, streaming, disk, playback);
+            return;
+        }
+        try {
+            videoCacheIo.execute(() -> {
+                Models.AttachmentReference local = disk.playbackReference();
+                runOnUiThread(() -> {
+                    if (!stillShowing.getAsBoolean()) return;
+                    if (local != null) {
+                        openVideoPlayback(conversation.id, local, disk, playback);
+                    } else if (networkAvailable) {
+                        downloadLegacyVideoPreview(conversation, viewingSession, message, attachment, disk, playback);
+                    } else {
+                        reportFailure.accept("Hãy kết nối mạng để tải video.");
+                    }
+                });
+            });
+        } catch (RejectedExecutionException closed) {
+            reportFailure.accept("Không thể mở video. Hãy thử lại.");
+        }
+    }
+
+    private void openVideoPlayback(UUID conversationId, Models.AttachmentReference streaming,
+            VideoAttachmentCache.Entry disk, VideoPreviewPlayback playback) {
+        attachmentDownloader.openVideoSource(conversationId, streaming, identity, disk, true,
+                new AttachmentDownloader.VideoCallback() {
+                    @Override public void onSuccess(VerifiedVideoSource source) {
+                        if (playback.stillShowing().getAsBoolean()) playback.dialog().play(source);
+                        else source.close();
+                    }
+
+                    @Override public void onFailure(String message, AttachmentDownloader.FailureReason reason) {
+                        playback.reportFailure().accept(message);
+                    }
+                });
+    }
+
+    private Models.AttachmentReference videoPlaybackReference(Models.AttachmentReference attachment) {
+        if (VerifiedVideoSource.canRead(attachment)) return attachment;
+        AttachmentPreview cached = attachmentPreviews.get(attachment.attachmentId());
+        Models.AttachmentReference verified = cached == null ? null : cached.verifiedVideo();
+        if (verified != null && verified.withChunkSha256(attachment.chunkSha256()).equals(attachment)) return verified;
+        return null;
+    }
+
+    private void dismissVideoAttachment() {
+        if (videoAttachmentDialog == null) return;
+        videoAttachmentDialog.dismiss();
+        videoAttachmentDialog = null;
+    }
+
+    private record ChatGalleryTarget(Models.Conversation conversation, int generation, Session session) { }
+
+    private void openChatGallery() {
+        if (selectedConversation == null || session == null || !requireNetworkForAction()) return;
+        chatGalleryTarget = new ChatGalleryTarget(selectedConversation, conversationViewGeneration, session);
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            try {
+                startActivityForResult(new Intent(MediaStore.ACTION_PICK_IMAGES), PICK_CHAT_MEDIA);
+                return;
+            } catch (android.content.ActivityNotFoundException ignored) {
+                // Use the document picker if this device does not provide Photo Picker.
+            }
+        }
+        openDocument("*/*", PICK_CHAT_MEDIA, "image/*", "video/*");
+    }
+
+    private void openDocument(String mimeType, int requestCode, String... mediaTypes) {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
                 .setType(mimeType)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-        startActivityForResult(intent, requestCode);
+        if (mediaTypes.length != 0) intent.putExtra(Intent.EXTRA_MIME_TYPES, mediaTypes);
+        try {
+            startActivityForResult(intent, requestCode);
+        } catch (android.content.ActivityNotFoundException unavailable) {
+            showToast("Không thể mở thư viện trên thiết bị này.");
+        }
     }
 
     private void requestCamera() {
@@ -10460,6 +12783,10 @@ public final class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == DirectCallController.PERMISSION_REQUEST) {
+            directCalls.permissionsResult();
+            return;
+        }
         if (requestCode == PUSH_PERMISSION) {
             if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
                 PushTokenRegistrar.registerCurrentToken(this);
@@ -10488,6 +12815,15 @@ public final class MainActivity extends Activity {
             }
             return;
         }
+        if (requestCode == PICK_CHAT_MEDIA) {
+            ChatGalleryTarget target = chatGalleryTarget;
+            chatGalleryTarget = null;
+            if (resultCode == RESULT_OK && (target == null
+                    || !isCurrentMessageView(target.conversation(), target.generation(), target.session()))) {
+                showToast("Mở lại cuộc trò chuyện rồi chọn ảnh hoặc video.");
+                return;
+            }
+        }
         if (resultCode != RESULT_OK) {
             if (requestCode == TAKE_PHOTO && pendingCameraUri != null) {
                 getContentResolver().delete(pendingCameraUri, null, null);
@@ -10500,7 +12836,7 @@ public final class MainActivity extends Activity {
             showToast("Không nhận được tệp đã chọn.");
             return;
         }
-        if (requestCode != TAKE_PHOTO && requestCode != PICK_AVATAR) {
+        if (requestCode == PICK_FILE) {
             try {
                 getContentResolver().takePersistableUriPermission(source, Intent.FLAG_GRANT_READ_URI_PERMISSION);
             } catch (SecurityException ignored) {
@@ -10522,18 +12858,40 @@ public final class MainActivity extends Activity {
             showToast("Mở một cuộc trò chuyện trước khi chọn tệp.");
             return;
         }
-        attachmentTransfer.uploadAndSend(source, conversation,
-                session == null ? null : session.userId(), identity, new AttachmentTransfer.Callback() {
+        if (isClosedGroup(conversation)) return;
+        Session sendingSession = session;
+        DeviceIdentityManager.DeviceIdentity sendingIdentity = identity;
+        if (sendingSession == null || sendingIdentity == null) {
+            showToast("Vui lòng đăng nhập lại để gửi tệp.");
+            return;
+        }
+        MessageContext context = replyContext;
+        if (isPendingDirectConversation(conversation.id)) {
+            View send = conversationSendButton;
+            createDirectConversationForFirstSend(conversation, sendingSession, send, created -> {
+                send.setEnabled(true);
+                sendAttachment(source, created, sendingSession, sendingIdentity, context);
+            });
+            return;
+        }
+        sendAttachment(source, conversation, sendingSession, sendingIdentity, context);
+    }
+
+    private void sendAttachment(Uri source, Models.Conversation conversation, Session sendingSession,
+            DeviceIdentityManager.DeviceIdentity sendingIdentity, MessageContext context) {
+        trackAttachmentUpload(conversation, sendingSession, source, null, () -> { },
+                (ids, callback) -> attachmentTransfer.uploadAndSend(source, conversation, sendingSession.userId(),
+                        sendingIdentity, context, ids, callback), new AttachmentTransfer.Callback() {
             @Override
             public void onProgress(String status) {
-                runOnUiThread(() -> setChatStatus(status));
+                if (selectedConversation != null && conversation.id.equals(selectedConversation.id)) setChatStatus(status);
             }
 
             @Override
-            public void onSuccess() {
+            public void onSuccess(Models.WireMessage message) {
                 runOnUiThread(() -> {
+                    if (context != null && replyContext == context) setReplyContext(null);
                     setChatStatus("");
-                    showToast("Đã gửi tệp.");
                     loadMessages(conversation, true);
                 });
             }
@@ -10554,7 +12912,122 @@ public final class MainActivity extends Activity {
                     showFailureToast(userMessage, "Không thể gửi tệp. Hãy thử lại.");
                 });
             }
+
+            @Override public void onCancelled() { setChatStatus(""); }
         });
+    }
+
+    private void trackAttachmentUpload(Models.Conversation conversation, Session owner, Uri source, String mimeType,
+            Runnable discardSource, BiConsumer<AttachmentTransfer.UploadIds, AttachmentTransfer.Callback> start,
+            AttachmentTransfer.Callback feedback) {
+        if (activityStopped || !isChatSessionCurrent(owner)) {
+            discardSource.run();
+            feedback.onCancelled();
+            return;
+        }
+        AttachmentTransfer.UploadIds ids = new AttachmentTransfer.UploadIds();
+        AttachmentUploadEntity row = new AttachmentUploadEntity();
+        row.accountId = owner.userId().toString();
+        row.senderDeviceId = owner.deviceId().toString();
+        row.conversationId = conversation.id.toString();
+        row.clientMessageId = ids.messageId().toString();
+        row.attachmentId = ids.attachmentId().toString();
+        row.createdAt = Instant.now().toString();
+        AttachmentUploadUi state = new AttachmentUploadUi();
+        state.video = mimeType != null && mimeType.startsWith("video/");
+        activeAttachmentUploads.put(row.clientMessageId, state);
+        chatRepository.recordAttachmentUpload(row, new ChatRepository.Callback<>() {
+            @Override public void onSuccess(Void ignored) {
+                if (activeAttachmentUploads.get(row.clientMessageId) != state || !isChatSessionCurrent(owner)) {
+                    activeAttachmentUploads.remove(row.clientMessageId, state);
+                    discardSource.run();
+                    return;
+                }
+                if (source != null) loadUploadPreview(row, state, source, mimeType);
+                start.accept(ids, new AttachmentTransfer.Callback() {
+                    @Override public void onProgress(String status) { feedback.onProgress(status); }
+
+                    @Override public void onBytesSent(long acknowledged, long total) {
+                        if (activeAttachmentUploads.get(row.clientMessageId) != state) return;
+                        state.percent = (int) Math.min(100, acknowledged * 100 / total);
+                        if (conversationTimelineView != null) {
+                            AttachmentProgress ring = conversationTimelineView.findViewWithTag("upload-progress:" + row.clientMessageId);
+                            if (ring != null) ring.setPercent(state.percent);
+                        }
+                        feedback.onBytesSent(acknowledged, total);
+                    }
+
+                    @Override public void onSuccess(Models.WireMessage message) {
+                        if (!isChatSessionCurrent(owner)) return;
+                        if (state.preview != null) attachmentPreviews.put(ids.attachmentId(), state.preview);
+                        chatRepository.acknowledgeAttachmentUpload(row, message, new ChatRepository.Callback<>() {
+                            @Override public void onSuccess(Void ignored) { finish(); }
+                            @Override public void onFailure(Exception error) { finish(); }
+                            private void finish() {
+                                activeAttachmentUploads.remove(row.clientMessageId);
+                                if (isChatSessionCurrent(owner)) feedback.onSuccess(message);
+                            }
+                        });
+                    }
+
+                    @Override public void onFailure(String message) {
+                        markInactive();
+                        if (isChatSessionCurrent(owner)) feedback.onFailure(message);
+                    }
+
+                    @Override public void onFailure(ApiClient.ApiFailure failure) {
+                        markInactive();
+                        if (isChatSessionCurrent(owner)) feedback.onFailure(failure);
+                    }
+
+                    @Override public void onCancelled() {
+                        markInactive();
+                        if (isChatSessionCurrent(owner)) feedback.onCancelled();
+                    }
+
+                    private void markInactive() {
+                        activeAttachmentUploads.remove(row.clientMessageId, state);
+                        refreshAttachmentUploadRow(row);
+                    }
+                });
+            }
+
+            @Override public void onFailure(Exception error) {
+                activeAttachmentUploads.remove(row.clientMessageId, state);
+                discardSource.run();
+                if (isChatSessionCurrent(owner)) feedback.onFailure("Gửi tệp không thành công.");
+            }
+        });
+    }
+
+    private void loadUploadPreview(AttachmentUploadEntity row, AttachmentUploadUi state, Uri source, String mimeType) {
+        imagePreviewIo.execute(() -> {
+            try {
+                String type = mimeType == null ? getContentResolver().getType(source) : mimeType;
+                if (type != null && !type.startsWith("video/")) return;
+                AttachmentPreview thumbnail = null;
+                try (MediaMetadataRetriever video = new MediaMetadataRetriever()) {
+                    video.setDataSource(this, source);
+                    thumbnail = readVideoPreview(video);
+                } catch (Exception unavailable) {
+                    if (type == null) return;
+                }
+                AttachmentPreview preview = thumbnail;
+                runOnUiThread(() -> {
+                    if (activeAttachmentUploads.get(row.clientMessageId) != state) return;
+                    state.video = true;
+                    state.preview = preview;
+                    refreshAttachmentUploadRow(row);
+                });
+            } catch (RuntimeException unavailable) {
+                // The attachment can still be sent when its preview is unavailable.
+            }
+        });
+    }
+
+    private void refreshAttachmentUploadRow(AttachmentUploadEntity row) {
+        if (selectedConversation != null && row.conversationId.equals(selectedConversation.id.toString())
+                && row.accountId.equals(currentAccountId())) renderConversationTimeline();
     }
 
     private void showAddChoice() {
@@ -11416,6 +13889,13 @@ public final class MainActivity extends Activity {
 
     private LinearLayout groupCreationFriendRow(Models.Friend friend, boolean selected) {
         String displayName = groupMemberDisplayName(friend);
+        HomeListAvatar avatar = homeListAvatar(displayName);
+        bindPeerAvatar(avatar, friend.userId, displayName);
+        avatar.setContentDescription("Ảnh đại diện " + displayName);
+        return recipientChoiceRow(displayName, avatar, selected);
+    }
+
+    private LinearLayout recipientChoiceRow(String displayName, HomeListAvatar avatar, boolean selected) {
         LinearLayout row = Ui.row(this, 0);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setBackgroundColor(getColor(R.color.surface));
@@ -11426,9 +13906,6 @@ public final class MainActivity extends Activity {
             row.setBackgroundResource(selectableBackground.resourceId);
         }
 
-        HomeListAvatar avatar = homeListAvatar(displayName);
-        bindPeerAvatar(avatar, friend.userId, displayName);
-        avatar.setContentDescription("Ảnh đại diện " + displayName);
         LinearLayout.LayoutParams avatarParams = new LinearLayout.LayoutParams(
                 Ui.dp(this, 64), Ui.dp(this, 64));
         avatarParams.rightMargin = Ui.dp(this, 16);
@@ -12093,6 +14570,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showClosedGroupHistory() {
+        closeConversationEmojiPicker();
         if (conversationComposer != null) {
             if (!conversationSearchActive) hideSoftKeyboard(conversationComposer);
             conversationComposer.setVisibility(View.GONE);
@@ -12261,6 +14739,7 @@ public final class MainActivity extends Activity {
     }
 
     private void clearLocalSession(boolean clearSwitchedOutDeviceData) {
+        directCalls.stop();
         String accountId = currentAccountId();
         UUID deviceId = identity == null ? null : identity.deviceId();
         clearPasswordChangeChallenge(false);
@@ -12269,11 +14748,8 @@ public final class MainActivity extends Activity {
         clearSourceDeviceSwitchQr();
         discardDeviceSwitchQrBitmap();
         homeConversationRows.clear();
-        attachmentPreviewBitmaps.evictAll();
-        imagePreviewDownloads.clear();
-        imagePreviewFailures.clear();
-        imagePreviewOfflineFailures.clear();
-        imagePreviewServerFailures.clear();
+        clearAttachmentPreviews();
+        if (accountId != null) videoAttachmentCache.clearAccount(UUID.fromString(accountId));
         removeProfileDestinationObserver();
         removeHomeDataObservers();
         removeGlobalSearchCacheObservers();
@@ -12334,6 +14810,7 @@ public final class MainActivity extends Activity {
         deviceSwitchStatusInFlight = false;
         deviceSwitchWorkStarted = false;
         mainHandler.removeCallbacks(deviceSwitchPoll);
+        pendingMessageReactions.clear();
         session = null;
         profile = null;
         selectedConversation = null;
@@ -12435,9 +14912,9 @@ public final class MainActivity extends Activity {
                 && conversationSendButton != null && conversationAttachButton != null
                 && conversationImageButton != null) {
             boolean draft = isPendingDirectConversation(selectedConversation.id);
-            conversationSendButton.setEnabled(draft);
-            conversationAttachButton.setEnabled(false);
-            conversationImageButton.setEnabled(false);
+            conversationSendButton.setEnabled(draft && !pendingDirectCreationInProgress);
+            conversationAttachButton.setEnabled(draft);
+            conversationImageButton.setEnabled(draft);
             if (!draft) prepareConversationActions(selectedConversation, conversationSendButton,
                     conversationAttachButton, conversationImageButton);
         }
@@ -12461,16 +14938,25 @@ public final class MainActivity extends Activity {
     }
 
     private void retryUnavailableAttachmentPreviews() {
-        if (!networkAvailable || (imagePreviewOfflineFailures.isEmpty()
-                && imagePreviewServerFailures.isEmpty())) return;
-        Set<UUID> retryIds = new HashSet<>(imagePreviewOfflineFailures);
-        retryIds.addAll(imagePreviewServerFailures);
-        imagePreviewFailures.removeAll(retryIds);
-        imagePreviewOfflineFailures.clear();
-        imagePreviewServerFailures.clear();
+        if (!networkAvailable || (attachmentPreviewOfflineFailures.isEmpty()
+                && attachmentPreviewServerFailures.isEmpty())) return;
+        attachmentPreviewFailures.removeAll(attachmentPreviewOfflineFailures);
+        attachmentPreviewFailures.removeAll(attachmentPreviewServerFailures);
+        attachmentPreviewOfflineFailures.clear();
+        attachmentPreviewServerFailures.clear();
         if (conversationTimelineAdapter != null && selectedConversation != null) {
             conversationTimelineAdapter.notifyDataSetChanged();
         }
+    }
+
+    private void clearAttachmentPreviews() {
+        attachmentPreviews.evictAll();
+        legacyVideoDownloads.clear();
+        attachmentPreviewDownloads.clear();
+        attachmentPreviewFailures.clear();
+        attachmentPreviewOfflineFailures.clear();
+        attachmentPreviewServerFailures.clear();
+        videoThumbnailInFlight = null;
     }
 
     private void connectRealtime() {
@@ -12494,8 +14980,10 @@ public final class MainActivity extends Activity {
                 cancelRealtimeReconnect();
                 mainHandler.postDelayed(realtimeConnectionStableTask, 30_000L);
                 realtimeConnected = true;
+                directCalls.foreground(session, identity, true);
                 setChatStatus("● realtime đang hoạt động");
                 syncCurrentAccount();
+                refreshConversationReactions();
                 // Reconcile friendship state in case an invitation event was missed while disconnected.
                 refreshFriendshipCache();
             }
@@ -12504,8 +14992,30 @@ public final class MainActivity extends Activity {
             public void onEvent(RealtimeSocket.Event event) {
                 if (!isCurrentRealtimeConnection(connectionGeneration, connectionSession)) return;
                 chatRepository.handleRealtimeEvent(connectionSession.userId().toString(), event);
+                if (event != null && "message.recalled".equals(event.type)
+                        && event.conversationId != null && event.messageId != null) {
+                    try {
+                        removeRecalledVideo(connectionSession, UUID.fromString(event.conversationId),
+                                UUID.fromString(event.messageId));
+                    } catch (IllegalArgumentException ignored) {
+                        // Room still reconciles the recall from the API.
+                    }
+                }
+                if (event != null && "call.changed".equals(event.type)) directCalls.changed(event.callId);
                 if (event != null && "conversation.members.changed".equals(event.type)) {
                     syncRecentConversationMessages(connectionSession.userId().toString());
+                }
+                if (event != null && "message.reaction.changed".equals(event.type)
+                        && selectedConversation != null && selectedConversation.id.toString().equals(event.conversationId)
+                        && event.messageId != null) {
+                    try {
+                        UUID messageId = UUID.fromString(event.messageId);
+                        if (conversationMessages.stream().anyMatch(message -> messageId.equals(message.wire.id))) {
+                            requestMessageReactions(List.of(messageId), true);
+                        }
+                    } catch (IllegalArgumentException ignored) {
+                        // Only server-issued message IDs are accepted.
+                    }
                 }
                 if (event != null && "friendship.changed".equals(event.type)) {
                     if (refreshOpenSearchProfile != null) refreshOpenSearchProfile.run();
@@ -12523,6 +15033,7 @@ public final class MainActivity extends Activity {
             public void onDisconnected(String reason) {
                 if (!isCurrentRealtimeConnection(connectionGeneration, connectionSession)) return;
                 realtimeConnected = false;
+                directCalls.foreground(session, identity, false);
                 if (selectedConversation != null) {
                     setChatStatus("○ realtime tạm ngắt; app vẫn đồng bộ qua REST");
                 }
@@ -12604,9 +15115,12 @@ public final class MainActivity extends Activity {
 
     private void setChatStatus(String status) {
         if (chatStatus != null) {
-            boolean showStatus = status != null && (status.startsWith("Đang xem đoạn lịch sử")
-                    || (networkAvailable && (status.startsWith("Chưa ") || status.startsWith("Cần "))));
-            chatStatus.setText(showStatus ? status : "");
+            ForwardBatch forwarding = visibleForwardBatch;
+            boolean showForwarding = forwarding != null && isChatSessionCurrent(forwarding.sendingSession)
+                    && selectedConversation != null && forwarding.source.id.equals(selectedConversation.id);
+            boolean showStatus = showForwarding || (status != null && (status.startsWith("Đang xem đoạn lịch sử")
+                    || (networkAvailable && (status.startsWith("Chưa ") || status.startsWith("Cần ")))));
+            chatStatus.setText(showForwarding ? forwarding.progressLabel : showStatus ? status : "");
             chatStatus.setVisibility(showStatus ? View.VISIBLE : View.GONE);
         }
     }
@@ -12783,29 +15297,61 @@ public final class MainActivity extends Activity {
 
     private enum ChatFilter { DIRECT, GROUP }
 
+    private static final class ReplyJump {
+        final MessageContext.ReplyTarget target;
+        final Map<View, Drawable> originalForegrounds = new WeakHashMap<>();
+        boolean scrollOnRender;
+
+        ReplyJump(MessageContext.ReplyTarget target) {
+            this.target = target;
+        }
+    }
+
     private static final class DecryptedMessage {
         private final Models.WireMessage wire;
         private final String plaintext;
         private final boolean pending;
         private final String outboxState;
         private final boolean decryptionFailed;
+        private final MessageContext context;
+        private final AttachmentUploadEntity attachmentUpload;
 
         private DecryptedMessage(Models.WireMessage wire, String plaintext) {
             this(wire, plaintext, false, null, false);
         }
 
-        private DecryptedMessage(Models.WireMessage wire, String plaintext, boolean pending, String outboxState) {
-            this(wire, plaintext, pending, outboxState, false);
+        private DecryptedMessage(Models.WireMessage wire, String plaintext, boolean pending,
+                String outboxState, boolean decryptionFailed) {
+            this(wire, plaintext, pending, outboxState, decryptionFailed, null);
         }
 
         private DecryptedMessage(Models.WireMessage wire, String plaintext, boolean pending,
-                String outboxState, boolean decryptionFailed) {
+                String outboxState, boolean decryptionFailed, MessageContext context) {
+            this(wire, plaintext, pending, outboxState, decryptionFailed, context, null);
+        }
+
+        private DecryptedMessage(AttachmentUploadEntity upload) {
+            this(new Models.WireMessage(UUID.fromString(upload.clientMessageId), UUID.fromString(upload.clientMessageId),
+                    UUID.fromString(upload.senderDeviceId), UUID.fromString(upload.accountId), 0, null,
+                    "ATTACHMENT", "", "", upload.createdAt, List.of(), null, null), "", true, null, false, null, upload);
+        }
+
+        private DecryptedMessage(Models.WireMessage wire, String plaintext, boolean pending,
+                String outboxState, boolean decryptionFailed, MessageContext context, AttachmentUploadEntity attachmentUpload) {
             this.wire = wire;
             this.plaintext = plaintext;
             this.pending = pending;
             this.outboxState = outboxState;
             this.decryptionFailed = decryptionFailed;
+            this.context = context;
+            this.attachmentUpload = attachmentUpload;
         }
+    }
+
+    private static final class AttachmentUploadUi {
+        int percent;
+        boolean video;
+        AttachmentPreview preview;
     }
 
     private static final class TimelineRow {

@@ -65,11 +65,29 @@ public final class MessageCrypto {
     public static EncryptedPacket encrypt(UUID conversationId, UUID keyId,
             UUID senderDeviceId, UUID clientMessageId, UUID attachmentId, String plaintext,
             String nonce, byte[] key) throws GeneralSecurityException {
+        return encrypt(conversationId, keyId, senderDeviceId, clientMessageId, attachmentId, plaintext,
+                nonce, key, null, null);
+    }
+
+    public static EncryptedPacket encrypt(UUID conversationId, UUID keyId,
+            UUID senderDeviceId, UUID clientMessageId, UUID attachmentId, String plaintext,
+            String nonce, byte[] key, String contextNonce, String context) throws GeneralSecurityException {
         if (plaintext == null || plaintext.isEmpty()) throw new GeneralSecurityException("Empty payload.");
+        if ((contextNonce == null) != (context == null)) throw new GeneralSecurityException("Incomplete message context.");
         byte[] aad = messageAad(conversationId, keyId, senderDeviceId, clientMessageId, attachmentId);
         byte[] ciphertext = aesGcmEncrypt(key, Base64Url.decode(nonce), aad, utf8(plaintext));
+        String contextCiphertext = null;
+        if (context != null) {
+            byte[] contextBytes = utf8(context);
+            if (contextNonce.equals(nonce) || contextBytes.length > 8176) {
+                throw new GeneralSecurityException("Invalid message context.");
+            }
+            contextCiphertext = Base64Url.encode(aesGcmEncrypt(key, Base64Url.decode(contextNonce),
+                    contextAad(conversationId, keyId, senderDeviceId, clientMessageId, nonce), contextBytes));
+        }
         return new EncryptedPacket(clientMessageId, keyId,
-                attachmentId == null ? "TEXT" : "ATTACHMENT", nonce, Base64Url.encode(ciphertext));
+                attachmentId == null ? "TEXT" : "ATTACHMENT", nonce, Base64Url.encode(ciphertext),
+                contextNonce, contextCiphertext);
     }
 
     public static String decrypt(UUID conversationId, UUID keyId, UUID senderDeviceId,
@@ -98,6 +116,51 @@ public final class MessageCrypto {
         ByteBuffer aad = payloadAad(3, conversationId, keyId, senderDeviceId, 20);
         putUuid(aad, attachmentId);
         return aad.putInt(chunkIndex).array();
+    }
+
+    public static String decryptContext(UUID conversationId, UUID keyId, UUID senderDeviceId,
+            UUID clientMessageId, String nonce, String contextNonce, String contextCiphertext, byte[] key)
+            throws GeneralSecurityException {
+        byte[] decoded = aesGcmDecrypt(key, Base64Url.decode(contextNonce),
+                contextAad(conversationId, keyId, senderDeviceId, clientMessageId, nonce),
+                Base64Url.decode(contextCiphertext));
+        return new String(decoded, StandardCharsets.UTF_8);
+    }
+
+    private static byte[] contextAad(UUID conversationId, UUID keyId, UUID senderDeviceId,
+            UUID clientMessageId, String nonce) {
+        ByteBuffer aad = payloadAad(4, conversationId, keyId, senderDeviceId, 16 + GCM_NONCE_BYTES);
+        putUuid(aad, clientMessageId);
+        return aad.put(Base64Url.decode(nonce)).array();
+    }
+
+    public static String encryptReaction(UUID conversationId, UUID keyId, UUID senderDeviceId,
+            UUID clientMessageId, UUID messageId, int reaction, String nonce, byte[] key)
+            throws GeneralSecurityException {
+        if (reaction < 0 || reaction > 6) throw new GeneralSecurityException("Invalid reaction.");
+        return Base64Url.encode(aesGcmEncrypt(key, Base64Url.decode(nonce),
+                reactionAad(conversationId, keyId, senderDeviceId, clientMessageId, messageId),
+                new byte[] {(byte) reaction}));
+    }
+
+    public static int decryptReaction(UUID conversationId, UUID keyId, UUID senderDeviceId,
+            UUID clientMessageId, UUID messageId, String nonce, String ciphertext, byte[] key)
+            throws GeneralSecurityException {
+        byte[] decoded = aesGcmDecrypt(key, Base64Url.decode(nonce),
+                reactionAad(conversationId, keyId, senderDeviceId, clientMessageId, messageId),
+                Base64Url.decode(ciphertext));
+        if (decoded.length != 1 || decoded[0] < 0 || decoded[0] > 6) {
+            throw new GeneralSecurityException("Invalid reaction.");
+        }
+        return decoded[0];
+    }
+
+    private static byte[] reactionAad(UUID conversationId, UUID keyId, UUID senderDeviceId,
+            UUID clientMessageId, UUID messageId) {
+        ByteBuffer aad = payloadAad(5, conversationId, keyId, senderDeviceId, 32);
+        putUuid(aad, clientMessageId);
+        putUuid(aad, messageId);
+        return aad.array();
     }
 
     private static ByteBuffer payloadAad(int kind, UUID conversationId, UUID keyId,
@@ -222,5 +285,9 @@ public final class MessageCrypto {
     public record KeyEnvelope(UUID recipientDeviceId, String hkdfSalt, String nonce, String encryptedContentKey) {}
 
     public record EncryptedPacket(UUID clientMessageId, UUID keyId, String packetKind,
-            String nonce, String ciphertext) {}
+            String nonce, String ciphertext, String contextNonce, String contextCiphertext) {
+        public EncryptedPacket(UUID clientMessageId, UUID keyId, String packetKind, String nonce, String ciphertext) {
+            this(clientMessageId, keyId, packetKind, nonce, ciphertext, null, null);
+        }
+    }
 }

@@ -14,9 +14,12 @@ import com.chatapp.android.data.local.ConversationSyncStateEntity;
 import com.chatapp.android.data.local.FriendshipEntity;
 import com.chatapp.android.data.local.MessageEntity;
 import com.chatapp.android.data.local.MessageOutboxEntity;
+import com.chatapp.android.data.local.AttachmentUploadEntity;
+import com.chatapp.android.data.local.MessageRecallEntity;
 import com.chatapp.android.data.local.ProfileSnapshotEntity;
 import com.chatapp.android.model.Models;
 import com.chatapp.android.network.ApiClient;
+import com.chatapp.android.notifications.NotificationRenderer;
 import com.chatapp.android.realtime.RealtimeSocket;
 
 import java.util.ArrayList;
@@ -127,6 +130,46 @@ public final class ChatRepository implements AutoCloseable {
         return result;
     }
 
+    public LiveData<List<Models.Conversation>> observeVisibleConversations(String accountId) {
+        return Transformations.map(observeConversations(accountId), rows -> {
+            List<Models.Conversation> visible = new ArrayList<>(rows.size());
+            for (Models.Conversation row : rows) {
+                if (!row.settings.hidesSequence(row.latestSequence)) visible.add(row);
+            }
+            return visible;
+        });
+    }
+
+    public void updateConversationSettings(String accountId, UUID conversationId, Boolean muted,
+            Long clearThroughSequence, Callback<Models.ConversationSettings> callback) {
+        String account = required(accountId, "accountId");
+        String conversation = requiredId(conversationId, "conversationId");
+        long generation = syncCoordinator.generationForAccount(account);
+        api.updateConversationSettings(conversationId, account, muted, clearThroughSequence, new ApiClient.Callback<>() {
+            @Override public void onSuccess(Models.ConversationSettings settings) {
+                if (!syncCoordinator.isGenerationCurrent(account, generation)) return;
+                databaseExecutor.execute(() -> {
+                    try {
+                        if (!syncCoordinator.isGenerationCurrent(account, generation)) return;
+                        Models.ConversationSettings saved = localStore.saveConversationSettings(account, conversation, settings);
+                        if (saved.notificationsMuted() || clearThroughSequence != null) {
+                            NotificationRenderer.cancelConversation(appContext, conversationId, saved.notificationsMuted()
+                                    ? Long.MAX_VALUE : saved.clearedThroughSequence());
+                        }
+                        postSuccess(callback, saved);
+                    } catch (Exception failure) {
+                        syncConversations(account, null);
+                        postFailure(callback, failure);
+                    }
+                });
+            }
+
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                if (syncCoordinator.isGenerationCurrent(account, generation)) postFailure(callback, failure);
+            }
+        });
+    }
+
     /** Observes only the newest bounded page, so timeline callbacks never materialize full history. */
     public LiveData<List<Models.WireMessage>> observeLatestMessages(
             String accountId, UUID conversationId, int limit) {
@@ -141,10 +184,79 @@ public final class ChatRepository implements AutoCloseable {
                 });
     }
 
+    public LiveData<List<Models.MessageRecall>> observeMessageRecalls(String accountId, UUID conversationId) {
+        String account = required(accountId, "accountId");
+        String conversation = requiredId(conversationId, "conversationId");
+        return Transformations.map(localStore.database().messageRecallDao().observe(account, conversation), rows -> {
+            List<Models.MessageRecall> result = new ArrayList<>();
+            if (rows != null) for (MessageRecallEntity row : rows) result.add(row.toModel());
+            return result;
+        });
+    }
+
+    public void recallMessage(String accountId, UUID conversationId, UUID messageId, Callback<Void> callback) {
+        String account = required(accountId, "accountId");
+        String conversation = requiredId(conversationId, "conversationId");
+        long generation = syncCoordinator.generationForAccount(account);
+        api.recallMessage(conversationId, messageId, account, new ApiClient.Callback<>() {
+            @Override public void onSuccess(Models.MessageRecall recall) {
+                if (!syncCoordinator.isGenerationCurrent(account, generation)) return;
+                if (recall == null || !messageId.equals(recall.messageId())) {
+                    postFailure(callback, new IllegalStateException("Unexpected message recall acknowledgment."));
+                    return;
+                }
+                databaseExecutor.execute(() -> {
+                    try {
+                        if (!syncCoordinator.isGenerationCurrent(account, generation)) return;
+                        localStore.recordMessageRecall(account, conversation, recall);
+                        postSuccess(callback, null);
+                    } catch (Exception failure) {
+                        postFailure(callback, failure);
+                    }
+                });
+            }
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                if (syncCoordinator.isGenerationCurrent(account, generation)) postFailure(callback, failure);
+            }
+        });
+    }
+
     /** Observes encrypted local text packets that have not yet received a server ACK. */
     public LiveData<List<MessageOutboxEntity>> observeOutbox(String accountId, UUID conversationId) {
         return localStore.database().messageOutboxDao().observeConversation(
                 required(accountId, "accountId"), requiredId(conversationId, "conversationId"));
+    }
+
+    public LiveData<List<AttachmentUploadEntity>> observeAttachmentUploads(String account, UUID conversationId) {
+        return localStore.database().attachmentUploadDao().observeConversation(account, conversationId.toString());
+    }
+
+    public void recordAttachmentUpload(AttachmentUploadEntity row, Callback<Void> callback) {
+        long generation = syncCoordinator.generationForAccount(row.accountId);
+        databaseExecutor.execute(() -> {
+            try {
+                if (!syncCoordinator.isGenerationCurrent(row.accountId, generation)) {
+                    throw new IllegalStateException("Attachment upload belongs to an expired account session.");
+                }
+                localStore.database().attachmentUploadDao().insert(row);
+                postSuccess(callback, null);
+            } catch (Exception failure) {
+                postFailure(callback, failure);
+            }
+        });
+    }
+
+    public void acknowledgeAttachmentUpload(AttachmentUploadEntity row, Models.WireMessage message, Callback<Void> callback) {
+        long generation = syncCoordinator.generationForAccount(row.accountId);
+        databaseExecutor.execute(() -> {
+            try {
+                if (!syncCoordinator.isGenerationCurrent(row.accountId, generation)) return;
+                localStore.acknowledgeOutboxMessage(row.accountId, row.conversationId, row.clientMessageId, message);
+                postSuccess(callback, null);
+            } catch (Exception failure) {
+                postFailure(callback, failure);
+            }
+        });
     }
 
     /** Persists ciphertext before the composer can be cleared or a network request is attempted. */
@@ -297,6 +409,33 @@ public final class ChatRepository implements AutoCloseable {
         String account = required(accountId, "accountId");
         return Transformations.map(
                 localStore.database().friendshipDao().observeFriends(account), ChatRepository::toFriends);
+    }
+
+    public void removeFriend(String accountId, UUID friendId, Callback<Void> callback) {
+        String account = required(accountId, "accountId");
+        String friend = requiredId(friendId, "friendId");
+        long generation = syncCoordinator.generationForAccount(account);
+        api.removeFriend(friendId, account, new ApiClient.Callback<>() {
+            @Override public void onSuccess(Void ignored) {
+                if (!syncCoordinator.isGenerationCurrent(account, generation)) return;
+                syncCoordinator.nextFriendshipSnapshotVersion(account);
+                databaseExecutor.execute(() -> {
+                    try {
+                        if (!syncCoordinator.isGenerationCurrent(account, generation)) return;
+                        localStore.database().friendshipDao().deleteAccepted(account, friend);
+                        postSuccess(callback, null);
+                    } catch (Exception failure) {
+                        postFailure(callback, failure);
+                    } finally {
+                        if (syncCoordinator.isGenerationCurrent(account, generation)) syncFriendships(account, null);
+                    }
+                });
+            }
+
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                if (syncCoordinator.isGenerationCurrent(account, generation)) postFailure(callback, failure);
+            }
+        });
     }
 
     public LiveData<List<Models.Friend>> observeIncomingFriendRequests(String accountId) {
@@ -481,6 +620,14 @@ public final class ChatRepository implements AutoCloseable {
         if (event == null || event.type == null) return;
         if ("friendship.changed".equals(event.type)) {
             syncFriendships(accountId, null);
+        } else if ("conversation.settings.changed".equals(event.type)) {
+            syncConversations(accountId, null);
+        } else if ("message.recalled".equals(event.type) && event.conversationId != null) {
+            try {
+                syncCoordinator.syncMessageRecalls(required(accountId, "accountId"), UUID.fromString(event.conversationId));
+            } catch (IllegalArgumentException ignored) {
+                // Reconnect still reconciles through the persisted recall cursor.
+            }
         } else if ("message.created".equals(event.type) && event.conversationId != null) {
             try {
                 UUID conversationId = UUID.fromString(event.conversationId);
@@ -546,7 +693,8 @@ public final class ChatRepository implements AutoCloseable {
         ArrayList<Models.Conversation> conversations = new ArrayList<>(rows.size());
         for (ConversationEntity row : rows) {
             MessageEntity latest = latestMessages.get(row.conversationId);
-            if (latest != null && latest.sequenceNumber != row.latestSequence) latest = null;
+            if (latest != null && (latest.sequenceNumber != row.latestSequence
+                    || row.settings().hidesSequence(latest.sequenceNumber))) latest = null;
             conversations.add(row.toConversation(latest == null ? null : latest.toWireMessage()));
         }
         output.setValue(conversations);

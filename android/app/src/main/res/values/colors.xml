@@ -17,5 +17,6 @@
     <color name="chat_toolbar_hint">#F3F9FF</color>
     <color name="chat_search_hint">#727A74</color>
     <color name="chat_accent">@color/primary</color>
+    <color name="chat_reply_highlight">#1B5FCC</color>
     <color name="chat_divider">#E6E9E7</color>
 </resources>

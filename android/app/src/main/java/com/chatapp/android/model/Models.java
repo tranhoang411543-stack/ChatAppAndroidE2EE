@@ -182,6 +182,14 @@ public final class Models {
         }
     }
 
+    public record ConversationSettings(boolean notificationsMuted, Long clearedThroughSequence, long version) {
+        public static final ConversationSettings DEFAULT = new ConversationSettings(false, null, 0);
+
+        public boolean hidesSequence(long sequence) {
+            return clearedThroughSequence != null && sequence <= clearedThroughSequence;
+        }
+    }
+
     public static final class Conversation {
         public final UUID id;
         public final String type;
@@ -196,6 +204,7 @@ public final class Models {
         public final Map<UUID, String> memberDisplayNames;
         public final long latestSequence;
         public final WireMessage latestMessage;
+        public final ConversationSettings settings;
 
         public Conversation(
                 UUID id,
@@ -245,6 +254,26 @@ public final class Models {
                 long latestSequence,
                 WireMessage latestMessage,
                 String groupAvatarId) {
+            this(id, type, title, ownerUserId, keyId, status, keyReady, keySetupRequired,
+                    memberUserIds, memberDisplayNames, latestSequence, latestMessage, groupAvatarId,
+                    ConversationSettings.DEFAULT);
+        }
+
+        public Conversation(
+                UUID id,
+                String type,
+                String title,
+                UUID ownerUserId,
+                UUID keyId,
+                String status,
+                boolean keyReady,
+                boolean keySetupRequired,
+                List<UUID> memberUserIds,
+                Map<UUID, String> memberDisplayNames,
+                long latestSequence,
+                WireMessage latestMessage,
+                String groupAvatarId,
+                ConversationSettings settings) {
             this.id = id;
             this.type = type;
             this.title = title;
@@ -258,6 +287,7 @@ public final class Models {
             this.memberDisplayNames = Map.copyOf(memberDisplayNames);
             this.latestSequence = latestSequence;
             this.latestMessage = latestMessage;
+            this.settings = settings;
         }
 
         public String displayName() {
@@ -464,6 +494,10 @@ public final class Models {
         public final String ciphertext;
         public final String createdAt;
         public final List<UUID> attachmentIds;
+        public final String contextNonce;
+        public final String contextCiphertext;
+        public final String recalledAt;
+        public final CallHistory callHistory;
 
         public WireMessage(
                 UUID id,
@@ -478,6 +512,29 @@ public final class Models {
                 String ciphertext,
                 String createdAt,
                 List<UUID> attachmentIds) {
+            this(id, clientMessageId, senderDeviceId, senderUserId, sequenceNumber, keyId, packetKind, nonce,
+                    ciphertext, createdAt, attachmentIds, null, null);
+        }
+
+        public WireMessage(UUID id, UUID clientMessageId, UUID senderDeviceId, UUID senderUserId,
+                long sequenceNumber, UUID keyId, String packetKind, String nonce, String ciphertext,
+                String createdAt, List<UUID> attachmentIds, String contextNonce, String contextCiphertext) {
+            this(id, clientMessageId, senderDeviceId, senderUserId, sequenceNumber, keyId, packetKind, nonce,
+                    ciphertext, createdAt, attachmentIds, contextNonce, contextCiphertext, null);
+        }
+
+        public WireMessage(UUID id, UUID clientMessageId, UUID senderDeviceId, UUID senderUserId,
+                long sequenceNumber, UUID keyId, String packetKind, String nonce, String ciphertext,
+                String createdAt, List<UUID> attachmentIds, String contextNonce, String contextCiphertext,
+                String recalledAt) {
+            this(id, clientMessageId, senderDeviceId, senderUserId, sequenceNumber, keyId, packetKind, nonce,
+                    ciphertext, createdAt, attachmentIds, contextNonce, contextCiphertext, recalledAt, null);
+        }
+
+        private WireMessage(UUID id, UUID clientMessageId, UUID senderDeviceId, UUID senderUserId,
+                long sequenceNumber, UUID keyId, String packetKind, String nonce, String ciphertext,
+                String createdAt, List<UUID> attachmentIds, String contextNonce, String contextCiphertext,
+                String recalledAt, CallHistory callHistory) {
             this.id = id;
             this.clientMessageId = clientMessageId;
             this.senderDeviceId = senderDeviceId;
@@ -490,8 +547,46 @@ public final class Models {
             this.ciphertext = ciphertext;
             this.createdAt = createdAt;
             this.attachmentIds = List.copyOf(attachmentIds);
+            this.contextNonce = contextNonce;
+            this.contextCiphertext = contextCiphertext;
+            this.recalledAt = recalledAt;
+            this.callHistory = callHistory;
+        }
+
+        public static WireMessage fromCallHistory(UUID id, UUID senderDeviceId, UUID senderUserId,
+                long sequenceNumber, String createdAt, CallHistory history) {
+            return new WireMessage(id, id, senderDeviceId, senderUserId, sequenceNumber, null, "CALL_HISTORY", "", "",
+                    createdAt, List.of(), null, null, null, history);
+        }
+
+        public boolean isRecalled() { return recalledAt != null; }
+
+        public WireMessage recalled(String at) {
+            return new WireMessage(id, clientMessageId, senderDeviceId, senderUserId, sequenceNumber, keyId,
+                    packetKind, nonce, "", createdAt, List.of(), null, null, at);
         }
     }
+
+    public record MessageRecall(UUID messageId, String recalledAt, long sequence) {}
+
+    public record MessageReaction(UUID messageId, UUID userId, UUID senderDeviceId, UUID clientMessageId,
+            UUID keyId, String nonce, String ciphertext, long revision, boolean additive) {}
+
+    public record MessageReactionPage(List<MessageReaction> reactions, long nextAfter) {}
+
+    public enum CallMedia { AUDIO, VIDEO }
+
+    public enum CallState { RINGING, ACTIVE, DECLINED, ENDED, EXPIRED }
+
+    public enum CallOutcome { COMPLETED, CANCELLED, DECLINED, MISSED, FAILED, BUSY }
+
+    public record CallHistory(CallMedia media, CallOutcome outcome, int durationSeconds) { }
+
+    public record DirectCall(UUID id, UUID conversationId, UUID keyId, UUID callerUserId, UUID calleeUserId,
+            UUID callerDeviceId, UUID calleeDeviceId, String callerName, CallMedia media, CallState state,
+            String offer, String answer, boolean recipientBusy) {}
+
+    public record CallIceServer(List<String> urls, String username, String credential) {}
 
     /** Metadata for a push that FCM accepted but this device has not acknowledged as processed. */
     public static final class PushDelivery {
@@ -527,8 +622,32 @@ public final class Models {
         }
     }
 
+    public record VideoPoster(String jpeg, long durationMs) { }
+
     public record AttachmentReference(UUID attachmentId, UUID keyId, UUID senderDeviceId,
-            String name, String mimeType, long originalSize, int chunkCount, String ciphertextSha256) {}
+            String name, String mimeType, long originalSize, int chunkCount, String ciphertextSha256,
+            List<String> chunkSha256, VideoPoster videoPoster) {
+        public AttachmentReference(UUID attachmentId, UUID keyId, UUID senderDeviceId,
+                String name, String mimeType, long originalSize, int chunkCount, String ciphertextSha256) {
+            this(attachmentId, keyId, senderDeviceId, name, mimeType, originalSize, chunkCount, ciphertextSha256, List.of());
+        }
+
+        public AttachmentReference(UUID attachmentId, UUID keyId, UUID senderDeviceId,
+                String name, String mimeType, long originalSize, int chunkCount, String ciphertextSha256,
+                List<String> chunkSha256) {
+            this(attachmentId, keyId, senderDeviceId, name, mimeType, originalSize, chunkCount,
+                    ciphertextSha256, chunkSha256, null);
+        }
+
+        public AttachmentReference {
+            chunkSha256 = List.copyOf(chunkSha256);
+        }
+
+        public AttachmentReference withChunkSha256(List<String> hashes) {
+            return new AttachmentReference(attachmentId, keyId, senderDeviceId, name, mimeType,
+                    originalSize, chunkCount, ciphertextSha256, hashes, videoPoster);
+        }
+    }
 
     public static final class AttachmentManifest {
         public final UUID id;

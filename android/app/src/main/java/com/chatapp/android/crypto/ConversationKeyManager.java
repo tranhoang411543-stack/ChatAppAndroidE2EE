@@ -146,16 +146,35 @@ public final class ConversationKeyManager {
 
     public void prepareSend(Models.Conversation conversation, UUID userId, DeviceIdentityManager.DeviceIdentity identity,
             boolean attachment, ApiClient.Callback<PreparedSend> callback) {
+        prepareSend(conversation, userId, identity, attachment, false, callback);
+    }
+
+    public void prepareSend(Models.Conversation conversation, UUID userId, DeviceIdentityManager.DeviceIdentity identity,
+            boolean attachment, boolean withContext, ApiClient.Callback<PreparedSend> callback) {
         prepareSend(conversation, userId, identity, UUID.randomUUID(), attachment ? UUID.randomUUID() : null,
-                true, callback);
+                null, false, withContext, true, callback);
+    }
+
+    public void prepareAttachmentUpload(Models.Conversation conversation, UUID userId,
+            DeviceIdentityManager.DeviceIdentity identity, UUID messageId, UUID attachmentId,
+            ApiClient.Callback<PreparedSend> callback) {
+        prepareSend(conversation, userId, identity, messageId, attachmentId, null, true, false, true, callback);
+    }
+
+    public void prepareReaction(Models.Conversation conversation, UUID userId,
+            DeviceIdentityManager.DeviceIdentity identity, UUID targetMessageId, ApiClient.Callback<PreparedSend> callback) {
+        prepareSend(conversation, userId, identity, UUID.randomUUID(), null, targetMessageId,
+                false, false, true, callback);
     }
 
     private void prepareSend(Models.Conversation conversation, UUID userId, DeviceIdentityManager.DeviceIdentity identity,
-            UUID messageId, UUID attachmentId, boolean retry, ApiClient.Callback<PreparedSend> callback) {
+            UUID messageId, UUID attachmentId, UUID targetMessageId, boolean chunkedAttachment, boolean withContext, boolean retry,
+            ApiClient.Callback<PreparedSend> callback) {
         ensureCurrent(conversation, userId, identity, new ApiClient.Callback<>() {
             @Override public void onSuccess(WriteKey key) {
-                List<String> nonces = MessageCrypto.newNonces(attachmentId == null ? 1 : AttachmentCrypto.MAX_CHUNK_COUNT + 1);
-                api.reserveChatNonces(conversation.id, key.keyId(), messageId, attachmentId,
+                int payloadNonceCount = attachmentId == null ? 1 : AttachmentCrypto.LEGACY_CHUNK_COUNT + 1;
+                List<String> nonces = MessageCrypto.newNonces(chunkedAttachment ? 2 : payloadNonceCount + (withContext ? 1 : 0));
+                api.reserveChatNonces(conversation.id, key.keyId(), messageId, attachmentId, targetMessageId, chunkedAttachment,
                         nonces, userId.toString(), new ApiClient.Callback<>() {
                     @Override public void onSuccess(UUID reservationId) {
                         if (!isCurrent(userId, identity)) {
@@ -168,7 +187,8 @@ public final class ConversationKeyManager {
                     @Override public void onFailure(ApiClient.ApiFailure failure) {
                         key.close();
                         if (retry && ("CHAT_KEY_CHANGED".equals(failure.code()) || "CHAT_NONCE_REUSED".equals(failure.code()))) {
-                            prepareSend(conversation, userId, identity, messageId, attachmentId, false, callback);
+                            prepareSend(conversation, userId, identity, messageId, attachmentId, targetMessageId,
+                                    chunkedAttachment, withContext, false, callback);
                         } else callback.onFailure(failure);
                     }
                 });

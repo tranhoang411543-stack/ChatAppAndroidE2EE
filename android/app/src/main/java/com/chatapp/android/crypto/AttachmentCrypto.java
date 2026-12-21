@@ -10,14 +10,14 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
-import java.util.Locale;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Encrypts a selected local file into bounded ciphertext chunks before any upload starts.
@@ -26,13 +26,19 @@ import java.util.UUID;
  */
 public final class AttachmentCrypto {
     public static final int MAX_CIPHERTEXT_CHUNK_BYTES = 1_048_576;
-    public static final int MAX_CIPHERTEXT_ATTACHMENT_BYTES = 25 * 1_024 * 1_024;
-    public static final int MAX_CHUNK_COUNT = 25;
+    public static final int LEGACY_CHUNK_COUNT = 25;
+    public static final int MAX_VIDEO_CHUNK_HASHES = 4096;
     private static final int GCM_TAG_BYTES = 16;
-    private static final int PLAINTEXT_CHUNK_BYTES =
+    public static final int PLAINTEXT_CHUNK_BYTES =
             MAX_CIPHERTEXT_CHUNK_BYTES - MessageCrypto.GCM_NONCE_BYTES - GCM_TAG_BYTES;
+    private static final AtomicBoolean sweptInterruptedUploads = new AtomicBoolean();
 
     private AttachmentCrypto() {
+    }
+
+    @FunctionalInterface
+    public interface ChunkNonces {
+        String get(int index) throws IOException;
     }
 
     public static PreparedAttachment encrypt(
@@ -41,69 +47,89 @@ public final class AttachmentCrypto {
             UUID conversationId, UUID keyId, UUID senderDeviceId,
             UUID attachmentId, List<String> nonces, byte[] conversationKey)
             throws IOException, GeneralSecurityException {
-        if (nonces.size() != MAX_CHUNK_COUNT + 1) throw new GeneralSecurityException("Missing reserved nonces.");
+        return encrypt(context, source, null, null, conversationId, keyId, senderDeviceId,
+                attachmentId, nonces, conversationKey);
+    }
+
+    public static PreparedAttachment encrypt(Context context, Uri source, String name, String mimeType,
+            UUID conversationId, UUID keyId, UUID senderDeviceId, UUID attachmentId,
+            List<String> nonces, byte[] conversationKey) throws IOException, GeneralSecurityException {
+        if (nonces.size() != LEGACY_CHUNK_COUNT + 1 && nonces.size() != LEGACY_CHUNK_COUNT + 2) {
+            throw new GeneralSecurityException("Invalid attachment nonce reservation.");
+        }
+        return encryptChunked(context, source, name, mimeType, conversationId, keyId, senderDeviceId, attachmentId, index -> {
+            if (index >= LEGACY_CHUNK_COUNT) throw new IOException("The legacy attachment exceeds its reserved chunk count.");
+            return nonces.get(index + 1);
+        }, conversationKey);
+    }
+
+    public static PreparedAttachment encryptChunked(Context context, Uri source, String name, String mimeType,
+            UUID conversationId, UUID keyId, UUID senderDeviceId, UUID attachmentId,
+            ChunkNonces nonces, byte[] conversationKey) throws IOException, GeneralSecurityException {
+        ContentResolver resolver = context.getContentResolver();
+        PreparedAttachment prepared = null;
+        try (InputStream input = resolver.openInputStream(source)) {
+            if (input == null) throw new IOException("Unable to read the selected file.");
+            prepared = encryptChunked(context, input, name == null ? displayName(resolver, source) : name,
+                    mimeType == null ? safeMimeType(resolver, source) : mimeType, conversationId, keyId,
+                    senderDeviceId, attachmentId, nonces, conversationKey);
+            return prepared;
+        } catch (IOException | GeneralSecurityException | RuntimeException failure) {
+            if (prepared != null) prepared.discardCiphertext();
+            throw failure;
+        }
+    }
+
+    public static PreparedAttachment encryptChunked(Context context, InputStream input, String name, String mimeType,
+            UUID conversationId, UUID keyId, UUID senderDeviceId, UUID attachmentId,
+            ChunkNonces nonces, byte[] conversationKey) throws IOException, GeneralSecurityException {
         File directory = new File(new File(context.getCacheDir(), "chat-attachment-upload"), attachmentId.toString());
         if (!directory.mkdirs() && !directory.isDirectory()) {
             throw new IOException("Unable to create private encrypted upload storage.");
         }
         try {
-            List<File> chunks = new ArrayList<>();
+            int chunkCount = 0;
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             long totalCiphertextBytes = 0;
             long originalBytes = 0;
-            try (InputStream sourceStream = context.getContentResolver().openInputStream(source)) {
-                if (sourceStream == null) {
-                    throw new IOException("Unable to read the selected file.");
+            for (int index = 0; ; index++) {
+                byte[] plaintext = readChunk(input, PLAINTEXT_CHUNK_BYTES);
+                if (plaintext.length == 0) {
+                    break;
                 }
-                for (int index = 0; ; index++) {
-                    byte[] plaintext = readChunk(sourceStream, PLAINTEXT_CHUNK_BYTES);
-                    if (plaintext.length == 0) {
-                        break;
-                    }
-                    if (index >= MAX_CHUNK_COUNT) {
-                        throw new IOException("Tệp vượt quá giới hạn 25 MiB của bản demo local.");
-                    }
-                    byte[] nonce = Base64Url.decode(nonces.get(index + 1));
-                    byte[] encrypted = MessageCrypto.aesGcmEncrypt(
-                            conversationKey,
-                            nonce,
-                            MessageCrypto.fileChunkAad(conversationId, keyId, senderDeviceId, attachmentId, index),
-                            plaintext);
+                try {
+                    byte[] nonce = Base64Url.decode(nonces.get(index));
+                    byte[] encrypted = MessageCrypto.aesGcmEncrypt(conversationKey, nonce,
+                            MessageCrypto.fileChunkAad(conversationId, keyId, senderDeviceId, attachmentId, index), plaintext);
                     byte[] wireChunk = concatenate(nonce, encrypted);
-                    try {
-                        if (wireChunk.length > MAX_CIPHERTEXT_CHUNK_BYTES
-                                || totalCiphertextBytes + wireChunk.length > MAX_CIPHERTEXT_ATTACHMENT_BYTES) {
-                            throw new IOException("Tệp vượt quá giới hạn 25 MiB của bản demo local.");
-                        }
-                        File chunkFile = new File(directory, String.format(Locale.ROOT, "%03d.bin", index));
-                        try (FileOutputStream output = new FileOutputStream(chunkFile)) {
-                            output.write(wireChunk);
-                            output.getFD().sync();
-                        }
-                        chunks.add(chunkFile);
+                    try (FileOutputStream output = new FileOutputStream(chunkFile(directory, index))) {
+                        output.write(wireChunk);
+                        output.getFD().sync();
                         digest.update(wireChunk);
+                        chunkCount++;
                         totalCiphertextBytes += wireChunk.length;
                         originalBytes += plaintext.length;
                     } finally {
-                        Arrays.fill(plaintext, (byte) 0);
                         Arrays.fill(encrypted, (byte) 0);
                         Arrays.fill(wireChunk, (byte) 0);
                     }
+                } finally {
+                    Arrays.fill(plaintext, (byte) 0);
                 }
             }
-            if (chunks.isEmpty()) {
+            if (chunkCount == 0) {
                 throw new IOException("Không gửi được tệp rỗng.");
             }
             return new PreparedAttachment(
                     attachmentId,
                     totalCiphertextBytes,
-                    chunks,
+                    chunkCount,
                     Base64Url.encode(digest.digest()),
-                    displayName(context.getContentResolver(), source),
-                    safeMimeType(context.getContentResolver(), source),
+                    name,
+                    mimeType,
                     originalBytes,
                     directory);
-        } catch (IOException | GeneralSecurityException exception) {
+        } catch (IOException | GeneralSecurityException | RuntimeException exception) {
             deletePreparedDirectory(directory);
             throw exception;
         }
@@ -135,6 +161,7 @@ public final class AttachmentCrypto {
         byte[] buffer = new byte[maxSize];
         int offset = 0;
         while (offset < buffer.length) {
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("Attachment upload was interrupted.");
             int read = input.read(buffer, offset, buffer.length - offset);
             if (read == -1) {
                 break;
@@ -186,10 +213,24 @@ public final class AttachmentCrypto {
         directory.delete();
     }
 
+    private static File chunkFile(File directory, int index) {
+        return new File(directory, index + ".bin");
+    }
+
+    public static void discardInterruptedUploads(Context context) {
+        if (!sweptInterruptedUploads.compareAndSet(false, true)) return;
+        File root = new File(context.getCacheDir(), "chat-attachment-upload");
+        File[] directories = root.listFiles();
+        if (directories == null) return;
+        for (File directory : directories) {
+            if (directory.isDirectory() && directory.getName().matches("[0-9a-f-]{36}")) deletePreparedDirectory(directory);
+        }
+    }
+
     public static final class PreparedAttachment {
         private final UUID attachmentId;
         private final long ciphertextSize;
-        private final List<File> chunkFiles;
+        private final int chunkCount;
         private final String ciphertextSha256;
         private final String displayName;
         private final String mimeType;
@@ -199,7 +240,7 @@ public final class AttachmentCrypto {
         private PreparedAttachment(
                 UUID attachmentId,
                 long ciphertextSize,
-                List<File> chunkFiles,
+                int chunkCount,
                 String ciphertextSha256,
                 String displayName,
                 String mimeType,
@@ -207,7 +248,7 @@ public final class AttachmentCrypto {
                 File directory) {
             this.attachmentId = attachmentId;
             this.ciphertextSize = ciphertextSize;
-            this.chunkFiles = List.copyOf(chunkFiles);
+            this.chunkCount = chunkCount;
             this.ciphertextSha256 = ciphertextSha256;
             this.displayName = displayName;
             this.mimeType = mimeType;
@@ -224,7 +265,7 @@ public final class AttachmentCrypto {
         }
 
         public int chunkCount() {
-            return chunkFiles.size();
+            return chunkCount;
         }
 
         public String ciphertextSha256() {
@@ -244,10 +285,10 @@ public final class AttachmentCrypto {
         }
 
         public byte[] readChunk(int index) throws IOException {
-            if (index < 0 || index >= chunkFiles.size()) {
+            if (index < 0 || index >= chunkCount) {
                 throw new IOException("Attachment chunk index is invalid.");
             }
-            File file = chunkFiles.get(index);
+            File file = chunkFile(directory, index);
             long length = file.length();
             if (length < 1 || length > MAX_CIPHERTEXT_CHUNK_BYTES) {
                 throw new IOException("Attachment chunk was missing or invalid.");

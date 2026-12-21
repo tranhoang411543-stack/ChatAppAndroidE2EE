@@ -35,6 +35,8 @@ final class SyncCoordinator {
     private final Map<String, List<ChatRepository.Callback<Void>>> friendshipSyncWaiters = new LinkedHashMap<>();
     private final Map<String, Long> accountSyncGenerations = new LinkedHashMap<>();
     private final Map<String, Long> conversationSyncGenerations = new LinkedHashMap<>();
+    private final Map<String, Long> recallSyncGenerations = new LinkedHashMap<>();
+    private final Set<String> recallSyncNeedsAnotherPass = new HashSet<>();
     private final Map<String, Long> historyGenerations = new LinkedHashMap<>();
     private final Map<String, Long> friendshipSyncGenerations = new LinkedHashMap<>();
     private final Map<String, Long> lastSnapshotRefreshMillis = new LinkedHashMap<>();
@@ -107,7 +109,7 @@ final class SyncCoordinator {
                     completedPreviews, totalPreviews, progress, callback);
             return;
         }
-        api.latestMessages(expected.conversationId, 1, new ApiClient.Callback<>() {
+        api.latestEncryptedMessages(expected.conversationId, 1, new ApiClient.Callback<>() {
             @Override public void onSuccess(List<Models.WireMessage> page) {
                 List<Models.WireMessage> latest = page == null ? List.of() : List.copyOf(page);
                 if (latest.isEmpty()) {
@@ -184,8 +186,70 @@ final class SyncCoordinator {
             complete(callback, exception);
             return;
         }
-        mainHandler.post(() -> syncConversationOnMain(
-                account, conversation, generationForAccount(account), callback));
+        mainHandler.post(() -> {
+            long generation = generationForAccount(account);
+            syncRecallsOnMain(account, conversation, generation);
+            syncConversationOnMain(account, conversation, generation, callback);
+        });
+    }
+
+    void syncMessageRecalls(String account, UUID conversationId) {
+        mainHandler.post(() -> syncRecallsOnMain(account, conversationId.toString(), generationForAccount(account)));
+    }
+
+    private void syncRecallsOnMain(String account, String conversation, long generation) {
+        if (!isGenerationCurrent(account, generation)) return;
+        String scope = key(account, conversation);
+        if (recallSyncGenerations.getOrDefault(scope, -1L) == generation) {
+            recallSyncNeedsAnotherPass.add(scope);
+            return;
+        }
+        recallSyncGenerations.put(scope, generation);
+        databaseExecutor.execute(() -> {
+            try {
+                if (!isGenerationCurrent(account, generation)) return;
+                long cursor = localStore.database().messageRecallDao().cursor(account, conversation);
+                mainHandler.post(() -> fetchRecallPage(account, conversation, generation, cursor));
+            } catch (Exception failure) {
+                mainHandler.post(() -> finishRecallSync(account, conversation, generation));
+            }
+        });
+    }
+
+    private void fetchRecallPage(String account, String conversation, long generation, long cursor) {
+        if (!isGenerationCurrent(account, generation)) return;
+        api.messageRecallsAfter(UUID.fromString(conversation), cursor, account, new ApiClient.Callback<>() {
+            @Override public void onSuccess(List<Models.MessageRecall> page) {
+                if (!isGenerationCurrent(account, generation)) return;
+                if (page == null || page.isEmpty() || page.get(page.size() - 1).sequence() <= cursor) {
+                    finishRecallSync(account, conversation, generation);
+                    return;
+                }
+                long next = page.get(page.size() - 1).sequence();
+                databaseExecutor.execute(() -> {
+                    try {
+                        if (!isGenerationCurrent(account, generation)) return;
+                        localStore.persistRecallPage(account, conversation, page);
+                        mainHandler.post(() -> {
+                            if (page.size() >= DELTA_PAGE_SIZE) fetchRecallPage(account, conversation, generation, next);
+                            else finishRecallSync(account, conversation, generation);
+                        });
+                    } catch (Exception failure) {
+                        mainHandler.post(() -> finishRecallSync(account, conversation, generation));
+                    }
+                });
+            }
+            @Override public void onFailure(ApiClient.ApiFailure failure) {
+                finishRecallSync(account, conversation, generation);
+            }
+        });
+    }
+
+    private void finishRecallSync(String account, String conversation, long generation) {
+        String scope = key(account, conversation);
+        if (recallSyncGenerations.getOrDefault(scope, -1L) != generation) return;
+        recallSyncGenerations.remove(scope);
+        if (recallSyncNeedsAnotherPass.remove(scope)) syncRecallsOnMain(account, conversation, generation);
     }
 
     void loadLatestMessages(
@@ -239,9 +303,10 @@ final class SyncCoordinator {
                     databaseExecutor.execute(() -> {
                         try {
                             if (!isGenerationCurrent(account, generation)) return;
-                            localStore.persistHistoryPage(account, conversation, safePage, complete, nowIso());
+                            List<Models.WireMessage> visible =
+                                    localStore.persistHistoryPage(account, conversation, safePage, complete, nowIso());
                             ChatRepository.HistoryPage result = new ChatRepository.HistoryPage(
-                                    safePage, safePage.size() >= HISTORY_PAGE_SIZE, complete, false, null);
+                                    visible, visible.size() >= HISTORY_PAGE_SIZE, complete, false, null);
                             mainHandler.post(() -> finishHistory(requestKey, generation, result, null));
                         } catch (Exception exception) {
                             mainHandler.post(() -> finishHistory(requestKey, generation, null, exception));
@@ -563,8 +628,8 @@ final class SyncCoordinator {
                 long cursor = state == null ? 0 : state.lastSyncedSequence;
                 mainHandler.post(() -> {
                     if (!isGenerationCurrent(account, generation)) return;
-                    if (cursor <= 0) requestLatestPage(account, conversation, key, generation);
-                    else fetchDeltaPage(account, conversation, key, generation, cursor);
+                    if (cursor == 0) requestLatestPage(account, conversation, key, generation);
+                    else fetchDeltaPage(account, conversation, key, generation, Math.max(0, cursor));
                 });
             } catch (Exception exception) {
                 mainHandler.post(() -> finishConversation(key, generation, exception));
@@ -663,6 +728,8 @@ final class SyncCoordinator {
             friendshipSyncNeedsAnotherPass.remove(account);
             lastSnapshotRefreshMillis.remove(account);
             String prefix = account + ":";
+            recallSyncGenerations.keySet().removeIf(key -> key.startsWith(prefix));
+            recallSyncNeedsAnotherPass.removeIf(key -> key.startsWith(prefix));
             for (String key : new ArrayList<>(conversationSyncWaiters.keySet())) {
                 if (key.startsWith(prefix)) {
                     conversationSyncWaiters.remove(key);
@@ -705,7 +772,7 @@ final class SyncCoordinator {
         return nextSnapshotVersion(conversationSnapshotVersions, accountId);
     }
 
-    private long nextFriendshipSnapshotVersion(String accountId) {
+    long nextFriendshipSnapshotVersion(String accountId) {
         return nextSnapshotVersion(friendshipSnapshotVersions, accountId);
     }
 

@@ -32,6 +32,8 @@ public final class MessageOutboxEntity {
     @NonNull public String packetKind = "TEXT";
     @NonNull public String nonce = "";
     @NonNull public String ciphertext = "";
+    public String contextNonce;
+    public String contextCiphertext;
     @NonNull public String createdAt = "";
     @NonNull public String state = PENDING;
     public String failureCode;
@@ -62,6 +64,8 @@ public final class MessageOutboxEntity {
         row.packetKind = packet.packetKind();
         row.nonce = required(packet.nonce(), "nonce");
         row.ciphertext = required(packet.ciphertext(), "ciphertext");
+        row.contextNonce = packet.contextNonce();
+        row.contextCiphertext = packet.contextCiphertext();
         row.createdAt = required(createdAt, "createdAt");
         return row;
     }
@@ -69,7 +73,7 @@ public final class MessageOutboxEntity {
     public MessageCrypto.EncryptedPacket toPacket() {
         return new MessageCrypto.EncryptedPacket(
                 UUID.fromString(clientMessageId), UUID.fromString(keyId),
-                packetKind, nonce, ciphertext);
+                packetKind, nonce, ciphertext, contextNonce, contextCiphertext);
     }
 
     /** Creates an in-memory-only timeline item. It is never inserted into the server-message table. */
@@ -78,7 +82,7 @@ public final class MessageOutboxEntity {
         return new Models.WireMessage(
                 id, id, UUID.fromString(senderDeviceId), UUID.fromString(senderUserId),
                 0, UUID.fromString(keyId), packetKind, nonce, ciphertext,
-                createdAt, List.of());
+                createdAt, List.of(), contextNonce, contextCiphertext);
     }
 
     private static String required(String value, String field) {

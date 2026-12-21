@@ -2,13 +2,18 @@ import {
   ArrayMaxSize,
   ArrayMinSize,
   IsArray,
+  IsBoolean,
   IsEnum,
   IsIn,
+  IsInt,
   IsNotEmpty,
   IsOptional,
   IsString,
   IsUUID,
+  Max,
   MaxLength,
+  Min,
+  ValidateIf,
   ValidateNested,
 } from "class-validator";
 import { Type } from "class-transformer";
@@ -23,12 +28,13 @@ import {
   Param,
   ParseUUIDPipe,
   Post,
+  Put,
   Query,
   Req,
   UseGuards,
 } from "@nestjs/common";
 import { Request } from "express";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { QueryResult, QueryResultRow } from "pg";
 import { DatabaseService } from "./database";
 import {
@@ -45,9 +51,10 @@ import { AuthGuard } from "./auth.service";
 import { RealtimeService } from "./realtime";
 import { PushNotificationService } from "./push-notifications";
 import {
-  directAccountBundles, encode, GROUP_ENVELOPE_FIELDS, groupEnvelopeFields, lockActiveChatDevice, lockWritableChat,
-  publicDeviceBundle, requireChatFields, requireChatNonce, requireGroupKeyCoverage,
-  ReserveChatNoncesDto, reserveChatNonces,
+  AppendAttachmentNoncesDto, appendAttachmentNonces, directAccountBundles, encode,
+  GROUP_ENVELOPE_FIELDS, groupEnvelopeFields, lockActiveChatDevice, lockWritableChat,
+  publicDeviceBundle, requireAttachmentNonceReservation, requireChatFields, requireChatNonce, requireGroupKeyCoverage,
+  requireReactionMessage, ReserveChatNoncesDto, reserveChatNonces,
 } from "./chat-keys";
 
 enum ConversationType {
@@ -89,6 +96,18 @@ export class CreateConversationDto {
   @ArrayMaxSize(MAX_GROUP_INVITEES)
   @IsUUID(undefined, { each: true })
   memberUserIds!: string[];
+}
+
+export class UpdateConversationSettingsDto {
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsBoolean()
+  notificationsMuted?: boolean;
+
+  @ValidateIf((_object, value) => value !== undefined)
+  @IsInt()
+  @Min(0)
+  @Max(Number.MAX_SAFE_INTEGER)
+  clearThroughSequence?: number;
 }
 
 export class RecipientEnvelopeDto {
@@ -136,7 +155,39 @@ export class SendMessageDto {
   @ArrayMaxSize(1)
   @IsUUID(undefined, { each: true })
   attachmentIds?: string[];
+
+  @IsOptional() @IsString() @MaxLength(16)
+  contextNonce?: string;
+
+  @IsOptional() @IsString() @MaxLength(10923)
+  contextCiphertext?: string;
 }
+
+export class MessageReactionDto {
+  @IsUUID("4") clientMessageId!: string;
+  @IsUUID("4") keyId!: string;
+  @IsString() @MaxLength(16) nonce!: string;
+  @IsString() @MaxLength(23) ciphertext!: string;
+}
+
+export class ListMessageReactionsDto {
+  @IsArray() @ArrayMinSize(1) @ArrayMaxSize(40)
+  @IsUUID("4", { each: true })
+  messageIds!: string[];
+}
+
+export class ListMessageReactionEventsDto extends ListMessageReactionsDto {
+  @IsOptional() @IsInt() @Min(0) @Max(Number.MAX_SAFE_INTEGER)
+  after?: number;
+}
+
+const REACTION_PACKET_COLUMNS = "message_id,user_id,sender_device_id,client_message_id,key_id,nonce,ciphertext,revision";
+const REACTION_READER_SCOPE =
+  "JOIN encrypted_messages m ON m.id=r.message_id " +
+  "JOIN conversation_members reader ON reader.conversation_id=m.conversation_id " +
+  "AND reader.user_id=$3 AND reader.member_status='ACTIVE' " +
+  "WHERE m.conversation_id=$1 AND m.recalled_at IS NULL AND m.id=ANY($2::uuid[])";
+const REACTION_EVENT_PAGE_SIZE = 200;
 
 export class CreateGroupKeyDto {
   @IsUUID("4")
@@ -170,6 +221,11 @@ interface QueryExecutor {
   ): Promise<QueryResult<T>>;
 }
 
+const READER_MEMBERSHIP_JOIN =
+  "JOIN conversation_members reader ON reader.conversation_id = message.conversation_id " +
+  "AND reader.user_id = $1 AND reader.member_status = 'ACTIVE' " +
+  "AND message.sequence_number > COALESCE(reader.cleared_through_sequence, 0) ";
+
 @Injectable()
 export class ConversationService {
   constructor(
@@ -201,8 +257,10 @@ export class ConversationService {
         const [low, high] = this.orderedPair(actor.userId, requested[0]);
         await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", ["direct:" + low + ":" + high]);
         const existing = await client.query<Row>(
-          "SELECT * FROM conversations WHERE direct_user_low_id = $1 AND direct_user_high_id = $2",
-          [low, high],
+          "SELECT c.*, m.notifications_muted, m.cleared_through_sequence, m.settings_version " +
+          "FROM conversations c JOIN conversation_members m ON m.conversation_id = c.id AND m.user_id = $3 " +
+          "WHERE c.direct_user_low_id = $1 AND c.direct_user_high_id = $2",
+          [low, high, actor.userId],
         );
         if (existing.rows[0]) return this.response(client, existing.rows[0]);
         const id = randomUUID();
@@ -235,9 +293,10 @@ export class ConversationService {
     });
   }
 
-  async list(actor: AuthenticatedActor): Promise<Array<Record<string, unknown>>> {
+  async list(actor: AuthenticatedActor, includeCalls = false): Promise<Array<Record<string, unknown>>> {
     const result = await this.db.query<Row>(
-      "SELECT c.* FROM conversations c JOIN conversation_members m ON m.conversation_id = c.id " +
+      "SELECT c.*, m.notifications_muted, m.cleared_through_sequence, m.settings_version " +
+      "FROM conversations c JOIN conversation_members m ON m.conversation_id = c.id " +
       "WHERE m.user_id = $1 AND m.member_status = 'ACTIVE' " +
       "AND (c.conversation_status = 'ACTIVE' OR " +
       "(c.conversation_type = 'GROUP' AND c.conversation_status = 'CLOSED')) " +
@@ -251,7 +310,7 @@ export class ConversationService {
       String(conversation.ownerUserId).toLowerCase() === actor.userId.toLowerCase() ||
       conversation.keyId != null);
     const latestMessages = await this.latestMessagePreviews(
-      actor, visibleConversations.map((conversation) => String(conversation.id)),
+      actor, visibleConversations.map((conversation) => String(conversation.id)), includeCalls,
     );
     for (const conversation of visibleConversations) {
       conversation.latestMessage = latestMessages.get(String(conversation.id)) ?? null;
@@ -262,13 +321,14 @@ export class ConversationService {
   private async latestMessagePreviews(
     actor: AuthenticatedActor,
     conversationIds: string[],
+    includeCalls: boolean,
   ): Promise<Map<string, Record<string, unknown>>> {
+    const source = includeCalls ? "conversation_timeline_entries" : "encrypted_messages";
     const latest = await this.db.query<Row>(
       "SELECT DISTINCT ON (message.conversation_id) message.*, sender.user_id AS sender_user_id " +
-      "FROM encrypted_messages message " +
+      "FROM " + source + " message " +
       "JOIN devices sender ON sender.id = message.sender_device_id " +
-      "JOIN conversation_members conversation_member ON conversation_member.conversation_id = message.conversation_id " +
-      "AND conversation_member.user_id = $1 AND conversation_member.member_status = 'ACTIVE' " +
+      READER_MEMBERSHIP_JOIN +
       "WHERE message.conversation_id = ANY($2::uuid[]) " +
       "ORDER BY message.conversation_id, message.sequence_number DESC",
       [actor.userId, conversationIds],
@@ -277,6 +337,40 @@ export class ConversationService {
 
     const packets = await this.serializeMessages(latest.rows);
     return new Map(latest.rows.map((row, index) => [String(row.conversation_id), packets[index]]));
+  }
+
+  async updateSettings(actor: AuthenticatedActor, conversationId: string, request: UpdateConversationSettingsDto) {
+    if (request.notificationsMuted === undefined && request.clearThroughSequence === undefined) {
+      throw badRequest("VALIDATION_FAILED", "Provide a conversation setting.");
+    }
+    const settings = await this.db.tx(async (client) => {
+      // Sending and clearing use the same conversation lock to order changes with new messages.
+      const conversation = await this.lockConversation(client, conversationId);
+      const through = request.clearThroughSequence === undefined ? null
+        : Math.min(request.clearThroughSequence, Number(conversation.next_sequence) - 1);
+      const { rows: [member] } = await client.query<Row>(
+        "UPDATE conversation_members SET notifications_muted = COALESCE($3, notifications_muted), " +
+        "cleared_through_sequence = GREATEST(cleared_through_sequence, $4::bigint), " +
+        "settings_version = settings_version + 1 " +
+        "WHERE conversation_id = $1 AND user_id = $2 AND member_status = 'ACTIVE' " +
+        "RETURNING notifications_muted, cleared_through_sequence, settings_version",
+        [conversationId, actor.userId, request.notificationsMuted ?? null, through],
+      );
+      if (!member) throw forbidden("CONVERSATION_ACCESS_DENIED");
+      if (request.notificationsMuted === true || through !== null) {
+        const allPending = request.notificationsMuted === true;
+        await client.query(
+          "UPDATE push_notification_outbox p SET delivery_status = 'DEVICE_PROCESSED', " +
+          "processed_at = COALESCE(p.processed_at, now()), lease_token = NULL, leased_until = NULL " +
+          "FROM encrypted_messages m WHERE m.id = p.message_id AND m.conversation_id = $1 AND p.user_id = $2 " +
+          "AND p.delivery_status <> 'DEVICE_PROCESSED' AND ($3::boolean OR m.sequence_number <= $4)",
+          [conversationId, actor.userId, allPending, through],
+        );
+      }
+      return this.settingsResponse(member);
+    });
+    this.realtime.publishConversationSettingsChanged(conversationId, actor.userId);
+    return settings;
   }
 
   async leaveGroup(actor: AuthenticatedActor, conversationId: string): Promise<void> {
@@ -503,6 +597,11 @@ export class ConversationService {
     return reservation;
   }
 
+  async appendAttachmentNonces(actor: AuthenticatedActor, conversationId: string, body: AppendAttachmentNoncesDto) {
+    const appended = await this.db.tx(client => appendAttachmentNonces(client, actor, conversationId, body));
+    if (!appended) throw conflict("CHAT_KEY_CHANGED", "Khóa cuộc trò chuyện đã thay đổi. Hãy gửi lại tệp.");
+  }
+
   async send(
     actor: AuthenticatedActor,
     conversationId: string,
@@ -517,6 +616,13 @@ export class ConversationService {
     const nonce = decodeExact(request.nonce, 12, "nonce");
     const ciphertext = decodeBase64Url(request.ciphertext, 262144, "ciphertext");
     if (ciphertext.length <= 16) throw badRequest("CHAT_CIPHERTEXT_INVALID", "Invalid encrypted packet.");
+    const contextNonce = request.contextNonce == null ? null : decodeExact(request.contextNonce, 12, "contextNonce");
+    const contextCiphertext = request.contextCiphertext == null ? null
+      : decodeBase64Url(request.contextCiphertext, 8192, "contextCiphertext");
+    if ((contextNonce === null) !== (contextCiphertext === null) ||
+        (contextCiphertext !== null && contextCiphertext.length <= 16)) {
+      throw badRequest("CHAT_CIPHERTEXT_INVALID", "Invalid encrypted message context.");
+    }
     const outcome = await this.db.tx(async (client) => {
       await lockActiveChatDevice(client, actor);
       const conversation = await lockWritableChat(client, actor, conversationId);
@@ -528,9 +634,16 @@ export class ConversationService {
         const linked = await client.query<{ attachment_id: string }>(
           "SELECT attachment_id FROM message_attachments WHERE message_id=$1", [existing.id],
         );
+        const sameContext = contextNonce && contextCiphertext
+          ? (existing.context_nonce as Buffer | null)?.equals(contextNonce) &&
+            (existing.context_ciphertext as Buffer | null)?.equals(contextCiphertext)
+          : existing.context_nonce === null;
+        const samePayload = existing.recalled_at
+          ? (existing.recalled_packet_digest as Buffer).equals(this.packetDigest(ciphertext, contextNonce, contextCiphertext))
+          : (existing.ciphertext as Buffer).equals(ciphertext) && sameContext;
         if (existing.conversation_id !== conversationId || existing.key_id !== keyId ||
             existing.packet_kind !== request.packetKind ||
-            !(existing.nonce as Buffer).equals(nonce) || !(existing.ciphertext as Buffer).equals(ciphertext) ||
+            !(existing.nonce as Buffer).equals(nonce) || !samePayload ||
             linked.rows.length !== attachmentIds.length || linked.rows[0]?.attachment_id !== attachmentIds[0]) {
           throw conflict("CLIENT_MESSAGE_ID_REUSED", "This message ID already identifies another packet.");
         }
@@ -540,17 +653,32 @@ export class ConversationService {
         throw conflict("CHAT_KEY_CHANGED", "Khóa cuộc trò chuyện đã thay đổi. Hãy gửi lại nội dung.");
       }
       await requireGroupKeyCoverage(client, conversation);
+      const attachmentId = attachmentIds[0] ?? null;
       let reservationId: string | null = null;
-      if (attachmentIds.length) {
+      let contextOrdinal = 1;
+      if (attachmentId !== null) {
         const { rows: [attachment] } = await client.query<Row>(
           "SELECT reservation_id FROM attachments WHERE id=$1 AND conversation_id=$2 AND uploader_device_id=$3 " +
           "AND key_id=$4 AND client_message_id=$5 AND attachment_status='READY'",
-          [attachmentIds[0], conversationId, actor.deviceId, keyId, clientMessageId],
+          [attachmentId, conversationId, actor.deviceId, keyId, clientMessageId],
         );
         if (!attachment) throw badRequest("ATTACHMENT_NOT_SENDABLE", "The attachment does not match this packet.");
         reservationId = String(attachment.reservation_id);
+        if (contextNonce) {
+          const reservation = await requireAttachmentNonceReservation(
+            client, actor, keyId, clientMessageId, attachmentId, reservationId,
+          );
+          if (reservation.contextOrdinal === null) {
+            throw conflict("CHAT_NONCE_NOT_RESERVED", "Lượt gửi đã hết hạn. Hãy gửi lại nội dung.");
+          }
+          contextOrdinal = reservation.contextOrdinal;
+        }
       }
-      await requireChatNonce(client, actor, keyId, nonce, clientMessageId, attachmentIds[0] ?? null, 0, reservationId);
+      await requireChatNonce(client, actor, keyId, nonce, clientMessageId, attachmentId, 0, reservationId);
+      if (contextNonce) {
+        await requireChatNonce(client, actor, keyId, contextNonce, clientMessageId, attachmentId,
+          contextOrdinal, reservationId);
+      }
       const memberResult = await client.query<{ user_id: string; display_name: string }>(
         "SELECT m.user_id,u.display_name FROM conversation_members m JOIN user_accounts u ON u.id=m.user_id " +
         "WHERE m.conversation_id=$1 AND m.member_status='ACTIVE'", [conversationId],
@@ -561,11 +689,12 @@ export class ConversationService {
       const sequence = Number(conversation.next_sequence);
       const now = new Date();
       await client.query("UPDATE conversations SET next_sequence=next_sequence+1,updated_at=$1 WHERE id=$2", [now, conversationId]);
-      await client.query(
+      const { rows: [message] } = await client.query<Row>(
         "INSERT INTO encrypted_messages(id,conversation_id,sender_device_id,client_message_id," +
-        "sequence_number,key_id,packet_kind,nonce,ciphertext,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+        "sequence_number,key_id,packet_kind,nonce,ciphertext,created_at,context_nonce,context_ciphertext) " +
+        "VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *",
         [messageId, conversationId, actor.deviceId, clientMessageId,
-          sequence, keyId, request.packetKind, nonce, ciphertext, now],
+          sequence, keyId, request.packetKind, nonce, ciphertext, now, contextNonce, contextCiphertext],
       );
       for (const attachmentId of attachmentIds) {
         await client.query(
@@ -591,20 +720,7 @@ export class ConversationService {
       };
       await this.pushNotifications.enqueueNewMessage(client, event);
       return {
-        response: {
-          id: messageId,
-          clientMessageId: request.clientMessageId.toLowerCase(),
-          senderDeviceId: actor.deviceId,
-          senderUserId: actor.userId,
-
-          sequenceNumber: sequence,
-          keyId,
-          packetKind: request.packetKind,
-          nonce: nonce.toString("base64url"),
-          ciphertext: ciphertext.toString("base64url"),
-          createdAt: now.toISOString(),
-          attachmentIds,
-        },
+        response: this.messageResponse(message, attachmentIds, actor.userId),
         event,
       };
     });
@@ -618,18 +734,200 @@ export class ConversationService {
     return outcome.response;
   }
 
+  async recall(actor: AuthenticatedActor, conversationId: string, messageId: string) {
+    const outcome = await this.db.tx(async (client) => {
+      await lockActiveChatDevice(client, actor);
+      const conversation = await lockWritableChat(client, actor, conversationId);
+      const { rows: [existing] } = await client.query<Row>(
+        "SELECT m.*,d.user_id AS sender_user_id FROM encrypted_messages m " +
+        "JOIN devices d ON d.id=m.sender_device_id WHERE m.id=$1 AND m.conversation_id=$2",
+        [messageId, conversationId],
+      );
+      if (!existing) throw notFound("MESSAGE_NOT_FOUND");
+      if (existing.sender_user_id !== actor.userId) throw forbidden("MESSAGE_RECALL_SENDER_REQUIRED");
+      if (existing.recalled_at) return { message: existing, users: [] };
+
+      const digest = this.packetDigest(existing.ciphertext as Buffer,
+        existing.context_nonce as Buffer | null, existing.context_ciphertext as Buffer | null);
+      const { rows: [message] } = await client.query<Row>(
+        "UPDATE encrypted_messages SET recalled_at=now(),recall_sequence=$2,recalled_packet_digest=$3," +
+        "ciphertext=decode('','hex'),context_nonce=NULL,context_ciphertext=NULL WHERE id=$1 RETURNING *",
+        [messageId, conversation.next_recall_sequence, digest],
+      );
+      await client.query("UPDATE conversations SET next_recall_sequence=next_recall_sequence+1 WHERE id=$1", [conversationId]);
+      await client.query("DELETE FROM message_reactions WHERE message_id=$1", [messageId]);
+      await client.query("DELETE FROM message_reaction_events WHERE message_id=$1", [messageId]);
+      await client.query(
+        "UPDATE push_notification_outbox SET delivery_status='DEVICE_PROCESSED',processed_at=COALESCE(processed_at,now())," +
+        "lease_token=NULL,leased_until=NULL WHERE message_id=$1 AND delivery_status<>'DEVICE_PROCESSED'", [messageId],
+      );
+      const { rows: members } = await client.query<{ user_id: string }>(
+        "SELECT user_id FROM conversation_members WHERE conversation_id=$1 AND member_status='ACTIVE'", [conversationId],
+      );
+      return { message, users: members.map((member) => member.user_id) };
+    });
+    if (outcome.users.length) this.realtime.publishMessageRecall(conversationId, messageId, outcome.users);
+    return this.recallResponse(outcome.message);
+  }
+
+  async recallsAfter(actor: AuthenticatedActor, conversationId: string, after: number) {
+    await this.activeMember(this.db, conversationId, actor.userId);
+    const { rows } = await this.db.query<Row>(
+      "SELECT m.id,m.recalled_at,m.recall_sequence FROM encrypted_messages m " +
+      "JOIN conversation_members viewer ON viewer.conversation_id=m.conversation_id " +
+      "AND viewer.user_id=$3 AND viewer.member_status='ACTIVE' " +
+      "WHERE m.conversation_id=$1 AND m.recall_sequence>$2 ORDER BY m.recall_sequence LIMIT 100",
+      [conversationId, after, actor.userId],
+    );
+    return rows.map((row) => this.recallResponse(row));
+  }
+
+  private recallResponse(row: Row) {
+    return { messageId: row.id, recalledAt: (row.recalled_at as Date).toISOString(), sequence: Number(row.recall_sequence) };
+  }
+
+  private packetDigest(ciphertext: Buffer, contextNonce: Buffer | null, contextCiphertext: Buffer | null): Buffer {
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(ciphertext.length);
+    const hash = createHash("sha256").update(length).update(ciphertext);
+    if (contextNonce && contextCiphertext) hash.update(contextNonce).update(contextCiphertext);
+    return hash.digest();
+  }
+
+  async react(actor: AuthenticatedActor, conversationId: string, messageId: string,
+      request: MessageReactionDto, append = false): Promise<Record<string, unknown>> {
+    const keyId = request.keyId.toLowerCase();
+    const clientMessageId = request.clientMessageId.toLowerCase();
+    const nonce = decodeExact(request.nonce, 12, "nonce");
+    const ciphertext = decodeExact(request.ciphertext, 17, "ciphertext");
+    const outcome = await this.db.tx(async (client) => {
+      await lockActiveChatDevice(client, actor);
+      const chat = await lockWritableChat(client, actor, conversationId);
+      await requireReactionMessage(client, conversationId, messageId);
+      const { rows: [reservation] } = await client.query<{ reaction_consumed: boolean; fresh: boolean }>(
+        "SELECT reaction_consumed,expires_at>now() AS fresh FROM chat_nonces " +
+        "WHERE key_id=$1 AND nonce=$2 AND device_id=$3 AND client_message_id=$4 AND reaction_message_id=$5",
+        [keyId, nonce, actor.deviceId, clientMessageId, messageId],
+      );
+      if (reservation?.reaction_consumed) {
+        if (append) {
+          const { rows: [accepted] } = await client.query<Row>(
+            "SELECT * FROM message_reaction_events " +
+            "WHERE message_id=$1 AND user_id=$2 AND client_message_id=$3 AND key_id=$4 AND nonce=$5",
+            [messageId, actor.userId, clientMessageId, keyId, nonce],
+          );
+          if (!accepted || !ciphertext.equals(accepted.ciphertext as Buffer)) {
+            throw conflict("CLIENT_MESSAGE_ID_REUSED", "Lượt thả này đã được xử lý.");
+          }
+          return { reaction: accepted, members: [] };
+        }
+        const latest = await this.latestReaction(client, messageId, actor.userId);
+        if (!latest) throw conflict("CLIENT_MESSAGE_ID_REUSED", "Lượt thả này đã được xử lý.");
+        return { reaction: latest, members: [] };
+      }
+      if (chat.active_key_id !== keyId) {
+        throw conflict("CHAT_KEY_CHANGED", "Khóa cuộc trò chuyện đã thay đổi. Hãy thử lại.");
+      }
+      if (!reservation?.fresh) throw conflict("CHAT_NONCE_NOT_RESERVED", "Lượt gửi đã hết hạn. Hãy thử lại.");
+      await requireGroupKeyCoverage(client, chat);
+      // The conversation lock serializes the revision across both kinds of reaction writes.
+      const latest = await this.latestReaction(client, messageId, actor.userId);
+      const revision = (BigInt(String(latest?.revision ?? 0)) + 1n).toString();
+      const { rows: [reaction] } = await client.query<Row>(
+        append
+          ? "INSERT INTO message_reaction_events(" + REACTION_PACKET_COLUMNS + ") VALUES($1,$2,$3,$4,$5,$6,$7,$8) " +
+            "ON CONFLICT(message_id,user_id,client_message_id) DO NOTHING RETURNING *"
+          : "INSERT INTO message_reactions(" + REACTION_PACKET_COLUMNS + ") VALUES($1,$2,$3,$4,$5,$6,$7,$8) " +
+            "ON CONFLICT(message_id,user_id) DO UPDATE SET " +
+            "sender_device_id=EXCLUDED.sender_device_id,client_message_id=EXCLUDED.client_message_id," +
+            "key_id=EXCLUDED.key_id,nonce=EXCLUDED.nonce,ciphertext=EXCLUDED.ciphertext,revision=EXCLUDED.revision RETURNING *",
+        [messageId, actor.userId, actor.deviceId, clientMessageId, keyId, nonce, ciphertext, revision],
+      );
+      if (!reaction) throw conflict("CLIENT_MESSAGE_ID_REUSED", "Lượt thả này đã được xử lý.");
+      await client.query("UPDATE chat_nonces SET reaction_consumed=true WHERE key_id=$1 AND nonce=$2", [keyId, nonce]);
+      const { rows: members } = await client.query<{ user_id: string }>(
+        "SELECT user_id FROM conversation_members WHERE conversation_id=$1 AND member_status='ACTIVE'",
+        [conversationId],
+      );
+      return { reaction, members: members.map((member) => member.user_id) };
+    });
+    if (outcome.members.length) {
+      this.realtime.publishMessageReaction(conversationId, messageId, outcome.members);
+    }
+    return this.reactionResponse(outcome.reaction, append);
+  }
+
+  private async latestReaction(client: QueryExecutor, messageId: string, userId: string) {
+    const { rows: [latest] } = await client.query<Row>(
+      "SELECT * FROM (SELECT " + REACTION_PACKET_COLUMNS + " FROM message_reactions WHERE message_id=$1 AND user_id=$2 " +
+      "UNION ALL (SELECT " + REACTION_PACKET_COLUMNS + " FROM message_reaction_events WHERE message_id=$1 AND user_id=$2 " +
+      "ORDER BY revision DESC LIMIT 1)) r ORDER BY revision DESC LIMIT 1",
+      [messageId, userId],
+    );
+    return latest;
+  }
+
+  async reactions(actor: AuthenticatedActor, conversationId: string, messageIds: string[]) {
+    await this.activeMember(this.db, conversationId, actor.userId);
+    const { rows } = await this.db.query<Row>(
+      "SELECT DISTINCT ON (r.message_id,r.user_id) r.* FROM (SELECT " + REACTION_PACKET_COLUMNS +
+      " FROM message_reactions UNION ALL SELECT " + REACTION_PACKET_COLUMNS + " FROM message_reaction_events) r " +
+      REACTION_READER_SCOPE + " ORDER BY r.message_id,r.user_id,r.revision DESC",
+      [conversationId, messageIds, actor.userId],
+    );
+    return rows.map((row) => this.reactionResponse(row));
+  }
+
+  async reactionEvents(actor: AuthenticatedActor, conversationId: string, messageIds: string[], after: number) {
+    await this.activeMember(this.db, conversationId, actor.userId);
+    const scope = [conversationId, messageIds, actor.userId];
+    const [legacy, events] = await Promise.all([
+      after === 0 ? this.db.query<Row>("SELECT r.* FROM message_reactions r " + REACTION_READER_SCOPE, scope) : null,
+      this.db.query<Row>(
+        "SELECT r.* FROM message_reaction_events r " + REACTION_READER_SCOPE +
+        " AND r.event_sequence>$4 ORDER BY r.event_sequence LIMIT $5",
+        [...scope, after, REACTION_EVENT_PAGE_SIZE + 1],
+      ),
+    ]);
+    const page = events.rows.slice(0, REACTION_EVENT_PAGE_SIZE);
+    return {
+      reactions: [
+        ...(legacy?.rows ?? []).map((row) => this.reactionResponse(row)),
+        ...page.map((row) => this.reactionResponse(row, true)),
+      ],
+      nextAfter: events.rows.length > page.length ? Number(page[page.length - 1].event_sequence) : null,
+    };
+  }
+
+  private reactionResponse(row: Row, additive = false): Record<string, unknown> {
+    return {
+      messageId: row.message_id,
+      userId: row.user_id,
+      senderDeviceId: row.sender_device_id,
+      clientMessageId: row.client_message_id,
+      keyId: row.key_id,
+      nonce: encode(row.nonce),
+      ciphertext: encode(row.ciphertext),
+      revision: Number(row.revision),
+      ...(additive ? { additive: true } : {}),
+    };
+  }
+
   async messagesAfter(
     actor: AuthenticatedActor,
     conversationId: string,
     after: number,
+    includeCalls = false,
   ): Promise<Array<Record<string, unknown>>> {
     await this.activeMember(this.db, conversationId, actor.userId);
+    const source = includeCalls ? "conversation_timeline_entries" : "encrypted_messages";
     const messages = await this.db.query<Row>(
-      "SELECT message.*, sender.user_id AS sender_user_id FROM encrypted_messages message " +
+      "SELECT message.*, sender.user_id AS sender_user_id FROM " + source + " message " +
       "JOIN devices sender ON sender.id = message.sender_device_id " +
-      "WHERE message.conversation_id = $1 AND message.sequence_number > $2 " +
+      READER_MEMBERSHIP_JOIN +
+      "WHERE message.conversation_id = $2 AND message.sequence_number > $3 " +
       "ORDER BY message.sequence_number ASC LIMIT 100",
-      [conversationId, after],
+      [actor.userId, conversationId, after],
     );
     return this.serializeMessages(messages.rows);
   }
@@ -638,14 +936,17 @@ export class ConversationService {
     actor: AuthenticatedActor,
     conversationId: string,
     limit: number,
+    includeCalls = false,
   ): Promise<Array<Record<string, unknown>>> {
     await this.activeMember(this.db, conversationId, actor.userId);
+    const source = includeCalls ? "conversation_timeline_entries" : "encrypted_messages";
     const messages = await this.db.query<Row>(
-      "SELECT message.*, sender.user_id AS sender_user_id FROM encrypted_messages message " +
+      "SELECT message.*, sender.user_id AS sender_user_id FROM " + source + " message " +
       "JOIN devices sender ON sender.id = message.sender_device_id " +
-      "WHERE message.conversation_id = $1 " +
-      "ORDER BY message.sequence_number DESC LIMIT $2",
-      [conversationId, limit],
+      READER_MEMBERSHIP_JOIN +
+      "WHERE message.conversation_id = $2 " +
+      "ORDER BY message.sequence_number DESC LIMIT $3",
+      [actor.userId, conversationId, limit],
     );
     return this.serializeMessages([...messages.rows].reverse());
   }
@@ -655,14 +956,17 @@ export class ConversationService {
     conversationId: string,
     before: number,
     limit: number,
+    includeCalls = false,
   ): Promise<Array<Record<string, unknown>>> {
     await this.activeMember(this.db, conversationId, actor.userId);
+    const source = includeCalls ? "conversation_timeline_entries" : "encrypted_messages";
     const messages = await this.db.query<Row>(
-      "SELECT message.*, sender.user_id AS sender_user_id FROM encrypted_messages message " +
+      "SELECT message.*, sender.user_id AS sender_user_id FROM " + source + " message " +
       "JOIN devices sender ON sender.id = message.sender_device_id " +
-      "WHERE message.conversation_id = $1 AND message.sequence_number < $2 " +
-      "ORDER BY message.sequence_number DESC LIMIT $3",
-      [conversationId, before, limit],
+      READER_MEMBERSHIP_JOIN +
+      "WHERE message.conversation_id = $2 AND message.sequence_number < $3 " +
+      "ORDER BY message.sequence_number DESC LIMIT $4",
+      [actor.userId, conversationId, before, limit],
     );
     return this.serializeMessages([...messages.rows].reverse());
   }
@@ -707,6 +1011,20 @@ export class ConversationService {
     attachmentIds: string[],
     senderUserId: string,
   ): Record<string, unknown> {
+    const createdAt = message.created_at instanceof Date ? message.created_at : new Date(String(message.created_at));
+    if (message.packet_kind === "CALL_HISTORY") {
+      const recipientBusy = message.outcome === "BUSY";
+      return {
+        id: message.id, senderDeviceId: message.sender_device_id, senderUserId,
+        sequenceNumber: Number(message.sequence_number), packetKind: message.packet_kind, createdAt: createdAt.toISOString(),
+        callHistory: {
+          // Older clients only recognize the original outcome values.
+          mediaKind: message.media_kind, outcome: recipientBusy ? "FAILED" : message.outcome,
+          ...(recipientBusy ? { reason: "RECIPIENT_BUSY" } : {}),
+          ...(message.duration_seconds === null ? {} : { durationSeconds: Number(message.duration_seconds) }),
+        },
+      };
+    }
     return {
       id: message.id,
       clientMessageId: message.client_message_id,
@@ -718,8 +1036,12 @@ export class ConversationService {
       packetKind: message.packet_kind,
       nonce: Buffer.from(message.nonce as Buffer).toString("base64url"),
       ciphertext: Buffer.from(message.ciphertext as Buffer).toString("base64url"),
-      createdAt: new Date(String(message.created_at)).toISOString(),
-      attachmentIds,
+      ...(message.context_nonce && message.context_ciphertext ? {
+        contextNonce: encode(message.context_nonce), contextCiphertext: encode(message.context_ciphertext),
+      } : {}),
+      createdAt: createdAt.toISOString(),
+      ...(message.recalled_at ? { recalledAt: (message.recalled_at as Date).toISOString() } : {}),
+      attachmentIds: message.recalled_at ? [] : attachmentIds,
     };
   }
 
@@ -816,6 +1138,7 @@ export class ConversationService {
       keyId: conversation.active_key_id ?? null,
       keyReady: keyState.keyReady,
       keySetupRequired: keyState.keySetupRequired,
+      settings: this.settingsResponse(conversation),
       members: result.rows.map((member) => ({
         userId: member.user_id,
         role: member.member_role,
@@ -823,6 +1146,14 @@ export class ConversationService {
         handle: member.handle,
         displayName: member.display_name,
       })),
+    };
+  }
+
+  private settingsResponse(row: Row) {
+    return {
+      notificationsMuted: row.notifications_muted === true,
+      clearedThroughSequence: row.cleared_through_sequence == null ? null : Number(row.cleared_through_sequence),
+      version: Number(row.settings_version ?? 0),
     };
   }
 
@@ -856,8 +1187,17 @@ export class ConversationController {
   }
 
   @Get()
-  list(@Req() request: Request): Promise<Array<Record<string, unknown>>> {
-    return this.conversations.list(requestActor(request));
+  list(@Req() request: Request, @Query("includeCalls") includeCalls?: string): Promise<Array<Record<string, unknown>>> {
+    return this.conversations.list(requestActor(request), includeCalls === "true");
+  }
+
+  @Put(":conversationId/settings")
+  updateSettings(
+    @Req() request: Request,
+    @Param("conversationId", new ParseUUIDPipe({ version: "4" })) conversationId: string,
+    @Body() body: UpdateConversationSettingsDto,
+  ) {
+    return this.conversations.updateSettings(requestActor(request), conversationId.toLowerCase(), body);
   }
 
   @Delete(":conversationId")
@@ -928,8 +1268,16 @@ export class ConversationController {
   @Post(":conversationId/nonces")
   reserveNonces(@Req() request: Request, @Param("conversationId", new ParseUUIDPipe({ version: "4" })) id: string,
       @Body() body: ReserveChatNoncesDto) {
-    requireChatFields(request.body, ["keyId", "clientMessageId", "attachmentId", "nonces"]);
+    requireChatFields(request.body, ["keyId", "clientMessageId", "attachmentId", "reactionMessageId", "nonces", "chunkedAttachment"]);
     return this.conversations.reserveNonces(requestActor(request), id.toLowerCase(), body);
+  }
+
+  @Post(":conversationId/attachment-chunk-nonces")
+  @HttpCode(HttpStatus.NO_CONTENT)
+  appendAttachmentNonces(@Req() request: Request, @Param("conversationId", new ParseUUIDPipe({ version: "4" })) id: string,
+      @Body() body: AppendAttachmentNoncesDto) {
+    requireChatFields(request.body, ["keyId", "clientMessageId", "attachmentId", "reservationId", "firstChunkIndex", "nonces"]);
+    return this.conversations.appendAttachmentNonces(requestActor(request), id.toLowerCase(), body);
   }
 
   @Post(":conversationId/messages")
@@ -939,8 +1287,75 @@ export class ConversationController {
     @Param("conversationId", new ParseUUIDPipe({ version: "4" })) conversationId: string,
     @Body() body: SendMessageDto,
   ): Promise<Record<string, unknown>> {
-    requireChatFields(request.body, ["keyId", "clientMessageId", "packetKind", "nonce", "ciphertext", "attachmentIds"]);
+    requireChatFields(request.body, [
+      "keyId", "clientMessageId", "packetKind", "nonce", "ciphertext", "attachmentIds", "contextNonce", "contextCiphertext",
+    ]);
     return this.conversations.send(requestActor(request), conversationId.toLowerCase(), body);
+  }
+
+  @Put(":conversationId/messages/:messageId/reaction")
+  react(
+    @Req() request: Request,
+    @Param("conversationId", new ParseUUIDPipe({ version: "4" })) conversationId: string,
+    @Param("messageId", new ParseUUIDPipe({ version: "4" })) messageId: string,
+    @Body() body: MessageReactionDto,
+  ) {
+    requireChatFields(request.body, ["keyId", "clientMessageId", "nonce", "ciphertext"]);
+    return this.conversations.react(requestActor(request), conversationId.toLowerCase(), messageId.toLowerCase(), body);
+  }
+
+  @Post(":conversationId/messages/:messageId/reaction-events")
+  @HttpCode(HttpStatus.OK)
+  appendReaction(
+    @Req() request: Request,
+    @Param("conversationId", new ParseUUIDPipe({ version: "4" })) conversationId: string,
+    @Param("messageId", new ParseUUIDPipe({ version: "4" })) messageId: string,
+    @Body() body: MessageReactionDto,
+  ) {
+    requireChatFields(request.body, ["keyId", "clientMessageId", "nonce", "ciphertext"]);
+    return this.conversations.react(requestActor(request), conversationId.toLowerCase(), messageId.toLowerCase(), body, true);
+  }
+
+  @Post(":conversationId/messages/:messageId/recall")
+  @HttpCode(HttpStatus.OK)
+  recall(
+    @Req() request: Request,
+    @Param("conversationId", new ParseUUIDPipe({ version: "4" })) conversationId: string,
+    @Param("messageId", new ParseUUIDPipe({ version: "4" })) messageId: string,
+  ) {
+    return this.conversations.recall(requestActor(request), conversationId.toLowerCase(), messageId.toLowerCase());
+  }
+
+  @Get(":conversationId/recalls")
+  recalls(
+    @Req() request: Request,
+    @Param("conversationId", new ParseUUIDPipe({ version: "4" })) conversationId: string,
+    @Query("after") after: string | undefined,
+  ) {
+    if (after !== undefined && (!/^\d+$/.test(after) || !Number.isSafeInteger(Number(after)))) {
+      throw badRequest("VALIDATION_FAILED", "The request is invalid.");
+    }
+    return this.conversations.recallsAfter(requestActor(request), conversationId.toLowerCase(), Number(after ?? 0));
+  }
+
+  @Post(":conversationId/reactions/query")
+  @HttpCode(HttpStatus.OK)
+  reactions(
+    @Req() request: Request,
+    @Param("conversationId", new ParseUUIDPipe({ version: "4" })) conversationId: string,
+    @Body() body: ListMessageReactionsDto,
+  ) {
+    return this.conversations.reactions(requestActor(request), conversationId.toLowerCase(), body.messageIds);
+  }
+
+  @Post(":conversationId/reaction-events/query")
+  @HttpCode(HttpStatus.OK)
+  reactionEvents(
+    @Req() request: Request,
+    @Param("conversationId", new ParseUUIDPipe({ version: "4" })) conversationId: string,
+    @Body() body: ListMessageReactionEventsDto,
+  ) {
+    return this.conversations.reactionEvents(requestActor(request), conversationId.toLowerCase(), body.messageIds, body.after ?? 0);
   }
 
   @Get(":conversationId/messages")
@@ -951,6 +1366,7 @@ export class ConversationController {
     @Query("latest") latest: string | undefined,
     @Query("before") before: string | undefined,
     @Query("limit") limit: string | undefined,
+    @Query("includeCalls") includeCalls?: string,
   ): Promise<Array<Record<string, unknown>>> {
     if (after !== undefined && (!/^\d+$/.test(after) || !Number.isSafeInteger(Number(after)))) {
       throw badRequest("VALIDATION_FAILED", "The request is invalid.");
@@ -980,6 +1396,7 @@ export class ConversationController {
         requestActor(request),
         conversationId.toLowerCase(),
         pageLimit,
+        includeCalls === "true",
       );
     }
     if (hasBeforePage) {
@@ -988,12 +1405,14 @@ export class ConversationController {
         conversationId.toLowerCase(),
         Number(before),
         pageLimit,
+        includeCalls === "true",
       );
     }
     return this.conversations.messagesAfter(
       requestActor(request),
       conversationId.toLowerCase(),
       after === undefined ? 0 : Number(after),
+      includeCalls === "true",
     );
   }
 }

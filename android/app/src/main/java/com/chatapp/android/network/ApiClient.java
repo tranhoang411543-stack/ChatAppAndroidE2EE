@@ -615,7 +615,11 @@ public final class ApiClient implements AutoCloseable {
     }
 
     public void friends(Callback<List<Models.Friend>> callback) {
-        json("GET", "v1/friends", null, true, ApiClient::parseFriends, callback);
+        friends(null, callback);
+    }
+
+    public void friends(String expectedAccountId, Callback<List<Models.Friend>> callback) {
+        json("GET", "v1/friends", null, true, expectedAccountId, ApiClient::parseFriends, callback);
     }
 
     public void incomingFriendRequests(Callback<List<Models.Friend>> callback) {
@@ -641,12 +645,16 @@ public final class ApiClient implements AutoCloseable {
         json("POST", path, null, true, expectedAccountId, ignored -> null, callback);
     }
 
+    public void removeFriend(UUID userId, String accountId, Callback<Void> callback) {
+        json("DELETE", "v1/friends/" + userId, null, true, accountId, ignored -> null, callback);
+    }
+
     public void conversations(Callback<List<Models.Conversation>> callback) {
-        json("GET", "v1/conversations", null, true, this::parseConversations, callback);
+        json("GET", "v1/conversations?includeCalls=true", null, true, this::parseConversations, callback);
     }
 
     public void conversations(String expectedAccountId, Callback<List<Models.Conversation>> callback) {
-        json("GET", "v1/conversations", null, true, expectedAccountId, this::parseConversations, callback);
+        json("GET", "v1/conversations?includeCalls=true", null, true, expectedAccountId, this::parseConversations, callback);
     }
 
     public void createConversation(
@@ -657,6 +665,12 @@ public final class ApiClient implements AutoCloseable {
     public void createConversation(
             String type, String title, Collection<UUID> memberUserIds, String groupAvatarId,
             Callback<Models.Conversation> callback) {
+        createConversation(type, title, memberUserIds, groupAvatarId, null, callback);
+    }
+
+    public void createConversation(
+            String type, String title, Collection<UUID> memberUserIds, String groupAvatarId,
+            String expectedAccountId, Callback<Models.Conversation> callback) {
         try {
             JSONArray members = new JSONArray();
             for (UUID userId : memberUserIds) {
@@ -669,7 +683,7 @@ public final class ApiClient implements AutoCloseable {
             if (groupAvatarId != null) {
                 body.put("groupAvatarId", groupAvatarId);
             }
-            json("POST", "v1/conversations", body, true, this::parseConversation, callback);
+            json("POST", "v1/conversations", body, true, expectedAccountId, this::parseConversation, callback);
         } catch (JSONException exception) {
             failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
         }
@@ -682,6 +696,19 @@ public final class ApiClient implements AutoCloseable {
     public void leaveGroup(UUID conversationId, String accountId, Callback<Void> callback) {
         json("POST", "v1/conversations/" + conversationId + "/leave", null, true,
                 accountId, ignored -> null, callback);
+    }
+
+    public void updateConversationSettings(UUID conversationId, String accountId,
+            Boolean muted, Long clearThroughSequence, Callback<Models.ConversationSettings> callback) {
+        try {
+            JSONObject body = new JSONObject();
+            if (muted != null) body.put("notificationsMuted", muted.booleanValue());
+            if (clearThroughSequence != null) body.put("clearThroughSequence", clearThroughSequence.longValue());
+            json("PUT", "v1/conversations/" + conversationId + "/settings", body, true, accountId,
+                    ApiClient::parseConversationSettings, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
     }
 
     public record GroupAddition(UUID operationId, UUID keyId, boolean completed, List<Models.RemoteDevice> devices) {}
@@ -759,13 +786,40 @@ public final class ApiClient implements AutoCloseable {
 
     public void reserveChatNonces(UUID conversationId, UUID keyId, UUID messageId,
             UUID attachmentId, List<String> nonces, String accountId, Callback<UUID> callback) {
+        reserveChatNonces(conversationId, keyId, messageId, attachmentId, null, nonces, accountId, callback);
+    }
+
+    public void reserveChatNonces(UUID conversationId, UUID keyId, UUID messageId,
+            UUID attachmentId, UUID targetMessageId, List<String> nonces, String accountId, Callback<UUID> callback) {
+        reserveChatNonces(conversationId, keyId, messageId, attachmentId, targetMessageId, false, nonces, accountId, callback);
+    }
+
+    public void reserveChatNonces(UUID conversationId, UUID keyId, UUID messageId,
+            UUID attachmentId, UUID targetMessageId, boolean chunkedAttachment, List<String> nonces,
+            String accountId, Callback<UUID> callback) {
         try {
             JSONObject body = new JSONObject().put("keyId", keyId.toString())
                     .put("clientMessageId", messageId.toString())
                     .put("nonces", new JSONArray(nonces));
             if (attachmentId != null) body.put("attachmentId", attachmentId.toString());
+            if (targetMessageId != null) body.put("reactionMessageId", targetMessageId.toString());
+            if (chunkedAttachment) body.put("chunkedAttachment", true);
             json("POST", "v1/conversations/" + conversationId + "/nonces", body, true, accountId,
                     object -> UUID.fromString(object.getString("reservationId")), callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void appendAttachmentNonces(UUID conversationId, UUID keyId, UUID messageId, UUID attachmentId,
+            UUID reservationId, int firstChunkIndex, List<String> nonces, String accountId, Callback<Void> callback) {
+        try {
+            JSONObject body = new JSONObject().put("keyId", keyId.toString())
+                    .put("clientMessageId", messageId.toString()).put("attachmentId", attachmentId.toString())
+                    .put("reservationId", reservationId.toString()).put("firstChunkIndex", firstChunkIndex)
+                    .put("nonces", new JSONArray(nonces));
+            json("POST", "v1/conversations/" + conversationId + "/attachment-chunk-nonces", body, true,
+                    accountId, ignored -> null, callback);
         } catch (JSONException exception) {
             failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
         }
@@ -988,6 +1042,9 @@ public final class ApiClient implements AutoCloseable {
                     .put("nonce", packet.nonce())
                     .put("ciphertext", packet.ciphertext())
                     .put("attachmentIds", attachmentArray);
+            if (packet.contextNonce() != null) {
+                body.put("contextNonce", packet.contextNonce()).put("contextCiphertext", packet.contextCiphertext());
+            }
             json("POST", "v1/conversations/" + conversationId + "/messages", body, true,
                     expectedAccountId, this::parseWireMessage, callback);
         } catch (JSONException exception) {
@@ -995,8 +1052,165 @@ public final class ApiClient implements AutoCloseable {
         }
     }
 
+    public void appendMessageReaction(UUID conversationId, UUID messageId, UUID clientMessageId, UUID keyId,
+            String nonce, String ciphertext, String accountId, Callback<Models.MessageReaction> callback) {
+        try {
+            JSONObject body = new JSONObject().put("clientMessageId", clientMessageId.toString())
+                    .put("keyId", keyId.toString()).put("nonce", nonce).put("ciphertext", ciphertext);
+            json("POST", "v1/conversations/" + conversationId + "/messages/" + messageId + "/reaction-events",
+                    body, true, accountId, ApiClient::parseMessageReaction, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void messageReactions(UUID conversationId, List<UUID> messageIds, String accountId,
+            Callback<List<Models.MessageReaction>> callback) {
+        try {
+            JSONArray ids = new JSONArray();
+            for (UUID id : messageIds) ids.put(id.toString());
+            JSONObject body = new JSONObject().put("messageIds", ids);
+            json("POST", "v1/conversations/" + conversationId + "/reactions/query", body, true, accountId, object -> {
+                JSONArray packets = object.getJSONArray("_array");
+                List<Models.MessageReaction> result = new ArrayList<>(packets.length());
+                for (int i = 0; i < packets.length(); i++) result.add(parseMessageReaction(packets.getJSONObject(i)));
+                return result;
+            }, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    public void messageReactionEvents(UUID conversationId, List<UUID> messageIds, long after, String accountId,
+            Callback<Models.MessageReactionPage> callback) {
+        try {
+            JSONArray ids = new JSONArray();
+            for (UUID id : messageIds) ids.put(id.toString());
+            JSONObject body = new JSONObject().put("messageIds", ids).put("after", after);
+            json("POST", "v1/conversations/" + conversationId + "/reaction-events/query", body, true, accountId, object -> {
+                JSONArray packets = object.getJSONArray("reactions");
+                List<Models.MessageReaction> result = new ArrayList<>(packets.length());
+                for (int i = 0; i < packets.length(); i++) result.add(parseMessageReaction(packets.getJSONObject(i)));
+                return new Models.MessageReactionPage(result, object.optLong("nextAfter", 0));
+            }, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", exception.getMessage()));
+        }
+    }
+
+    private static Models.MessageReaction parseMessageReaction(JSONObject object) throws JSONException {
+        return new Models.MessageReaction(UUID.fromString(object.getString("messageId")),
+                UUID.fromString(object.getString("userId")), UUID.fromString(object.getString("senderDeviceId")),
+                UUID.fromString(object.getString("clientMessageId")), UUID.fromString(object.getString("keyId")),
+                object.getString("nonce"), object.getString("ciphertext"), object.getLong("revision"),
+                object.optBoolean("additive"));
+    }
+
+    public void recallMessage(UUID conversationId, UUID messageId, String accountId, Callback<Models.MessageRecall> callback) {
+        json("POST", "v1/conversations/" + conversationId + "/messages/" + messageId + "/recall",
+                null, true, accountId, ApiClient::parseMessageRecall, callback);
+    }
+
+    public void messageRecallsAfter(UUID conversationId, long after, String accountId,
+            Callback<List<Models.MessageRecall>> callback) {
+        json("GET", "v1/conversations/" + conversationId + "/recalls?after=" + after,
+                null, true, accountId, object -> {
+                    JSONArray items = object.getJSONArray("_array");
+                    List<Models.MessageRecall> result = new ArrayList<>(items.length());
+                    for (int i = 0; i < items.length(); i++) result.add(parseMessageRecall(items.getJSONObject(i)));
+                    return result;
+                }, callback);
+    }
+
+    private static Models.MessageRecall parseMessageRecall(JSONObject object) throws JSONException {
+        return new Models.MessageRecall(UUID.fromString(object.getString("messageId")),
+                object.getString("recalledAt"), object.getLong("sequence"));
+    }
+
+    public void callIceConfiguration(String accountId, Callback<List<Models.CallIceServer>> callback) {
+        json("GET", "v1/calls/ice", null, true, accountId, object -> {
+            JSONArray ice = object.getJSONArray("iceServers");
+            List<Models.CallIceServer> servers = new ArrayList<>(ice.length());
+            for (int i = 0; i < ice.length(); i++) {
+                JSONObject item = ice.getJSONObject(i);
+                JSONArray urls = item.getJSONArray("urls");
+                List<String> addresses = new ArrayList<>(urls.length());
+                for (int j = 0; j < urls.length(); j++) addresses.add(urls.getString(j));
+                servers.add(new Models.CallIceServer(addresses, item.optString("username", ""),
+                        item.optString("credential", "")));
+            }
+            return servers;
+        }, callback);
+    }
+
+    public void incomingDirectCall(String accountId, Callback<Models.DirectCall> callback) {
+        json("GET", "v1/calls/incoming", null, true, accountId, object -> {
+            JSONObject call = object.optJSONObject("call");
+            return call == null ? null : parseDirectCall(call);
+        }, callback);
+    }
+
+    public void startDirectCall(UUID id, UUID conversationId, UUID keyId, Models.CallMedia kind, String offer,
+            String accountId, Callback<Models.DirectCall> callback) {
+        try {
+            JSONObject body = new JSONObject().put("callId", id.toString()).put("conversationId", conversationId.toString())
+                    .put("keyId", keyId.toString()).put("mediaKind", kind.name()).put("offer", offer);
+            json("POST", "v1/calls", body, true, accountId, ApiClient::parseDirectCall, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", "Không thể tạo cuộc gọi."));
+        }
+    }
+
+    public void answerDirectCall(UUID id, String answer, String accountId, Callback<Models.DirectCall> callback) {
+        try {
+            json("POST", "v1/calls/" + id + "/answer", new JSONObject().put("answer", answer), true, accountId,
+                    ApiClient::parseDirectCall, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", "Không thể trả lời cuộc gọi."));
+        }
+    }
+
+    public void cancelDirectCallBeforeRinging(UUID id, UUID conversationId, Models.CallMedia media,
+            String accountId, Callback<Void> callback) {
+        try {
+            JSONObject body = new JSONObject().put("callId", id.toString())
+                    .put("conversationId", conversationId.toString()).put("mediaKind", media.name());
+            json("POST", "v1/calls/cancel", body, true, accountId, ignored -> null, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", "Không thể lưu lịch sử cuộc gọi."));
+        }
+    }
+
+    public void refreshDirectCall(UUID id, String accountId, boolean connected, Callback<Models.DirectCall> callback) {
+        try {
+            JSONObject body = connected ? new JSONObject().put("connected", true) : null;
+            json("POST", "v1/calls/" + id + "/refresh", body, true, accountId, ApiClient::parseDirectCall, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", "Không thể cập nhật cuộc gọi."));
+        }
+    }
+
+    public void endDirectCall(UUID id, String accountId, boolean connected, boolean failed, Callback<Void> callback) {
+        try {
+            JSONObject body = new JSONObject().put("connected", connected).put("failed", failed);
+            json("POST", "v1/calls/" + id + "/end", body, true, accountId, ignored -> null, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", "Không thể kết thúc cuộc gọi."));
+        }
+    }
+
+    private static Models.DirectCall parseDirectCall(JSONObject object) throws JSONException {
+        return new Models.DirectCall(UUID.fromString(object.getString("id")), UUID.fromString(object.getString("conversationId")),
+                UUID.fromString(object.getString("keyId")), UUID.fromString(object.getString("callerUserId")),
+                UUID.fromString(object.getString("calleeUserId")), UUID.fromString(object.getString("callerDeviceId")),
+                UUID.fromString(object.getString("calleeDeviceId")), object.optString("callerName", "Người dùng"),
+                Models.CallMedia.valueOf(object.getString("mediaKind")), Models.CallState.valueOf(object.getString("state")),
+                object.optString("offer", null), object.optString("answer", null),
+                "RECIPIENT_BUSY".equals(object.optString("endReason")));
+    }
+
     public void messagesAfter(UUID conversationId, long afterSequence, Callback<List<Models.WireMessage>> callback) {
-        json("GET", "v1/conversations/" + conversationId + "/messages?after=" + Math.max(0, afterSequence), null,
+        json("GET", "v1/conversations/" + conversationId + "/messages?includeCalls=true&after=" + Math.max(0, afterSequence), null,
                 true, this::parseWireMessages, callback);
     }
 
@@ -1011,8 +1225,18 @@ public final class ApiClient implements AutoCloseable {
 
     /** Loads the newest bounded message page, returned by the server in ascending sequence order. */
     public void latestMessages(UUID conversationId, int limit, Callback<List<Models.WireMessage>> callback) {
+        latestMessages(conversationId, limit, true, callback);
+    }
+
+    public void latestEncryptedMessages(UUID conversationId, int limit, Callback<List<Models.WireMessage>> callback) {
+        latestMessages(conversationId, limit, false, callback);
+    }
+
+    private void latestMessages(UUID conversationId, int limit, boolean includeCalls,
+            Callback<List<Models.WireMessage>> callback) {
         int boundedLimit = Math.max(1, Math.min(100, limit));
-        json("GET", "v1/conversations/" + conversationId + "/messages?latest=true&limit=" + boundedLimit,
+        json("GET", "v1/conversations/" + conversationId + "/messages?latest=true&limit=" + boundedLimit
+                        + (includeCalls ? "&includeCalls=true" : ""),
                 null, true, this::parseWireMessages, callback);
     }
 
@@ -1028,7 +1252,7 @@ public final class ApiClient implements AutoCloseable {
         }
         int boundedLimit = Math.max(1, Math.min(100, limit));
         json("GET", "v1/conversations/" + conversationId + "/messages?before=" + beforeSequence
-                        + "&limit=" + boundedLimit,
+                        + "&limit=" + boundedLimit + "&includeCalls=true",
                 null, true, this::parseWireMessages, callback);
     }
 
@@ -1065,6 +1289,10 @@ public final class ApiClient implements AutoCloseable {
 
     public void finalizeAttachment(UUID attachmentId, String expectedAccountId, Callback<Void> callback) {
         json("POST", "v1/attachments/" + attachmentId + "/finalize", null, true, expectedAccountId, ignored -> null, callback);
+    }
+
+    public void abortAttachment(UUID attachmentId, String accountId, Callback<Void> callback) {
+        json("DELETE", "v1/attachments/" + attachmentId + "/upload", null, true, accountId, ignored -> null, callback);
     }
 
     public void attachmentManifest(UUID attachmentId, Callback<Models.AttachmentManifest> callback) {
@@ -1559,7 +1787,15 @@ public final class ApiClient implements AutoCloseable {
                 memberDisplayNames,
                 latestMessage == null ? 0 : latestMessage.sequenceNumber,
                 latestMessage,
-                object.isNull("groupAvatarId") ? null : object.optString("groupAvatarId", null));
+                object.isNull("groupAvatarId") ? null : object.optString("groupAvatarId", null),
+                parseConversationSettings(object.optJSONObject("settings")));
+    }
+
+    private static Models.ConversationSettings parseConversationSettings(JSONObject object) throws JSONException {
+        if (object == null) return Models.ConversationSettings.DEFAULT;
+        return new Models.ConversationSettings(object.getBoolean("notificationsMuted"),
+                object.isNull("clearedThroughSequence") ? null : object.getLong("clearedThroughSequence"),
+                object.getLong("version"));
     }
 
     private static List<Models.RemoteDevice> parseRemoteDevices(JSONObject object) throws Exception {
@@ -1637,6 +1873,18 @@ public final class ApiClient implements AutoCloseable {
     }
 
     private Models.WireMessage parseWireMessage(JSONObject object) throws Exception {
+        if ("CALL_HISTORY".equals(object.getString("packetKind"))) {
+            JSONObject history = object.getJSONObject("callHistory");
+            Models.CallOutcome outcome = Models.CallOutcome.valueOf(history.getString("outcome"));
+            if (outcome == Models.CallOutcome.FAILED && "RECIPIENT_BUSY".equals(history.optString("reason"))) {
+                outcome = Models.CallOutcome.BUSY;
+            }
+            return Models.WireMessage.fromCallHistory(UUID.fromString(object.getString("id")),
+                    UUID.fromString(object.getString("senderDeviceId")), UUID.fromString(object.getString("senderUserId")),
+                    object.getLong("sequenceNumber"), object.getString("createdAt"),
+                    new Models.CallHistory(Models.CallMedia.valueOf(history.getString("mediaKind")), outcome,
+                            outcome == Models.CallOutcome.COMPLETED ? history.getInt("durationSeconds") : 0));
+        }
         JSONArray attachmentArray = object.optJSONArray("attachmentIds");
         List<UUID> attachmentIds = new ArrayList<>();
         if (attachmentArray != null) {
@@ -1658,7 +1906,8 @@ public final class ApiClient implements AutoCloseable {
                 object.getString("nonce"),
                 object.getString("ciphertext"),
                 object.getString("createdAt"),
-                attachmentIds);
+                attachmentIds, object.optString("contextNonce", null), object.optString("contextCiphertext", null),
+                object.optString("recalledAt", null));
     }
 
     private static ApiFailure failure(HttpResponse response) {

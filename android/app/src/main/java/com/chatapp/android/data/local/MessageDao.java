@@ -46,8 +46,16 @@ public interface MessageDao {
     @Upsert
     void upsertAll(List<MessageEntity> messages);
 
+    @Query("UPDATE messages SET recalledAt=:at, ciphertext='', contextNonce=NULL, contextCiphertext=NULL, attachmentIdsJson='[]' "
+            + "WHERE accountId=:account AND conversationId=:conversation AND messageId=:id AND recalledAt IS NULL")
+    void applyRecall(String account, String conversation, String id, String at);
+
     @Query("DELETE FROM messages WHERE accountId = :accountId")
     void deleteAllForAccount(String accountId);
+
+    @Query("DELETE FROM messages WHERE accountId = :accountId AND conversationId = :conversationId "
+            + "AND sequenceNumber <= :throughSequence")
+    void deleteThrough(String accountId, String conversationId, long throughSequence);
 
     @Query("DELETE FROM messages WHERE accountId = :accountId AND conversationId NOT IN (:conversationIds)")
     void deleteForConversationsMissingFromSnapshot(String accountId, List<String> conversationIds);

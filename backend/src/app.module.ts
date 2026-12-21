@@ -9,6 +9,7 @@ import { ConversationController, ConversationService } from "./conversations";
 import { GroupAdditionController, GroupAdditionService } from "./group-additions";
 import { AttachmentController, AttachmentService } from "./attachments";
 import { RealtimeService } from "./realtime";
+import { DirectCallController, DirectCallService } from "./direct-calls";
 import { PushDeliveryController, PushNotificationController, PushNotificationService } from "./push-notifications";
 
 @Module({
@@ -19,6 +20,7 @@ import { PushDeliveryController, PushNotificationController, PushNotificationSer
     ConversationController,
     GroupAdditionController,
     AttachmentController,
+    DirectCallController,
     PushNotificationController,
     PushDeliveryController,
   ],
@@ -34,6 +36,7 @@ import { PushDeliveryController, PushNotificationController, PushNotificationSer
     GroupAdditionService,
     AttachmentService,
     RealtimeService,
+    DirectCallService,
     PushNotificationService,
   ],
 })

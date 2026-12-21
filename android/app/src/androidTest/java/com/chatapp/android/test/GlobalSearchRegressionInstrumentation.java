@@ -8,7 +8,9 @@ import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import com.chatapp.android.ChatMediaInstrumentation;
 import com.chatapp.android.MainActivity;
+import com.chatapp.android.call.DirectCallInstrumentation;
 import com.chatapp.android.model.Models;
 
 import java.lang.reflect.InvocationTargetException;
@@ -36,6 +38,19 @@ public final class GlobalSearchRegressionInstrumentation extends Instrumentation
     @Override
     public void onStart() {
         Bundle report = new Bundle();
+        if (arguments != null && "conversation-actions".equals(arguments.getString("suite"))) {
+            try {
+                ConversationActionsInstrumentation.verify(this);
+                report.putString("stream", "PASS: conversation and friend menus, account-scoped history, and Room upgrade.\n");
+                finish(Activity.RESULT_OK, report);
+            } catch (Throwable failure) {
+                java.io.StringWriter details = new java.io.StringWriter();
+                failure.printStackTrace(new java.io.PrintWriter(details));
+                report.putString("stream", "FAIL: " + details + "\n");
+                finish(Activity.RESULT_CANCELED, report);
+            }
+            return;
+        }
         if (arguments != null && "group-key-cutover-export".equals(arguments.getString("suite"))) {
             try {
                 GroupKeyCutoverExport.export(getTargetContext());
@@ -73,6 +88,19 @@ public final class GlobalSearchRegressionInstrumentation extends Instrumentation
             }
             return;
         }
+        if (arguments != null && "emoji-composer".equals(arguments.getString("suite"))) {
+            try {
+                OfflineActionsInstrumentation.verifyOfflineActions(this);
+                report.putString("stream", "PASS: composer placement, emoji insertion, control visibility and panel Back.\n");
+                finish(Activity.RESULT_OK, report);
+            } catch (Throwable failure) {
+                java.io.StringWriter details = new java.io.StringWriter();
+                failure.printStackTrace(new java.io.PrintWriter(details));
+                report.putString("stream", "FAIL: " + details + "\n");
+                finish(Activity.RESULT_CANCELED, report);
+            }
+            return;
+        }
         if (arguments != null && "group-member-limit".equals(arguments.getString("suite"))) {
             try {
                 GroupMemberLimitInstrumentation.run(this);
@@ -95,6 +123,84 @@ public final class GlobalSearchRegressionInstrumentation extends Instrumentation
                         : "PASS: newly added group appears while the recipient stays online.\n");
                 finish(Activity.RESULT_OK, report);
             } catch (Exception | AssertionError failure) {
+                java.io.StringWriter details = new java.io.StringWriter();
+                failure.printStackTrace(new java.io.PrintWriter(details));
+                report.putString("stream", "FAIL: " + details + "\n");
+                finish(Activity.RESULT_CANCELED, report);
+            }
+            return;
+        }
+        if (arguments != null && "direct-calls".equals(arguments.getString("suite"))) {
+            try {
+                DirectCallInstrumentation.run(this);
+                report.putString("stream", "PASS: authenticated call signaling and native peer connection.\n");
+                finish(Activity.RESULT_OK, report);
+            } catch (Throwable failure) {
+                java.io.StringWriter details = new java.io.StringWriter();
+                failure.printStackTrace(new java.io.PrintWriter(details));
+                report.putString("stream", "FAIL: " + details + "\n");
+                finish(Activity.RESULT_CANCELED, report);
+            }
+            return;
+        }
+        if (arguments != null && "message-recall".equals(arguments.getString("suite"))) {
+            try {
+                MessageRecallInstrumentation.verify(this);
+                report.putString("stream", "PASS: Room recall, message actions, inline timestamps, and group photo badges.\n");
+                finish(Activity.RESULT_OK, report);
+            } catch (Throwable failure) {
+                java.io.StringWriter details = new java.io.StringWriter();
+                failure.printStackTrace(new java.io.PrintWriter(details));
+                report.putString("stream", "FAIL: " + details + "\n");
+                finish(Activity.RESULT_CANCELED, report);
+            }
+            return;
+        }
+        if (arguments != null && "message-interactions".equals(arguments.getString("suite"))) {
+            try {
+                MessageInteractionsInstrumentation.verify(getTargetContext());
+                report.putString("stream", "PASS: encrypted quotes, reactions bound to the target, and Room V6 to V7.\n");
+                finish(Activity.RESULT_OK, report);
+            } catch (Throwable failure) {
+                java.io.StringWriter details = new java.io.StringWriter();
+                failure.printStackTrace(new java.io.PrintWriter(details));
+                report.putString("stream", "FAIL: " + details + "\n");
+                finish(Activity.RESULT_CANCELED, report);
+            }
+            return;
+        }
+        if (arguments != null && "attachment-upload".equals(arguments.getString("suite"))) {
+            try {
+                ChatMediaInstrumentation.verifyChunkedUpload(this);
+                report.putString("stream", "PASS: large attachment, circular progress and hidden interrupted upload.\n");
+                finish(Activity.RESULT_OK, report);
+            } catch (Throwable failure) {
+                java.io.StringWriter details = new java.io.StringWriter();
+                failure.printStackTrace(new java.io.PrintWriter(details));
+                report.putString("stream", "FAIL: " + details + "\n");
+                finish(Activity.RESULT_CANCELED, report);
+            }
+            return;
+        }
+        if (arguments != null && "progressive-video".equals(arguments.getString("suite"))) {
+            try {
+                ChatMediaInstrumentation.verifyProgressiveVideo(this);
+                report.putString("stream", "PASS: progressive video playback.\n");
+                finish(Activity.RESULT_OK, report);
+            } catch (Throwable failure) {
+                java.io.StringWriter details = new java.io.StringWriter();
+                failure.printStackTrace(new java.io.PrintWriter(details));
+                report.putString("stream", "FAIL: " + details + "\n");
+                finish(Activity.RESULT_CANCELED, report);
+            }
+            return;
+        }
+        if (arguments != null && "chat-media".equals(arguments.getString("suite"))) {
+            try {
+                ChatMediaInstrumentation.verify(this, arguments.getString("videoFixture"));
+                report.putString("stream", "PASS: mixed gallery, encrypted video chunks, thumbnail, full-screen controls and cleanup.\n");
+                finish(Activity.RESULT_OK, report);
+            } catch (Throwable failure) {
                 java.io.StringWriter details = new java.io.StringWriter();
                 failure.printStackTrace(new java.io.PrintWriter(details));
                 report.putString("stream", "FAIL: " + details + "\n");

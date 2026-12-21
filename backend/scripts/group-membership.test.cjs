@@ -24,6 +24,8 @@ const { ConversationService } = require("../src/conversations.ts");
 const { GroupAdditionService } = require("../src/group-additions.ts");
 const { ProfileService } = require("../src/profiles.ts");
 const { AttachmentService } = require("../src/attachments.ts");
+const { FriendshipService } = require("../src/friendships.ts");
+const { PushNotificationService } = require("../src/push-notifications.ts");
 const { envelope, addTargetToGroup, deviceBundle, history: seedHistory, demoText, unwrap, packet,
   verifyMessage, wireDevice, chunkAad, decrypt } = require("./seed-john-e2ee-demo.cjs");
 const { isolatedDatabaseConfig, chatMigrations, applyChatMigration } = require("./chat-test-database.cjs");
@@ -344,6 +346,174 @@ test("group members add friends, wrap keys, leave, and retain one group content 
   } finally {
     root1.fill(0);
     root3.fill(0);
+    await client.query("ROLLBACK");
+    client.release();
+    await pool.end();
+  }
+});
+
+test("personal settings preserve shared history, suppress only the selected recipient, and allow unfriending", async () => {
+  const pool = new Pool(localDatabaseConfig());
+  const client = await pool.connect();
+  const schema = "chatapp_settings_test_" + crypto.randomBytes(8).toString("hex");
+  const owner = peer(), sender = peer(), guest = peer(), outsider = peer();
+  const actors = [owner, sender, guest, outsider];
+  const fixture = [];
+  try {
+    await client.query("BEGIN");
+    await client.query(`CREATE SCHEMA "${schema}"`);
+    await client.query(`SET LOCAL search_path TO "${schema}"`);
+    const migrations = chatMigrations();
+    const settingsIndex = migrations.findIndex((file) => file.startsWith("V32__"));
+    assert.ok(settingsIndex > 0);
+    for (const migration of migrations.slice(0, settingsIndex)) {
+      await applyChatMigration(client, migration, schema + "_archive");
+    }
+    for (const [index, person] of actors.entries()) {
+      await client.query(
+        "INSERT INTO user_accounts(id,email,handle,display_name,password_hash,account_status) " +
+        "VALUES($1,$2,$3,$3,'fixture','ACTIVE')", [person.userId, `settings${index}@fixture.invalid`, `settings${index}`],
+      );
+      const bundle = deviceBundle(person);
+      await client.query(
+        "INSERT INTO devices(id,user_id,label,agreement_public_key,signing_public_key,public_key_signature,fingerprint,key_version,device_status) " +
+        "VALUES($1,$2,'fixture',$3,$4,$5,$6,1,'ACTIVE')",
+        [person.deviceId, person.userId, bundle.agreement, bundle.signing, bundle.signature, bundle.fingerprint],
+      );
+      await client.query(
+        "INSERT INTO device_push_tokens(device_id,user_id,registration_token) VALUES($1,$2,$3)",
+        [person.deviceId, person.userId, `settings-token-${index}`],
+      );
+      await client.query(
+        "INSERT INTO auth_sessions(id,user_id,device_id,access_token_hash,refresh_token_hash,access_expires_at,refresh_expires_at) " +
+        "VALUES($1,$2,$3,$4,$5,now()+interval '1 hour',now()+interval '1 hour')",
+        [crypto.randomUUID(), person.userId, person.deviceId, crypto.randomBytes(32), crypto.randomBytes(32)],
+      );
+    }
+    await client.query(
+      "INSERT INTO friendships(id,user_low_id,user_high_id,requested_by_user_id,friendship_status) " +
+      "VALUES($1,LEAST($2::uuid,$3::uuid),GREATEST($2::uuid,$3::uuid),$2,'ACCEPTED')",
+      [crypto.randomUUID(), owner.userId, sender.userId],
+    );
+
+    const addMessage = async (chat, sequenceNumber) => {
+      const messageId = crypto.randomUUID();
+      const clientMessageId = crypto.randomUUID();
+      const nonce = crypto.randomBytes(12);
+      await client.query(
+        "INSERT INTO chat_nonces(key_id,nonce,reservation_id,device_id,client_message_id,ordinal,expires_at) " +
+        "VALUES($1,$2,$3,$4,$5,0,now()+interval '1 day')",
+        [chat.keyId, nonce, crypto.randomUUID(), sender.deviceId, clientMessageId],
+      );
+      await client.query(
+        "INSERT INTO encrypted_messages(id,conversation_id,sender_device_id,client_message_id,sequence_number," +
+        "packet_kind,nonce,ciphertext,key_id) VALUES($1,$2,$3,$4,$5,'TEXT',$6,$7,$8)",
+        [messageId, chat.id, sender.deviceId, clientMessageId, sequenceNumber, nonce, Buffer.alloc(32), chat.keyId],
+      );
+      await client.query("UPDATE conversations SET next_sequence=$2 WHERE id=$1", [chat.id, sequenceNumber + 1]);
+      return { messageId, sequenceNumber, conversationId: chat.id, conversationType: chat.type, packetKind: "TEXT",
+        senderName: "Fixture", senderUserId: sender.userId, recipientUserIds: chat.recipients };
+    };
+
+    for (const type of ["DIRECT", "GROUP"]) {
+      const id = crypto.randomUUID(), keyId = crypto.randomUUID();
+      const direct = type === "DIRECT";
+      await client.query(
+        "INSERT INTO conversations(id,conversation_type,title,owner_user_id,direct_user_low_id,direct_user_high_id) " +
+        "VALUES($1,$2,'Fixture',$3,LEAST($4::uuid,$5::uuid),GREATEST($4::uuid,$5::uuid))",
+        [id, type, owner.userId, direct ? owner.userId : null, direct ? sender.userId : null],
+      );
+      for (const person of direct ? [owner, sender] : [owner, sender, guest]) {
+        await client.query(
+          "INSERT INTO conversation_members(conversation_id,user_id,member_role) VALUES($1,$2,$3)",
+          [id, person.userId, person === owner ? "OWNER" : "MEMBER"],
+        );
+      }
+      await client.query(
+        "INSERT INTO conversation_keys(conversation_id,key_id,created_by_device_id,conversation_type,direct_salt,direct_accounts) " +
+        "VALUES($1,$2,$3,$4,$5,$6)",
+        [id, keyId, owner.deviceId, type, direct ? crypto.randomBytes(32) : null, direct ? "[]" : null],
+      );
+      await client.query("UPDATE conversations SET active_key_id=$2 WHERE id=$1", [id, keyId]);
+      const chat = { id, keyId, type, recipients: direct ? [owner.userId] : [owner.userId, guest.userId] };
+      fixture.push({ chat, before: await addMessage(chat, 1) });
+    }
+    for (const migration of migrations.slice(settingsIndex)) {
+      await applyChatMigration(client, migration, schema + "_archive");
+    }
+
+    const db = { query: (...args) => client.query(...args), tx: (work) => work(client) };
+    const settingsEvents = [], friendshipEvents = [];
+    const realtime = {
+      publishConversationSettingsChanged: (...event) => settingsEvents.push(event),
+      publishFriendshipChanged: (users) => friendshipEvents.push(users),
+    };
+    const push = new PushNotificationService(db);
+    const chats = new ConversationService(db, realtime, push);
+    const friends = new FriendshipService(db, realtime);
+    const listed = async (actor, id) => (await chats.list(actor, true)).find((row) => row.id === id);
+    const deliveries = async (messageId) => new Map((await client.query(
+      "SELECT user_id,delivery_status FROM push_notification_outbox WHERE message_id=$1", [messageId],
+    )).rows.map((row) => [row.user_id, row.delivery_status]));
+
+    for (const { chat, before } of fixture) {
+      const baseline = await listed(owner, chat.id);
+      assert.deepEqual(baseline.settings, { notificationsMuted: false, clearedThroughSequence: null, version: 0 });
+      assert.equal(baseline.latestMessage.id, before.messageId);
+      await assert.rejects(chats.updateSettings(outsider, chat.id, { notificationsMuted: true }),
+        rejectedWith("CONVERSATION_ACCESS_DENIED"));
+      await push.enqueueNewMessage(client, before);
+      const muted = await chats.updateSettings(owner, chat.id, { notificationsMuted: true });
+      assert.equal(muted.notificationsMuted, true);
+      assert.equal((await deliveries(before.messageId)).get(owner.userId), "DEVICE_PROCESSED");
+      assert.equal((await listed(sender, chat.id)).settings.notificationsMuted, false);
+      assert.equal((await listed(owner, chat.id)).latestMessage.id, before.messageId);
+
+      const during = await addMessage(chat, 2);
+      await push.enqueueNewMessage(client, during);
+      assert.equal((await deliveries(during.messageId)).has(owner.userId), false);
+      if (chat.type === "GROUP") {
+        assert.equal((await deliveries(during.messageId)).get(guest.userId), "PENDING");
+      }
+      await chats.updateSettings(owner, chat.id, { notificationsMuted: false });
+      const pending = await addMessage(chat, 3);
+      await push.enqueueNewMessage(client, pending);
+      assert.equal((await deliveries(pending.messageId)).get(owner.userId), "PENDING");
+      const cleared = await chats.updateSettings(owner, chat.id, { clearThroughSequence: 3 });
+      assert.equal(cleared.clearedThroughSequence, 3);
+      assert.equal((await deliveries(pending.messageId)).get(owner.userId), "DEVICE_PROCESSED");
+      if (chat.type === "GROUP") {
+        assert.equal((await deliveries(pending.messageId)).get(guest.userId), "PENDING");
+      }
+      assert.equal((await listed(owner, chat.id)).latestMessage, null);
+      assert.deepEqual(await chats.messagesAfter(owner, chat.id, 0, true), []);
+      assert.deepEqual(await chats.latestMessages(owner, chat.id, 20), []);
+      assert.deepEqual(await chats.messagesBefore(owner, chat.id, 4, 20, true), []);
+      assert.deepEqual((await chats.latestMessages(sender, chat.id, 20)).map((message) => message.sequenceNumber), [1, 2, 3]);
+      assert.deepEqual(settingsEvents.at(-1), [chat.id, owner.userId]);
+
+      const after = await addMessage(chat, 4);
+      await push.enqueueNewMessage(client, after);
+      assert.equal((await deliveries(after.messageId)).get(owner.userId), "PENDING");
+      await chats.updateSettings(owner, chat.id, { clearThroughSequence: 3 });
+      assert.equal((await listed(owner, chat.id)).latestMessage.id, after.messageId);
+      assert.deepEqual((await chats.messagesAfter(owner, chat.id, 0)).map((message) => message.sequenceNumber), [4]);
+      assert.deepEqual((await chats.latestMessages(sender, chat.id, 20)).map((message) => message.sequenceNumber), [1, 2, 3, 4]);
+      assert.equal((await listed(owner, chat.id)).members.length, baseline.members.length);
+    }
+
+    await friends.remove(outsider, sender.userId);
+    assert.equal((await friends.listAccepted(owner)).length, 1);
+    await friends.remove(owner, sender.userId);
+    await friends.remove(owner, sender.userId);
+    assert.deepEqual(await friends.listAccepted(owner), []);
+    assert.deepEqual(await friends.listAccepted(sender), []);
+    assert.deepEqual(friendshipEvents, [[owner.userId, sender.userId]]);
+    assert.equal((await chats.latestMessages(sender, fixture[0].chat.id, 20)).length, 4);
+    await friends.request(owner, sender.userId);
+    await friends.remove(owner, sender.userId);
+    assert.equal((await friends.listIncoming(sender))[0].userId, owner.userId);
+  } finally {
     await client.query("ROLLBACK");
     client.release();
     await pool.end();

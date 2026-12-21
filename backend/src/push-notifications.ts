@@ -129,11 +129,14 @@ export class PushNotificationService implements OnModuleInit, OnModuleDestroy {
       "INSERT INTO push_notification_outbox (message_id, device_id, user_id, payload) " +
       "SELECT $1, p.device_id, p.user_id, $2::jsonb FROM device_push_tokens p " +
       "JOIN devices d ON d.id = p.device_id AND d.user_id = p.user_id " +
+      "JOIN conversation_members m ON m.conversation_id = $4 AND m.user_id = p.user_id " +
+      "AND m.member_status = 'ACTIVE' AND NOT m.notifications_muted " +
+      "AND $5 > COALESCE(m.cleared_through_sequence, 0) " +
       "WHERE p.user_id = ANY($3::uuid[]) AND d.device_status = 'ACTIVE' AND EXISTS (" +
       "SELECT 1 FROM auth_sessions s WHERE s.user_id = p.user_id AND s.device_id = p.device_id " +
       "AND s.revoked_at IS NULL AND s.refresh_expires_at > now()) " +
       "ON CONFLICT (message_id, device_id) DO NOTHING",
-      [event.messageId, JSON.stringify(event), event.recipientUserIds],
+      [event.messageId, JSON.stringify(event), event.recipientUserIds, event.conversationId, event.sequenceNumber],
     );
   }
 
@@ -306,8 +309,11 @@ export class PushNotificationService implements OnModuleInit, OnModuleDestroy {
         "WHERE p.device_id = $1 AND p.user_id = $2 AND d.device_status = 'ACTIVE' AND EXISTS (" +
         "SELECT 1 FROM auth_sessions s WHERE s.user_id = p.user_id AND s.device_id = p.device_id " +
         "AND s.revoked_at IS NULL AND s.refresh_expires_at > now()) AND EXISTS (" +
-        "SELECT 1 FROM conversation_members m WHERE m.conversation_id=$3 AND m.user_id=p.user_id AND m.member_status='ACTIVE')",
-        [row.device_id, row.user_id, row.payload.conversationId],
+        "SELECT 1 FROM conversation_members m WHERE m.conversation_id=$3 AND m.user_id=p.user_id AND m.member_status='ACTIVE' " +
+        "AND NOT m.notifications_muted AND $4 > COALESCE(m.cleared_through_sequence, 0)) " +
+        "AND EXISTS (SELECT 1 FROM push_notification_outbox o WHERE o.id=$5 AND o.lease_token=$6 " +
+        "AND o.delivery_status='PENDING')",
+        [row.device_id, row.user_id, row.payload.conversationId, row.payload.sequenceNumber, row.id, leaseToken],
       );
       if (!tokenResult.rows[0]) {
         await this.failOutboxRow(row.id, leaseToken, "TOKEN_UNAVAILABLE");

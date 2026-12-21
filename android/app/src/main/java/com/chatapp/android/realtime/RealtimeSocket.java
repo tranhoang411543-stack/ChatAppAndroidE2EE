@@ -47,6 +47,7 @@ public final class RealtimeSocket implements AutoCloseable {
                             event.optString("conversationId", null),
                             event.optString("messageId", null),
                             event.optString("attachmentId", null),
+                            event.optString("callId", null),
                             event.optString("userId", null),
                             Boolean.parseBoolean(event.optString("hasAvatar", "false")))));
                 } catch (Exception ignored) {
@@ -97,15 +98,17 @@ public final class RealtimeSocket implements AutoCloseable {
         public final String conversationId;
         public final String messageId;
         public final String attachmentId;
+        public final String callId;
         public final String userId;
         public final boolean hasAvatar;
 
         private Event(String type, String conversationId, String messageId, String attachmentId,
-                String userId, boolean hasAvatar) {
+                String callId, String userId, boolean hasAvatar) {
             this.type = type;
             this.conversationId = conversationId;
             this.messageId = messageId;
             this.attachmentId = attachmentId;
+            this.callId = callId;
             this.userId = userId;
             this.hasAvatar = hasAvatar;
         }

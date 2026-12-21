@@ -13,7 +13,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
-/** Encrypted server wire packet only; plaintext and content/private keys must never be added here. */
+/** Cached encrypted packets and call results. Never store message plaintext or key material here. */
 @Entity(
         tableName = "messages",
         primaryKeys = {"accountId", "messageId"},
@@ -35,6 +35,12 @@ public final class MessageEntity {
     @NonNull public String packetKind = "";
     @NonNull public String nonce = "";
     @NonNull public String ciphertext = "";
+    public String contextNonce;
+    public String contextCiphertext;
+    public String recalledAt;
+    public String callMedia;
+    public String callOutcome;
+    public Integer callDurationSeconds;
     @NonNull public String createdAt = "";
     @NonNull public String attachmentIdsJson = "[]";
 
@@ -51,22 +57,38 @@ public final class MessageEntity {
         entity.accountId = required(accountId, "accountId");
         entity.messageId = wireMessage.id.toString();
         entity.conversationId = required(conversationId, "conversationId");
-        entity.clientMessageId = wireMessage.clientMessageId.toString();
+        entity.clientMessageId = wireMessage.callHistory == null
+                ? wireMessage.clientMessageId.toString() : "call:" + entity.messageId;
         entity.senderDeviceId = wireMessage.senderDeviceId.toString();
         entity.senderUserId = wireMessage.senderUserId.toString();
 
         entity.sequenceNumber = wireMessage.sequenceNumber;
-        entity.keyId = wireMessage.keyId.toString();
-        entity.packetKind = required(wireMessage.packetKind, "packetKind");
-        entity.nonce = required(wireMessage.nonce, "nonce");
-        entity.ciphertext = required(wireMessage.ciphertext, "ciphertext");
-        entity.createdAt = required(wireMessage.createdAt, "createdAt");
-        entity.attachmentIdsJson = encodeAttachmentIds(wireMessage.attachmentIds);
         if (entity.sequenceNumber < 1) throw new IllegalArgumentException("Server sequence must be positive.");
+        entity.createdAt = required(wireMessage.createdAt, "createdAt");
+        entity.packetKind = required(wireMessage.packetKind, "packetKind");
+        if (wireMessage.callHistory != null) {
+            entity.callMedia = wireMessage.callHistory.media().name();
+            entity.callOutcome = wireMessage.callHistory.outcome().name();
+            entity.callDurationSeconds = wireMessage.callHistory.durationSeconds();
+            return entity;
+        }
+        entity.keyId = wireMessage.keyId.toString();
+        entity.nonce = required(wireMessage.nonce, "nonce");
+        entity.ciphertext = wireMessage.isRecalled() ? "" : required(wireMessage.ciphertext, "ciphertext");
+        entity.contextNonce = wireMessage.contextNonce;
+        entity.contextCiphertext = wireMessage.contextCiphertext;
+        entity.attachmentIdsJson = encodeAttachmentIds(wireMessage.attachmentIds);
+        if (wireMessage.isRecalled()) entity.applyRecall(wireMessage.recalledAt);
         return entity;
     }
 
     public Models.WireMessage toWireMessage() {
+        if (callMedia != null) {
+            return Models.WireMessage.fromCallHistory(UUID.fromString(messageId), UUID.fromString(senderDeviceId),
+                    UUID.fromString(senderUserId), sequenceNumber, createdAt,
+                    new Models.CallHistory(Models.CallMedia.valueOf(callMedia), Models.CallOutcome.valueOf(callOutcome),
+                            callDurationSeconds == null ? 0 : callDurationSeconds));
+        }
         return new Models.WireMessage(
                 UUID.fromString(messageId),
                 UUID.fromString(clientMessageId),
@@ -79,7 +101,15 @@ public final class MessageEntity {
                 nonce,
                 ciphertext,
                 createdAt,
-                decodeAttachmentIds(attachmentIdsJson));
+                decodeAttachmentIds(attachmentIdsJson), contextNonce, contextCiphertext, recalledAt);
+    }
+
+    void applyRecall(String timestamp) {
+        recalledAt = timestamp;
+        ciphertext = "";
+        contextNonce = null;
+        contextCiphertext = null;
+        attachmentIdsJson = "[]";
     }
 
     private static String encodeAttachmentIds(List<UUID> attachmentIds) {

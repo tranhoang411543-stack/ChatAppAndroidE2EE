@@ -1216,7 +1216,7 @@ export class AuthService {
         "SELECT cm.conversation_id, count(m.id)::text AS message_count, " +
         "coalesce(max(m.sequence_number), 0)::text AS last_sequence " +
         "FROM conversation_members cm LEFT JOIN encrypted_messages m " +
-        "ON m.conversation_id = cm.conversation_id " +
+        "ON m.conversation_id = cm.conversation_id AND m.sequence_number > COALESCE(cm.cleared_through_sequence, 0) " +
         "WHERE cm.user_id = $1 AND cm.member_status = 'ACTIVE' GROUP BY cm.conversation_id " +
         "ORDER BY cm.conversation_id",
         [actor.userId],

@@ -12,6 +12,7 @@ import com.chatapp.android.crypto.DeviceIdentityManager;
 import com.chatapp.android.crypto.DeviceTrustStore;
 import com.chatapp.android.crypto.MessageCrypto;
 import com.chatapp.android.data.local.ChatLocalStore;
+import com.chatapp.android.data.local.ConversationEntity;
 import com.chatapp.android.model.Models;
 import com.chatapp.android.model.Session;
 import com.chatapp.android.network.ApiClient;
@@ -54,6 +55,7 @@ public final class MessageNotificationWorker extends Worker {
             UUID senderUserId = UUID.fromString(getInputData().getString("senderUserId"));
             long sequence = Long.parseLong(getInputData().getString("sequenceNumber"));
             String expectedAccountId = session.userId().toString();
+            ChatLocalStore local = new ChatLocalStore(appContext);
 
             if (NotificationRenderer.wasDisplayed(appContext, messageId)) {
                 return acknowledge(api, messageId, expectedAccountId);
@@ -78,6 +80,7 @@ public final class MessageNotificationWorker extends Worker {
             if (!senderUserId.equals(target.senderUserId) || target.sequenceNumber != sequence) {
                 return recordFailure(api, messageId, expectedAccountId, "MESSAGE_UNAVAILABLE");
             }
+            if (target.isRecalled()) return acknowledge(api, messageId, expectedAccountId);
 
             // Push can arrive after the app missed its WebSocket invalidation. Persist this
             // conversation's current metadata and encrypted latest preview so Room observers
@@ -87,14 +90,17 @@ public final class MessageNotificationWorker extends Worker {
                 if (conversations != null) {
                     for (Models.Conversation conversation : conversations) {
                         if (conversation != null && conversationId.equals(conversation.id)) {
-                            new ChatLocalStore(appContext).upsertConversationSnapshot(
-                                    session.userId().toString(), conversation, java.time.Instant.now().toString());
+                            local.upsertConversationSnapshot(
+                                    expectedAccountId, conversation, java.time.Instant.now().toString());
                             break;
                         }
                     }
                 }
             } catch (Exception ignored) {
                 // Do not suppress a valid notification when refreshing local chat metadata fails.
+            }
+            if (notificationsSuppressed(local, expectedAccountId, conversationId, sequence)) {
+                return acknowledge(api, messageId, expectedAccountId);
             }
 
             String preview;
@@ -131,9 +137,13 @@ public final class MessageNotificationWorker extends Worker {
                     : loadDirectAvatar(api, session, senderUserId,
                             getInputData().getString("senderName"));
             try {
-                NotificationRenderer.show(appContext, messageId, conversationId, title, preview, avatar,
-                        target.createdAt);
-                NotificationRenderer.markDisplayed(appContext, messageId);
+                synchronized (NotificationRenderer.class) {
+                    if (!notificationsSuppressed(local, expectedAccountId, conversationId, sequence)) {
+                        NotificationRenderer.show(appContext, messageId, conversationId, title, preview, avatar,
+                                target.createdAt, sequence);
+                        NotificationRenderer.markDisplayed(appContext, messageId);
+                    }
+                }
             } catch (SecurityException failure) {
                 return recordFailure(api, messageId, expectedAccountId, "NOTIFICATIONS_DISABLED");
             } catch (Exception failure) {
@@ -152,6 +162,11 @@ public final class MessageNotificationWorker extends Worker {
         } finally {
             api.close();
         }
+    }
+
+    private boolean notificationsSuppressed(ChatLocalStore local, String account, UUID conversation, long sequence) {
+        ConversationEntity row = local.database().conversationDao().get(account, conversation.toString());
+        return row != null && (row.notificationsMuted || row.settings().hidesSequence(sequence));
     }
 
     private Result retryOrReport(ApiClient api, UUID messageId, String expectedAccountId, String reason) {
