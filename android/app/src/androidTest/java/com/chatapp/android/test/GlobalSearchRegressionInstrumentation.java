@@ -130,10 +130,21 @@ public final class GlobalSearchRegressionInstrumentation extends Instrumentation
             }
             return;
         }
-        if (arguments != null && "direct-calls".equals(arguments.getString("suite"))) {
+        boolean postingTest = arguments != null && "incoming-call-notification".equals(arguments.getString("suite"));
+        boolean relayTest = arguments != null && "turn-relay".equals(arguments.getString("suite"));
+        if (postingTest || relayTest || (arguments != null && "direct-calls".equals(arguments.getString("suite")))) {
             try {
-                DirectCallInstrumentation.run(this);
-                report.putString("stream", "PASS: authenticated call signaling and native peer connection.\n");
+                if (relayTest) {
+                    report.putString("stream", "PASS: " + DirectCallInstrumentation.verifyRelayCandidate(this) + "\n");
+                } else if (postingTest) {
+                    DirectCallInstrumentation.verifyBackgroundNotification(this);
+                    report.putString("stream", "PASS: Android posted the incoming call notification from the background.\n"
+                            + "Full-screen call alerts allowed: "
+                            + com.chatapp.android.call.IncomingCallNotification.canShowFullScreen(getTargetContext()) + "\n");
+                } else {
+                    DirectCallInstrumentation.run(this);
+                    report.putString("stream", "PASS: authenticated call signaling and native peer connection.\n");
+                }
                 finish(Activity.RESULT_OK, report);
             } catch (Throwable failure) {
                 java.io.StringWriter details = new java.io.StringWriter();

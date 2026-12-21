@@ -1210,6 +1210,15 @@ public final class ApiClient implements AutoCloseable {
         }
     }
 
+    public void declineRingingCall(UUID id, String accountId, Callback<Void> callback) {
+        try {
+            JSONObject body = new JSONObject().put("declineRingingOnly", true);
+            json("POST", "v1/calls/" + id + "/end", body, true, accountId, ignored -> null, callback);
+        } catch (JSONException exception) {
+            failImmediately(callback, new ApiFailure(0, "REQUEST_ENCODING_FAILED", "Không thể từ chối cuộc gọi."));
+        }
+    }
+
     private static Models.DirectCall parseDirectCall(JSONObject object) throws JSONException {
         return new Models.DirectCall(UUID.fromString(object.getString("id")), UUID.fromString(object.getString("conversationId")),
                 UUID.fromString(object.getString("keyId")), UUID.fromString(object.getString("callerUserId")),
@@ -1217,7 +1226,7 @@ public final class ApiClient implements AutoCloseable {
                 UUID.fromString(object.getString("calleeDeviceId")), object.optString("callerName", "Người dùng"),
                 Models.CallMedia.valueOf(object.getString("mediaKind")), Models.CallState.valueOf(object.getString("state")),
                 object.optString("offer", null), object.optString("answer", null),
-                "RECIPIENT_BUSY".equals(object.optString("endReason")));
+                "RECIPIENT_BUSY".equals(object.optString("endReason")), object.optLong("expiresAtEpochMillis"));
     }
 
     public void messagesAfter(UUID conversationId, long afterSequence, Callback<List<Models.WireMessage>> callback) {
@@ -2002,6 +2011,10 @@ public final class ApiClient implements AutoCloseable {
     @Override
     public void close() {
         io.shutdownNow();
+    }
+
+    public void closeAfterPendingRequests() {
+        io.shutdown();
     }
 
     private interface JsonParser<T> {

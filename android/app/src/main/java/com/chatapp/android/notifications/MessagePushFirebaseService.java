@@ -3,6 +3,7 @@ package com.chatapp.android.notifications;
 import android.content.Context;
 import androidx.annotation.NonNull;
 import androidx.work.Data;
+import com.chatapp.android.call.IncomingCallWorker;
 import com.google.firebase.messaging.FirebaseMessagingService;
 import com.google.firebase.messaging.RemoteMessage;
 import java.util.Map;
@@ -13,6 +14,7 @@ public final class MessagePushFirebaseService extends FirebaseMessagingService {
     @Override
     public void onMessageReceived(@NonNull RemoteMessage message) {
         Map<String, String> data = message.getData();
+        if (IncomingCallWorker.receivePush(getApplicationContext(), data)) return;
         if (!"chat.message".equals(data.get("event"))) return;
         String messageId = data.get("messageId");
         String conversationId = data.get("conversationId");

@@ -16,7 +16,12 @@ import java.util.UUID;
 public final class DirectCallCrypto {
     public enum Signal { OFFER, ANSWER }
 
-    public record Binding(UUID callId, UUID conversationId, UUID keyId, UUID caller, UUID callee, Models.CallMedia media) {}
+    public record Binding(UUID callId, UUID conversationId, UUID keyId, UUID caller, UUID callee, Models.CallMedia media) {
+        static Binding forInvitation(Models.DirectCall call) {
+            return new Binding(call.id(), call.conversationId(), call.keyId(),
+                    call.callerUserId(), call.calleeUserId(), call.media());
+        }
+    }
 
     private static final byte[] DOMAIN = "chatapp|direct-call|1".getBytes(StandardCharsets.US_ASCII);
     private static final SecureRandom RANDOM = new SecureRandom();

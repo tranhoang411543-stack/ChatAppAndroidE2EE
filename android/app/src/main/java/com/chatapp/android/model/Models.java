@@ -611,7 +611,12 @@ public final class Models {
 
     public record DirectCall(UUID id, UUID conversationId, UUID keyId, UUID callerUserId, UUID calleeUserId,
             UUID callerDeviceId, UUID calleeDeviceId, String callerName, CallMedia media, CallState state,
-            String offer, String answer, boolean recipientBusy) {}
+            String offer, String answer, boolean recipientBusy, long expiresAtEpochMillis) {
+        public boolean isRingingFor(Session session) {
+            return state == CallState.RINGING && calleeUserId.equals(session.userId())
+                    && calleeDeviceId.equals(session.deviceId());
+        }
+    }
 
     public record CallIceServer(List<String> urls, String username, String credential) {}
 

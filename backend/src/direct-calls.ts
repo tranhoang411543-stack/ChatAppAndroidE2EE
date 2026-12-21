@@ -9,6 +9,7 @@ import { AuthGuard } from "./auth.service";
 import { ChatSql, lockActiveChatDevice, lockWritableChat } from "./chat-keys";
 import { AuthenticatedActor, badRequest, conflict, decodeBase64Url, forbidden, notFound, requestActor } from "./common";
 import { DatabaseService } from "./database";
+import { PushNotificationService } from "./push-notifications";
 import { RealtimeService } from "./realtime";
 
 enum MediaKind {
@@ -37,6 +38,7 @@ export class CallConnectionDto {
 
 export class EndDirectCallDto extends CallConnectionDto {
   @IsOptional() @IsBoolean() failed?: boolean;
+  @IsOptional() @IsBoolean() declineRingingOnly?: boolean;
 }
 
 type CallOutcome = "COMPLETED" | "CANCELLED" | "DECLINED" | "MISSED" | "FAILED" | "BUSY";
@@ -81,7 +83,8 @@ export class DirectCallService implements OnModuleInit, OnModuleDestroy {
   private cleanup?: NodeJS.Timeout;
   private sweeping = false;
 
-  constructor(private readonly db: DatabaseService, private readonly realtime: RealtimeService) {}
+  constructor(private readonly db: DatabaseService, private readonly realtime: RealtimeService,
+    private readonly pushNotifications: PushNotificationService) {}
 
   onModuleInit(): void {
     this.cleanup = setInterval(() => {
@@ -166,7 +169,10 @@ export class DirectCallService implements OnModuleInit, OnModuleDestroy {
       );
       return { row: { ...row, history_id: historyId }, notify: !busy.callee_busy };
     });
-    if (result.notify) this.notify(result.row);
+    if (result.notify) {
+      this.notify(result.row);
+      this.pushCall(result.row, "call.incoming");
+    }
     this.notifyHistory(result.row);
     return this.snapshot(result.row);
   }
@@ -267,6 +273,11 @@ export class DirectCallService implements OnModuleInit, OnModuleDestroy {
     const ended = await this.db.tx(async (client) => {
       await lockActiveChatDevice(client, actor);
       const row = await this.participant(client, actor, id);
+      if (request.declineRingingOnly) {
+        if (row.callee_device_id !== actor.deviceId) throw forbidden("CALL_CALLEE_REQUIRED");
+        if (row.state !== "RINGING") return null;
+        return row.live ? this.finish(client, row, "DECLINED") : this.expire(client, row);
+      }
       if (row.state === "ENDED" || row.state === "DECLINED") return null;
       if (!row.live) return this.expire(client, row);
       if (request.failed || row.state === "ACTIVE") {
@@ -379,6 +390,7 @@ export class DirectCallService implements OnModuleInit, OnModuleDestroy {
       callerUserId: row.caller_user_id, calleeUserId: row.callee_user_id,
       callerDeviceId: row.caller_device_id, calleeDeviceId: row.callee_device_id,
       callerName: row.caller_name, mediaKind: row.media_kind, state,
+      expiresAtEpochMillis: row.expires_at.getTime(),
       ...(row.history_outcome === "BUSY" ? { endReason: "RECIPIENT_BUSY" } : {}),
       offer: row.live ? row.offer?.toString("base64url") : undefined,
       answer: row.live ? row.answer?.toString("base64url") : undefined,
@@ -393,6 +405,14 @@ export class DirectCallService implements OnModuleInit, OnModuleDestroy {
   private notifyFinished(row: CallRow): void {
     this.notify(row);
     this.notifyHistory(row);
+    this.pushCall(row, "call.finished");
+  }
+
+  private pushCall(row: CallRow, event: "call.incoming" | "call.finished"): void {
+    const expiresAt = event === "call.incoming" ? row.expires_at : new Date(Date.now() + 45_000);
+    void this.pushNotifications.sendDirectCall({
+      event, callId: row.id, userId: row.callee_user_id, deviceId: row.callee_device_id, expiresAt,
+    }).catch(() => this.logger.warn(`Could not send ${event} notification for call ${row.id}.`));
   }
 
   private notifyHistory(row: CallRow): void {

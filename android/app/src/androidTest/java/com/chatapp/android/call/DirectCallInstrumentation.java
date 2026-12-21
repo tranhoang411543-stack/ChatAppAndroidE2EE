@@ -2,6 +2,12 @@ package com.chatapp.android.call;
 
 import android.app.Activity;
 import android.app.Instrumentation;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.ComponentName;
+import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Rect;
@@ -9,6 +15,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
+import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -19,13 +26,18 @@ import android.widget.TextView;
 import com.chatapp.android.MainActivity;
 import com.chatapp.android.crypto.MessageCrypto;
 import com.chatapp.android.model.Models;
+import com.chatapp.android.model.Session;
+import com.chatapp.android.network.ApiClient;
+import com.chatapp.android.storage.SecureSessionStore;
 import org.webrtc.PeerConnection;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -39,6 +51,56 @@ public final class DirectCallInstrumentation {
     };
 
     private DirectCallInstrumentation() {}
+
+    public static String verifyRelayCandidate(Instrumentation test) throws Exception {
+        Context app = test.getTargetContext();
+        SecureSessionStore sessions = new SecureSessionStore(app);
+        Session session = sessions.readOrNull();
+        require(session != null, "Sign in on this device before checking the backend TURN configuration.");
+        ApiClient api = new ApiClient(app, sessions);
+        List<Models.CallIceServer> configuration;
+        try {
+            CompletableFuture<List<Models.CallIceServer>> ice = new CompletableFuture<>();
+            api.callIceConfiguration(session.userId().toString(), new ApiClient.Callback<>() {
+                @Override public void onSuccess(List<Models.CallIceServer> value) { ice.complete(value); }
+                @Override public void onFailure(ApiClient.ApiFailure failure) { ice.completeExceptionally(failure); }
+            });
+            configuration = ice.get(15, TimeUnit.SECONDS);
+        } finally {
+            api.close();
+        }
+        long turnUrls = configuration.stream().flatMap(item -> item.urls().stream())
+                .filter(url -> url.startsWith("turn:") || url.startsWith("turns:")).count();
+        require(turnUrls > 0, "The authenticated ICE configuration contains no TURN URL.");
+
+        CompletableFuture<CallSignal> gathered = new CompletableFuture<>();
+        AtomicReference<WebRtcCall> connection = new AtomicReference<>();
+        try {
+            test.runOnMainSync(() -> {
+                WebRtcCall call = WebRtcCall.create(app, configuration, null, null, new WebRtcCall.Listener() {
+                    @Override public void onLocalSignal(CallSignal signal) { gathered.complete(signal); }
+                    @Override public void onConnectionState(PeerConnection.PeerConnectionState state) { }
+                    @Override public void onMediaFailure(String phase) {
+                        gathered.completeExceptionally(new AssertionError(phase));
+                    }
+                });
+                connection.set(call);
+                call.setMuted(true);
+                call.offer();
+            });
+            CallSignal signal = gathered.get(14, TimeUnit.SECONDS);
+            long relayed = signal.candidates().stream().filter(candidate -> candidate.sdp.contains(" typ relay ")).count();
+            String summary = "TURN URLs: " + turnUrls + ", ICE candidates: " + signal.candidates().size()
+                    + ", relay candidates: " + relayed;
+            require(relayed > 0, summary);
+            return summary;
+        } finally {
+            test.runOnMainSync(() -> {
+                WebRtcCall call = connection.get();
+                if (call != null) call.close();
+            });
+        }
+    }
 
     public static void run(Instrumentation instrumentation) throws Exception {
         UUID callerDevice = UUID.randomUUID(), calleeDevice = UUID.randomUUID();
@@ -55,6 +117,8 @@ public final class DirectCallInstrumentation {
             DirectCallCrypto.Binding redirected = new DirectCallCrypto.Binding(UUID.randomUUID(), binding.conversationId(),
                     binding.keyId(), binding.caller(), binding.callee(), Models.CallMedia.VIDEO);
             reject(() -> DirectCallCrypto.open(redirected, DirectCallCrypto.Signal.OFFER, callerDevice, sealed, chatKey));
+            verifyIncomingOffer(instrumentation, binding, callerDevice, calleeDevice, chatKey, signal);
+            verifyIncomingNotification(instrumentation.getTargetContext(), calleeDevice);
             verifyNativePeers(instrumentation, binding, chatKey, callerDevice, calleeDevice);
             verifyCallLayouts(instrumentation);
         } finally {
@@ -62,9 +126,82 @@ public final class DirectCallInstrumentation {
         }
     }
 
+    private static void verifyIncomingOffer(Instrumentation test, DirectCallCrypto.Binding binding,
+            UUID callerDevice, UUID calleeDevice, byte[] chatKey, String sdp) throws Exception {
+        CallSignal signal = new CallSignal(sdp, List.of());
+        String offer = DirectCallCrypto.seal(binding, DirectCallCrypto.Signal.OFFER, callerDevice, signal.encode(), chatKey);
+        long expiresAt = System.currentTimeMillis() + 45_000;
+        Models.DirectCall invitation = new Models.DirectCall(binding.callId(), binding.conversationId(), binding.keyId(),
+                binding.caller(), binding.callee(), callerDevice, calleeDevice, PEER_NAME, binding.media(),
+                Models.CallState.RINGING, offer, null, false, expiresAt);
+        require(CallSignal.openOffer(invitation, chatKey).equals(signal), "The incoming offer must be authenticated before being shown.");
+        Models.DirectCall wrongSender = new Models.DirectCall(binding.callId(), binding.conversationId(), binding.keyId(),
+                binding.caller(), binding.callee(), UUID.randomUUID(), calleeDevice, PEER_NAME, binding.media(),
+                Models.CallState.RINGING, offer, null, false, expiresAt);
+        reject(() -> CallSignal.openOffer(wrongSender, chatKey));
+        require(IncomingCallWorker.receivePush(test.getTargetContext(), Map.of(
+                "event", "call.finished", "callId", binding.callId().toString())), "Call completion push was not handled.");
+        require(IncomingCallNotification.wasDismissed(binding.callId()), "Late work must not show a finished call.");
+        require(!IncomingCallWorker.receivePush(test.getTargetContext(), Map.of("event", "chat.message")),
+                "Call work must leave chat message delivery untouched.");
+    }
+
+    private static void verifyIncomingNotification(Context context, UUID device) throws Exception {
+        IncomingCallNotification.Alert alert = new IncomingCallNotification.Alert(UUID.randomUUID(),
+                UUID.randomUUID(), device, PEER_NAME, Models.CallMedia.AUDIO, System.currentTimeMillis() + 45_000);
+        Notification notification = IncomingCallNotification.buildNotification(context, alert, 45_000, true);
+        require(notification.getTimeoutAfter() == 45_000, "The alert must time out with its invitation.");
+        require((notification.flags & Notification.FLAG_INSISTENT) != 0, "The incoming call must ring until dismissed.");
+        require(Notification.CATEGORY_CALL.equals(notification.category), "The incoming alert must be categorized as a call.");
+        require(notification.actions != null && notification.actions.length == 2, "Incoming calls must have two actions.");
+        PendingIntent answer = Arrays.stream(notification.actions).map(action -> action.actionIntent)
+                .filter(PendingIntent::isActivity).findFirst().orElseThrow();
+        PendingIntent decline = Arrays.stream(notification.actions).map(action -> action.actionIntent)
+                .filter(PendingIntent::isBroadcast).findFirst().orElseThrow();
+        require(answer.isImmutable() && decline.isImmutable(), "The call actions must be immutable.");
+        require(!answer.equals(notification.contentIntent), "Opening the notification must not answer the call.");
+        require(notification.contentIntent.equals(notification.fullScreenIntent),
+                "A full-screen alert must open the waiting screen without answering.");
+        require(!context.getPackageManager().getActivityInfo(
+                new ComponentName(context, IncomingCallNotificationActivity.class), 0).exported,
+                "Other apps must not be able to launch the answer activity.");
+        require(!context.getPackageManager().getReceiverInfo(
+                new ComponentName(context, DeclineCallReceiver.class), 0).exported,
+                "Other apps must not be able to decline calls.");
+    }
+
+    public static void verifyBackgroundNotification(Instrumentation test) throws Exception {
+        Context context = test.getTargetContext();
+        verifyIncomingNotification(context, UUID.randomUUID());
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        require(manager.areNotificationsEnabled(), "Enable notifications on the test device first.");
+        String channelId = "direct_call_test_silent";
+        UUID callId = UUID.randomUUID();
+        String tag = "direct-call-test:" + callId;
+        NotificationChannel channel = new NotificationChannel(channelId, "Kiểm thử cuộc gọi", NotificationManager.IMPORTANCE_LOW);
+        channel.setSound(null, null);
+        manager.createNotificationChannel(channel);
+        try {
+            IncomingCallNotification.Alert alert = new IncomingCallNotification.Alert(callId, UUID.randomUUID(),
+                    UUID.randomUUID(), PEER_NAME, Models.CallMedia.AUDIO, System.currentTimeMillis() + 5_000);
+            Notification notification = Notification.Builder.recoverBuilder(context,
+                    IncomingCallNotification.buildNotification(context, alert, 5_000, false)).setChannelId(channelId).build();
+            manager.notify(tag, 1, notification);
+            long deadline = SystemClock.elapsedRealtime() + 3_000;
+            while (SystemClock.elapsedRealtime() < deadline) {
+                if (Arrays.stream(manager.getActiveNotifications()).anyMatch(item -> tag.equals(item.getTag()))) return;
+                SystemClock.sleep(50);
+            }
+            throw new AssertionError("Android did not post the incoming notification from the background.");
+        } finally {
+            manager.cancel(tag, 1);
+            manager.deleteNotificationChannel(channelId);
+        }
+    }
+
     private static void verifyCallLayouts(Instrumentation test) throws Exception {
         Activity activity = test.startActivitySync(new Intent(test.getTargetContext(), MainActivity.class)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK));
         try {
             verifyAudioRouting(test, activity);
             verifyVideoLayout(test, activity, false);

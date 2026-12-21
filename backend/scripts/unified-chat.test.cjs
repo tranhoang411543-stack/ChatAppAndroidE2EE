@@ -857,6 +857,7 @@ test("Direct calls preserve call results in the chat timeline, including a busy 
     pool = new Pool({ ...config, connectionString: url.toString() });
     const notices = [];
     const historyNotices = [];
+    const callPushes = [];
     const db = {
       query: (...args) => pool.query(...args),
       tx: async work => {
@@ -877,7 +878,7 @@ test("Direct calls preserve call results in the chat timeline, including a busy 
     const calls = new DirectCallService(db, {
       publishDirectCall: (...event) => notices.push(event),
       publishMessage: (...event) => historyNotices.push(event),
-    });
+    }, { sendDirectCall: async event => { callPushes.push(event); } });
     const chats = new ConversationService(db, { publishMessage() {} }, { enqueueNewMessage: async () => {} });
     const nonce = encoded(crypto.randomBytes(12));
     const clientMessageId = uuid();
@@ -906,10 +907,16 @@ test("Direct calls preserve call results in the chat timeline, including a busy 
     assert.equal(ringing.calleeDeviceId, bob.deviceId);
     assert.deepEqual(await calls.start(alice, invite), ringing);
     assert.equal(notices.length, 1);
+    assert.deepEqual(callPushes, [{
+      event: "call.incoming", callId: invite.callId, userId: bob.userId, deviceId: bob.deviceId,
+      expiresAt: new Date(ringing.expiresAtEpochMillis),
+    }]);
     assert.deepEqual(notices[0].slice(2), [[alice.userId, bob.userId], [alice.deviceId, bob.deviceId]]);
     assert.deepEqual((await calls.incoming(bob)).call, ringing);
     assert.equal((await calls.incoming(carol)).call, null);
     await assert.rejects(calls.refresh(carol, invite.callId), protocolError("CALL_NOT_FOUND"));
+    await assert.rejects(calls.end(alice, invite.callId, { declineRingingOnly: true }),
+      protocolError("CALL_CALLEE_REQUIRED"));
     await assert.rejects(calls.answer(alice, invite.callId, { answer: packet() }), protocolError("CALL_CALLEE_REQUIRED"));
     await assert.rejects(calls.start(bob, request(otherDirect, "AUDIO")), protocolError("CALL_BUSY"));
 
@@ -917,6 +924,7 @@ test("Direct calls preserve call results in the chat timeline, including a busy 
     const active = await calls.answer(bob, invite.callId, { answer });
     assert.equal(active.state, "ACTIVE");
     assert.equal(active.answer, answer);
+    await calls.end(bob, invite.callId, { declineRingingOnly: true });
     assert.deepEqual(await calls.refresh(alice, invite.callId), active);
     assert.deepEqual(await calls.answer(bob, invite.callId, { answer }), active);
     await assert.rejects(calls.answer(bob, invite.callId, { answer: packet() }), protocolError("CALL_ALREADY_ANSWERED"));
@@ -967,8 +975,10 @@ test("Direct calls preserve call results in the chat timeline, including a busy 
     assert.ok(winner);
     assert.equal(busy?.endReason, "RECIPIENT_BUSY");
     assert.deepEqual((await calls.incoming(bob)).call, winner);
-    await calls.end(bob, winner.id);
+    await calls.end(bob, winner.id, { declineRingingOnly: true });
+    await calls.end(bob, winner.id, { declineRingingOnly: true });
     assert.equal((await calls.refresh(winner.callerUserId === alice.userId ? alice : carol, winner.id)).state, "DECLINED");
+    assert.equal(callPushes.filter(event => event.event === "call.finished" && event.callId === winner.id).length, 1);
     const [declined] = await chats.latestMessages(bob, winner.conversationId, 1, true);
     assert.equal(declined.callHistory.outcome, "DECLINED");
 

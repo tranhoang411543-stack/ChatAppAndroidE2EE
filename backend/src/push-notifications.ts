@@ -58,6 +58,14 @@ interface FcmSendResult {
   httpStatus?: number;
 }
 
+interface DirectCallPush {
+  event: "call.incoming" | "call.finished";
+  callId: string;
+  userId: string;
+  deviceId: string;
+  expiresAt: Date;
+}
+
 const DEVICE_DELIVERY_FAILURE_CODES = [
   "MESSAGE_UNAVAILABLE",
   "ENVELOPE_UNAVAILABLE",
@@ -120,6 +128,34 @@ export class PushNotificationService implements OnModuleInit, OnModuleDestroy {
 
   onModuleDestroy(): void {
     if (this.dispatchTimer) clearInterval(this.dispatchTimer);
+  }
+
+  /** Best-effort delivery after the call transaction commits, bounded by the invitation lifetime. */
+  async sendDirectCall(event: DirectCallPush): Promise<void> {
+    if (!this.isConfigured() || event.expiresAt.getTime() <= Date.now()) return;
+    const incoming = event.event === "call.incoming";
+    const { rows: [recipient] } = await this.db.query<{ registration_token: string }>(
+      "SELECT p.registration_token FROM device_push_tokens p " +
+      "JOIN devices d ON d.id=p.device_id AND d.user_id=p.user_id " +
+      "WHERE p.device_id=$1 AND p.user_id=$2 AND d.device_status='ACTIVE' AND EXISTS (" +
+      "SELECT 1 FROM auth_sessions s WHERE s.user_id=p.user_id AND s.device_id=p.device_id " +
+      "AND s.revoked_at IS NULL AND s.refresh_expires_at>now()) AND (NOT $3::boolean OR EXISTS (" +
+      "SELECT 1 FROM direct_calls c WHERE c.id=$4 AND c.callee_device_id=p.device_id " +
+      "AND c.state='RINGING' AND c.expires_at>now()))",
+      [event.deviceId, event.userId, incoming, event.callId],
+    );
+    if (!recipient) return;
+    const accessToken = await this.getAccessToken();
+    const lifetimeSeconds = Math.floor((event.expiresAt.getTime() - Date.now()) / 1000);
+    if (lifetimeSeconds <= 0) return;
+    const result = await this.sendToToken(accessToken, event.deviceId, recipient.registration_token, {
+      event: event.event,
+      callId: event.callId,
+      expiresAtEpochMillis: String(event.expiresAt.getTime()),
+    }, { priority: incoming ? "HIGH" : "NORMAL", ttl: lifetimeSeconds + "s" });
+    if (result.kind !== "accepted" && result.errorCode !== "TOKEN_UNREGISTERED") {
+      this.logger.warn(`FCM could not deliver ${event.event} for call ${event.callId} (${result.errorCode ?? "FCM_REJECTED"}).`);
+    }
   }
 
   /** Adds one durable delivery per currently registered recipient device inside the message transaction. */
@@ -319,7 +355,7 @@ export class PushNotificationService implements OnModuleInit, OnModuleDestroy {
         await this.failOutboxRow(row.id, leaseToken, "TOKEN_UNAVAILABLE");
         return;
       }
-      const result = await this.sendToToken(accessToken, row.device_id,
+      const result = await this.sendMessageToToken(accessToken, row.device_id,
         tokenResult.rows[0].registration_token, row.payload);
       if (result.kind === "accepted") {
         await this.markFcmAccepted(row.id, leaseToken);
@@ -392,7 +428,7 @@ export class PushNotificationService implements OnModuleInit, OnModuleDestroy {
     return this.projectId.length > 0 && this.clientEmail.length > 0 && this.privateKey.length > 0;
   }
 
-  private async sendToToken(
+  private sendMessageToToken(
     accessToken: string,
     deviceId: string,
     registrationToken: string,
@@ -411,6 +447,16 @@ export class PushNotificationService implements OnModuleInit, OnModuleDestroy {
       senderName: event.senderName,
       packetKind: event.packetKind,
     };
+    return this.sendToToken(accessToken, deviceId, registrationToken, data, { priority: "HIGH", ttl: "2419200s" });
+  }
+
+  private async sendToToken(
+    accessToken: string,
+    deviceId: string,
+    registrationToken: string,
+    data: Record<string, string>,
+    android: { priority: "HIGH" | "NORMAL"; ttl: string },
+  ): Promise<FcmSendResult> {
     const response = await fetch(
       "https://fcm.googleapis.com/v1/projects/" + encodeURIComponent(this.projectId) + "/messages:send",
       {
@@ -423,7 +469,7 @@ export class PushNotificationService implements OnModuleInit, OnModuleDestroy {
           message: {
             token: registrationToken,
             data,
-            android: { priority: "HIGH", ttl: "2419200s" },
+            android,
           },
         }),
         signal: AbortSignal.timeout(7000),

@@ -51,6 +51,9 @@ public final class DirectCallController {
     private boolean realtime;
     private boolean incomingInFlight;
     private boolean incomingRefreshRequested;
+    private UUID notificationCallId;
+    private boolean notificationAutoAnswer;
+    private Runnable notificationScreenClosed;
     private int foregroundGeneration;
 
     public DirectCallController(Activity activity, ApiClient api, ConversationKeyManager keys, Consumer<String> toast,
@@ -124,6 +127,18 @@ public final class DirectCallController {
         ensurePermissions(outgoing);
     }
 
+    void openNotificationCall(UUID callId, boolean answer, Runnable onClose) {
+        notificationCallId = callId;
+        notificationAutoAnswer = answer;
+        notificationScreenClosed = onClose;
+    }
+
+    void answerFromNotification(UUID callId) {
+        if (!callId.equals(notificationCallId)) return;
+        if (call == null) notificationAutoAnswer = true;
+        else acceptIncoming(call);
+    }
+
     public void permissionsResult() {
         Call requested = permissionOwner;
         permissionOwner = null;
@@ -178,12 +193,7 @@ public final class DirectCallController {
     private CallScreen createScreen(Call target) {
         closeRecipientBusyScreen();
         CallScreen screen = new CallScreen(activity, target.peerName, target.media, !target.outgoing(), new CallScreen.Actions() {
-            @Override public void accept() {
-                if (!current(target) || target.accepting) return;
-                target.accepting = true;
-                target.screen.setAnswerEnabled(false);
-                ensurePermissions(target);
-            }
+            @Override public void accept() { acceptIncoming(target); }
             @Override public void end() {
                 if (call != target) return;
                 boolean cancelledBeforeRinging = target.outgoing() && !target.offerSubmitted;
@@ -220,6 +230,13 @@ public final class DirectCallController {
         return screen;
     }
 
+    private void acceptIncoming(Call target) {
+        if (!current(target) || target.accepting || target.active) return;
+        target.accepting = true;
+        target.screen.setAnswerEnabled(false);
+        ensurePermissions(target);
+    }
+
     private void beginMedia(Call target) {
         if (!current(target)) return;
         if (target.outgoing()) {
@@ -236,6 +253,7 @@ public final class DirectCallController {
                 @Override public void onFailure(ApiClient.ApiFailure failure) { fail(target, failure); }
             });
         } else {
+            IncomingCallNotification.dismiss(activity, target.id);
             api.refreshDirectCall(target.id, target.accountId(), false, new ApiClient.Callback<>() {
                 @Override public void onSuccess(Models.DirectCall refreshed) {
                     if (!current(target)) return;
@@ -369,47 +387,64 @@ public final class DirectCallController {
         api.incomingDirectCall(viewer.userId().toString(), new ApiClient.Callback<>() {
             @Override public void onSuccess(Models.DirectCall invitation) {
                 if (generation != foregroundGeneration) return;
-                if (invitation == null || !foreground || call != null || !authenticated(viewer) ||
-                        invitation.state() != Models.CallState.RINGING || !viewer.deviceId().equals(invitation.calleeDeviceId())
-                        || !viewer.userId().equals(invitation.calleeUserId())) {
+                if (!foreground || call != null || !authenticated(viewer)) {
                     finishIncomingLookup(generation);
+                    return;
+                }
+                if (invitation == null || !invitation.isRingingFor(viewer)
+                        || (notificationCallId != null && !notificationCallId.equals(invitation.id()))
+                        || IncomingCallNotification.wasDismissed(invitation.id())) {
+                    dismissNotificationCall();
+                    finishIncomingLookup(generation);
+                    finishNotificationScreen("Cuộc gọi này đã kết thúc.");
                     return;
                 }
                 verifyIncoming(invitation, viewer, device, generation);
             }
             @Override public void onFailure(ApiClient.ApiFailure failure) {
+                if (generation != foregroundGeneration) return;
                 finishIncomingLookup(generation);
+                if (authenticated(viewer)) finishNotificationScreen("Không thể mở cuộc gọi đến.");
             }
         });
     }
 
     private void verifyIncoming(Models.DirectCall invitation, Session viewer,
             DeviceIdentityManager.DeviceIdentity device, int generation) {
-        DirectCallCrypto.Binding binding = new DirectCallCrypto.Binding(invitation.id(), invitation.conversationId(),
-                invitation.keyId(), invitation.callerUserId(), invitation.calleeUserId(), invitation.media());
         keys.keyForId(invitation.conversationId(), invitation.keyId(), device, new ApiClient.Callback<>() {
             @Override public void onSuccess(byte[] key) {
                 try {
                     if (generation != foregroundGeneration || !foreground || call != null || !authenticated(viewer)) return;
-                    CallSignal signal = CallSignal.decode(DirectCallCrypto.open(binding, DirectCallCrypto.Signal.OFFER,
-                            invitation.callerDeviceId(), invitation.offer(), key));
+                    if (IncomingCallNotification.wasDismissed(invitation.id())) {
+                        finishNotificationScreen("Cuộc gọi này đã kết thúc.");
+                        return;
+                    }
+                    CallSignal signal = CallSignal.openOffer(invitation, key);
                     Call incoming = new Call(invitation.id(), invitation.conversationId(), viewer, device, invitation.callerUserId(),
                             invitation.callerName(), invitation.media(), null);
-                    incoming.binding = binding;
+                    incoming.binding = DirectCallCrypto.Binding.forInvitation(invitation);
                     incoming.remoteOffer = signal;
                     incoming.peerDevice = invitation.callerDeviceId();
                     incoming.serverKnown = true;
                     incoming.lastSignalAt = SystemClock.elapsedRealtime();
                     call = incoming;
                     incoming.screen = createScreen(incoming);
-                    try { incoming.ringtone = CallAudio.ring(activity); } catch (RuntimeException ignored) { }
+                    IncomingCallNotification.rememberVerified(activity, invitation);
+                    if (notificationAutoAnswer) {
+                        notificationAutoAnswer = false;
+                        acceptIncoming(incoming);
+                    } else {
+                        try { incoming.ringtone = CallAudio.ring(activity); } catch (RuntimeException ignored) { }
+                    }
                     schedulePoll(0);
                 } catch (Exception invalidSignal) {
                     if (call != null && call.id.equals(invitation.id())) {
                         close(call, true, "Không thể mở cuộc gọi đến.");
                     } else {
+                        dismissNotificationCall();
                         endRemote(invitation.id(), invitation.conversationId(), viewer.userId().toString(), false, true);
                         toast.accept("Không thể xác minh cuộc gọi đến.");
+                        finishNotificationScreen(null);
                     }
                 } finally {
                     finishIncomingLookup(generation);
@@ -420,11 +455,23 @@ public final class DirectCallController {
                 if (generation != foregroundGeneration) return;
                 finishIncomingLookup(generation);
                 if (foreground && authenticated(viewer)) {
+                    dismissNotificationCall();
                     endRemote(invitation.id(), invitation.conversationId(), viewer.userId().toString(), false, true);
                     failureFeedback.accept(failure, "Không thể xác minh cuộc gọi đến.");
+                    finishNotificationScreen(null);
                 }
             }
         });
+    }
+
+    private void dismissNotificationCall() {
+        if (notificationCallId != null) IncomingCallNotification.dismiss(activity, notificationCallId);
+    }
+
+    private void finishNotificationScreen(String message) {
+        if (notificationScreenClosed == null || activity.isFinishing()) return;
+        if (message != null) toast.accept(message);
+        notificationScreenClosed.run();
     }
 
     private void finishIncomingLookup(int generation) {
@@ -599,11 +646,14 @@ public final class DirectCallController {
         if (target.mediaConnection != null) target.mediaConnection.close();
         if (target.audio != null) target.audio.close();
         if (target.screen != null) target.screen.close();
+        // Keep a still-ringing invitation available on Android when its in-app screen goes into the background.
+        if (!target.outgoing() && (foreground || notifyPeer)) IncomingCallNotification.dismiss(activity, target.id);
         if (notifyPeer && (target.serverKnown || target.offerSubmitted)) {
             endRemote(target.id, target.conversationId, target.accountId(), target.everConnected, failed);
         }
         if (message != null) toast.accept(message);
-        schedulePoll(0);
+        if (foreground && notificationScreenClosed != null) finishNotificationScreen(null);
+        else schedulePoll(0);
     }
 
     private static void stopRinging(Call target) {

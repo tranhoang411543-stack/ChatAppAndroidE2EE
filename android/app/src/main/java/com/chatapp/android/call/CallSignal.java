@@ -1,16 +1,25 @@
 package com.chatapp.android.call;
 
+import com.chatapp.android.model.Models;
+
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 import org.webrtc.IceCandidate;
 
+import java.security.GeneralSecurityException;
 import java.util.ArrayList;
 import java.util.List;
 
 /** A session description and the ICE candidates discovered while preparing that description. */
 record CallSignal(String sdp, List<IceCandidate> candidates) {
     static final int MAX_CANDIDATES = 96;
+
+    static CallSignal openOffer(Models.DirectCall invitation, byte[] key)
+            throws GeneralSecurityException, JSONException {
+        return decode(DirectCallCrypto.open(DirectCallCrypto.Binding.forInvitation(invitation),
+                DirectCallCrypto.Signal.OFFER, invitation.callerDeviceId(), invitation.offer(), key));
+    }
 
     String encode() throws JSONException {
         JSONArray items = new JSONArray();

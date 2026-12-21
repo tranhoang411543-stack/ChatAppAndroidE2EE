@@ -74,6 +74,7 @@ import android.widget.Toast;
 import androidx.lifecycle.LiveData;
 import androidx.lifecycle.Observer;
 import com.chatapp.android.call.DirectCallController;
+import com.chatapp.android.call.IncomingCallNotification;
 import com.chatapp.android.crypto.DeviceIdentityManager;
 import com.chatapp.android.crypto.AccountIdentityManager;
 import com.chatapp.android.crypto.AttachmentCrypto;
@@ -732,6 +733,7 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         activityResumed = true;
+        IncomingCallNotification.setForeground(this, true);
         directCalls.foreground(session, identity, realtimeConnected);
         if (session != null) {
             openPendingNotificationConversation();
@@ -887,6 +889,7 @@ public final class MainActivity extends Activity {
         activeAttachmentUploads.clear();
         renderConversationTimeline();
         directCalls.background();
+        IncomingCallNotification.setForeground(this, false);
         dismissImageAttachment();
         dismissVideoAttachment();
         unregisterNetworkCallback();
@@ -14894,6 +14897,7 @@ public final class MainActivity extends Activity {
     }
 
     private void clearLocalSession(boolean clearSwitchedOutDeviceData) {
+        IncomingCallNotification.clear(this);
         directCalls.stop();
         String accountId = currentAccountId();
         UUID deviceId = identity == null ? null : identity.deviceId();

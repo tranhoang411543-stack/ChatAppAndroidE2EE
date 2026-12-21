@@ -199,7 +199,7 @@ hoạt động của backend.
 
 Chạy `pnpm run start:dev` từ thư mục `backend` để áp dụng các migration cuộc gọi khi khởi động. V29 và V30 lưu kết quả và thời lượng cuộc gọi trong lịch sử chat riêng. Thời lượng bắt đầu khi ứng dụng báo WebRTC đã kết nối. Lịch sử dùng metadata của cuộc gọi, còn tín hiệu thiết lập được xoá khi cuộc gọi kết thúc.
 
-Hai thiết bị dùng APK có WebRTC và mở ứng dụng để nhận cuộc gọi. Có thể thử kết nối trực tiếp khi hai máy dùng mạng cho phép kết nối ngang hàng.
+Hai thiết bị dùng APK có WebRTC. Khi máy nhận ở nền, backend gửi lời mời qua FCM nếu Android đã đăng ký token và cho phép thông báo. Máy nhận lấy và xác thực lời mời qua API rồi hiện thông báo có nút nghe và từ chối. Push cuộc gọi dùng thời gian chờ nghe còn lại của bản ghi (tối đa 45 giây). Có thể thử kết nối trực tiếp khi hai máy dùng mạng cho phép kết nối ngang hàng.
 
 Khi hai máy ở các mạng khác nhau, có thể cấu hình STUN và TURN trong `.env`. TURN chuyển tiếp luồng WebRTC khi đường kết nối trực tiếp bị NAT hoặc tường lửa chặn. [WebRTC ICE](https://webrtc.org/getting-started/peer-connections)
 
